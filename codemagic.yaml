@@ -11,7 +11,7 @@ workflows:
         bundle_identifier: com.vitaiq.arcadechest
       vars:
         BUNDLE_ID: "com.vitaiq.arcadechest"
-        BUILD_NUMBER: "1"
+        BUILD_NUMBER: "2"
       node: 22
       xcode: 26.4
       cocoapods: default
@@ -25,19 +25,19 @@ workflows:
         script: npm install
       - name: Expo prebuild iOS
         script: |
-          npx expo prebuild --platform ios --clean
+          npx expo prebuild --platform ios --clean --no-install
           cd ios && pod install
       - name: Set build number
         script: |
           cd ios
-          agvtool new-version -all "$BUILD_NUMBER"
-      - name: Build signed IPA
+          xcrun agvtool new-version -all "$BUILD_NUMBER" || true
+      - name: Set up code signing
+        script: xcode-project use-profiles
+      - name: Build IPA
         script: |
-          xcode-project use-profiles
-          xcode-project build-ipa \
-            --workspace "ios/ArcadeChestOfflineGames.xcworkspace" \
-            --scheme "ArcadeChestOfflineGames" \
-            --archive-flags='CODE_SIGN_STYLE=Manual'
+          WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          xcode-project build-ipa --workspace "$WORKSPACE" --scheme "$SCHEME"
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
@@ -45,4 +45,3 @@ workflows:
       app_store_connect:
         auth: integration
         submit_to_testflight: true
-        submit_to_app_store: false

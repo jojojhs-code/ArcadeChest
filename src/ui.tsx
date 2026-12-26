@@ -2,9 +2,14 @@ import React, { useEffect, useRef } from 'react';
 import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
+import { createAudioPlayer } from 'expo-audio';
 import { C, FONT, shadow } from './theme';
 
+let soundOn=true; export const setSoundOn=(v:boolean)=>{soundOn=v}; export const getSoundOn=()=>soundOn;
+const players:any={};
+export const playSound=(kind:'tap'|'success'|'error'|'win')=>{ if(!soundOn) return; try{ if(!players[kind]) players[kind]=createAudioPlayer(kind==='tap'?require('../assets/sounds/tap.wav'):kind==='success'?require('../assets/sounds/success.wav'):kind==='error'?require('../assets/sounds/error.wav'):require('../assets/sounds/win.wav')); players[kind].seekTo(0); players[kind].play(); }catch{} };
 export const buzz = (kind: 'light' | 'success' | 'error' = 'light') => {
+  playSound(kind==='light'?'tap':kind);
   try {
     if (kind === 'success') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     else if (kind === 'error') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -62,3 +67,6 @@ const styles = StyleSheet.create({
   banner: { borderRadius: 16, paddingVertical: 10, paddingHorizontal: 16, alignSelf: 'center', ...shadow },
   bannerText: { fontFamily: FONT, color: '#fff', fontSize: 18, textAlign: 'center' },
 });
+
+export async function loadJSON<T>(key:string,fallback:T):Promise<T>{try{const v=await AsyncStorage.getItem('ac-'+key);return v?JSON.parse(v):fallback}catch{return fallback}}
+export async function saveJSON(key:string,value:any){try{await AsyncStorage.setItem('ac-'+key,JSON.stringify(value))}catch{}}

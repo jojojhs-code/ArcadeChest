@@ -4,7 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useFonts } from 'expo-font';
 import { C, FONT, FONT2, shadow } from './src/theme';
-import { buzz } from './src/ui';
+import { buzz, loadJSON, saveJSON, setSoundOn } from './src/ui';
 import { SnakeGame, Game2048, MemoryGame, TicTacToeGame, Connect4Game } from './src/games/arcade';
 import { SudokuGame, MinesweeperGame, SolitaireGame, WordGame, HangmanGame } from './src/games/puzzle';
 import { MatchingNumbersGame, WarshipGame, WoodBlocksGame, CheckersGame } from './src/games/board';
@@ -26,6 +26,7 @@ const GAMES: GameDef[] = [
   { id: 'hangman', name: 'Hangman', tag: 'Guess before 6 misses', glyph: 'A_B', color: '#4A6FA5', cat: 'Words', Comp: HangmanGame },
   { id: 'checkers', name: 'Checkers', tag: 'Jump and king your pieces', glyph: '◎', color: '#9E3B3B', cat: '2 Player', Comp: CheckersGame },
 ];
+const HOW:Record<string,string>={matching:'Tap two numbers that are equal or add to 10. Clear the board in as few adds as you can.',warship:'Tap a square to fire. Hit every enemy ship before your shots run out.',snake:'Swipe to steer. Eat food to grow, avoid walls and yourself.', '2048':'Swipe to slide tiles. Equal tiles merge — reach 2048!',sudoku:'Fill 1–9 in every row, column and 3×3 box.',mines:'Reveal safe squares. Numbers count touching mines — flag the mines.',memory:'Flip two cards. Match all pairs in few moves.',tictac:'Get 3 in a row before the AI.',connect4:'Drop discs, connect 4 in any direction.',solitaire:'Build foundations Ace to King by suit.',word:'Guess the 5-letter word in 6 tries. Colors show closeness.',blocks:'Place pieces to fill full lines and clear them.',hangman:'Guess letters before 6 misses.',checkers:'Move diagonally, jump to capture, king your pieces.'};
 const CATS = ['All', 'Brain', 'Numbers', '2 Player', 'Arcade', 'Words', 'Cards'];
 const W = Math.min(Dimensions.get('window').width, 480);
 
@@ -67,11 +68,14 @@ export default function App() {
   const [fontsLoaded] = useFonts({ 'Fredoka-Bold': require('./assets/fonts/Fredoka-Bold.ttf'), 'Baloo2-ExtraBold': require('./assets/fonts/Baloo2-ExtraBold.ttf') });
   const [cat, setCat] = useState('All');
   const [openId, setOpenId] = useState<string | null>(null);
+  const [showHow,setShowHow]=useState(false); const [sound,setSound]=useState(true);
+  const [meta,setMeta]=useState<any>({coins:50,streak:0,lastDay:'',lastPlayed:'',plays:0});
+  useEffect(()=>{loadJSON('meta',meta).then((m:any)=>{const todayS=new Date().toDateString(); const y=new Date(Date.now()-864e5).toDateString(); let n={...m}; if(m.lastDay!==todayS){n.streak=m.lastDay===y?(m.streak||0)+1:1;n.coins=(m.coins||0)+25;n.lastDay=todayS;saveJSON('meta',n);} setMeta(n);}); loadJSON('sound',true).then((v:any)=>{setSound(!!v);setSoundOn(!!v)});},[]);
   const fade = useRef(new Animated.Value(1)).current;
   const open = GAMES.find((g) => g.id === openId);
   const today = GAMES[new Date().getDate() % GAMES.length];
 
-  const go = (id: string | null) => {
+  const go = (id: string | null) => { setShowHow(false); if(id){const n={...meta,lastPlayed:id,plays:(meta.plays||0)+1,coins:(meta.coins||0)+2};setMeta(n);saveJSON('meta',n);}
     Animated.timing(fade, { toValue: 0, duration: 120, useNativeDriver: true }).start(() => {
       setOpenId(id);
       Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 6 }).start();
@@ -92,9 +96,10 @@ export default function App() {
                 <Text style={styles.gameTitle}>{open.name}</Text>
                 <Text style={styles.gameTag}>{open.tag} · offline</Text>
               </View>
-              <View style={{ width: 74 }} />
+              <Pressable onPress={()=>setShowHow(!showHow)} style={styles.backBtn}><Text style={styles.backText}>? How</Text></Pressable>
             </View>
             <ScrollView contentContainerStyle={styles.gameBody} showsVerticalScrollIndicator={false}>
+              {showHow&&<View style={styles.how}><Text style={styles.howText}>{HOW[open.id]}</Text></View>}
               <open.Comp />
             </ScrollView>
           </View>
@@ -120,6 +125,8 @@ export default function App() {
               </LinearGradient>
             </Pressable>
 
+            <View style={styles.stats}><Text style={styles.stat}>🪙 {meta.coins} coins</Text><Text style={styles.stat}>🔥 {meta.streak} day streak</Text><Pressable onPress={()=>{const v=!sound;setSound(v);setSoundOn(v);saveJSON('sound',v);}}><Text style={styles.stat}>{sound?'🔊 Sound on':'🔇 Muted'}</Text></Pressable></View>
+            {meta.lastPlayed?<Text style={styles.last}>Continue: {GAMES.find(g=>g.id===meta.lastPlayed)?.name} · {meta.plays} plays · +25 coins daily</Text>:null}
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
               {CATS.map((c) => (
                 <Pressable key={c} onPress={() => { buzz(); setCat(c); }} style={[styles.chip, cat === c && styles.chipOn]}>
@@ -167,6 +174,10 @@ const styles = StyleSheet.create({
   playTagText: { fontFamily: FONT, color: C.ink, fontSize: 10, letterSpacing: 1 },
   cardName: { fontFamily: FONT, color: C.cream, fontSize: 17, paddingHorizontal: 12, paddingTop: 10 },
   cardTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, paddingHorizontal: 12, paddingBottom: 12, paddingTop: 2 },
+  stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(0,0,0,0.28)',borderWidth:1.5,borderColor:C.line,borderRadius:16,padding:12},
+  stat:{fontFamily:FONT,color:C.gold2,fontSize:14}, last:{fontFamily:FONT,color:C.muted,textAlign:'center',marginTop:8,fontSize:13},
+  how:{backgroundColor:C.panel,borderWidth:1.5,borderColor:C.gold,borderRadius:16,padding:14,width:'100%'},
+  howText:{fontFamily:FONT,color:C.cream,fontSize:16,textAlign:'center',lineHeight:22},
   footer: { fontFamily: FONT, color: C.muted, textAlign: 'center', marginTop: 22, fontSize: 13 },
   gameHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 10 },
   backBtn: { width: 74, backgroundColor: 'rgba(0,0,0,0.3)', borderWidth: 1.5, borderColor: C.line, borderRadius: 14, paddingVertical: 9, alignItems: 'center' },
