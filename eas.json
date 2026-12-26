@@ -1,1 +1,35 @@
-{"build":{"development":{"developmentClient":true,"distribution":"internal"},"preview":{"distribution":"internal","ios":{"simulator":false}},"production":{"autoIncrement":true,"ios":{"image":"macos-sequoia-15.6-xcode-26.0"}}},"cli":{"appVersionSource":"remote","version":">= 12.0.0"},"submit":{"production":{"android":{"releaseStatus":"draft","track":"internal"},"ios":{"ascAppId":"TODO-CREATE-ASC-APP"}}}}
+{
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
+    "preview": {
+      "distribution": "internal",
+      "ios": {
+        "simulator": false
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "ios": {
+        "image": "macos-sequoia-15.6-xcode-26.0"
+      }
+    }
+  },
+  "cli": {
+    "appVersionSource": "remote",
+    "version": ">= 12.0.0"
+  },
+  "submit": {
+    "production": {
+      "android": {
+        "releaseStatus": "draft",
+        "track": "internal"
+      },
+      "ios": {
+        "ascAppId": "6852347616"
+      }
+    }
+  }
+}
