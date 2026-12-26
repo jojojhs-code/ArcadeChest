@@ -1,16 +1,24 @@
-// AdMob wiring, Maya pattern. TODO(parent browser): create Arcade Chest AdMob
-// apps (iOS bundle com.vitaiq.arcadechest + Android same package), units
-// banner/interstitial/rewarded, family-safe G rating + category blocks, then
-// fill REAL_UNITS + app.json plugin App IDs. Until then production serves NO
-// ads (null units) and __DEV__ uses Google TestIds. Never reuse Maya units.
+// AdMob wiring, Maya pattern. Arcade Chest AdMob apps created 2026-12-26
+// (iOS bundle com.vitaiq.arcadechest + Android same package), units
+// banner/interstitial/rewarded below + app.json plugin App IDs, family-safe
+// G rating + category blocks in console. __DEV__ uses Google TestIds.
+// Never reuse Maya units.
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AdPlacement, adPlacementEnabled, anyAdPlacementEnabled } from './adsConfig';
 let adsModule: any = null;
 try { adsModule = require('react-native-google-mobile-ads'); } catch { adsModule = null; }
 export const REAL_UNITS: Record<'ios'|'android', Record<'banner'|'interstitial'|'rewarded', string|null>> = {
-  ios: { banner: null, interstitial: null, rewarded: null },
-  android: { banner: null, interstitial: null, rewarded: null },
+  ios: {
+    banner: 'ca-app-pub-2656311439085627/9097381804',
+    interstitial: 'ca-app-pub-2656311439085627/6471218469',
+    rewarded: 'ca-app-pub-2656311439085627/3845055127',
+  },
+  android: {
+    banner: 'ca-app-pub-2656311439085627/8948887198',
+    interstitial: 'ca-app-pub-2656311439085627/5241897272',
+    rewarded: 'ca-app-pub-2656311439085627/3685273028',
+  },
 };
 export type AdKind = 'banner'|'interstitial'|'rewarded';
 export function adUnitId(kind: AdKind): string | null {
