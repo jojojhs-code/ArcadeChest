@@ -2,11 +2,11 @@
   "expo": {
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#062A30",
+        "backgroundColor": "#00404F",
         "foregroundImage": "./assets/adaptive-icon.png"
       },
       "package": "com.vitaiq.arcadechest",
-      "versionCode": 2
+      "versionCode": 3
     },
     "extra": {
       "eas": {
@@ -15,7 +15,7 @@
     },
     "icon": "./assets/icon.png",
     "ios": {
-      "buildNumber": "2",
+      "buildNumber": "3",
       "bundleIdentifier": "com.vitaiq.arcadechest",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
@@ -33,7 +33,7 @@
     "scheme": "arcadechest",
     "slug": "arcadechest",
     "splash": {
-      "backgroundColor": "#062A30",
+      "backgroundColor": "#00404F",
       "image": "./assets/splash.png",
       "resizeMode": "contain"
     },
