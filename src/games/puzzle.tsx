@@ -1,9 +1,63 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Dimensions, Pressable, StyleSheet, Text, View } from 'react-native';
+import { Animated, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { C, FONT, FONT2, shadow } from '../theme';
-import { Banner, Btn, Pill, Row, buzz, rnd, saveBest, shuffle } from '../ui';
+import { Banner, Pill, Row, buzz, rnd, saveBest, shuffle } from '../ui';
 
-const BW = Math.min(Dimensions.get('window').width - 32, 380);
+/**
+ * Height-aware one-screen layout. The app shell reserves ~106px for its header
+ * (52 top padding + title row) plus bottom padding, so `avail` is the height a
+ * game may actually use. Every board/keyboard below is sized from BOTH bw and
+ * avail so nothing needs scrolling on small phones and boards grow on large ones.
+ */
+function useLayout() {
+  const { width, height } = useWindowDimensions();
+  const bw = Math.min(width - 32, 430);
+  const avail = Math.max(430, height - 128);
+  return { bw, avail, compact: avail < 600 };
+}
+
+/** Vivid local palette (brighter than the shared deep-teal panels). */
+const V = {
+  cyan: '#0891B2', cyanBright: '#22D3EE', tealVivid: '#14B8A6', tealDeep: '#0D9488',
+  blue: '#2563EB', purple: '#7C3AED', green: '#22C55E', red: '#F43F5E',
+  gold: '#FBBF24', boardBg: '#0B3B4A', keyBg: '#155E75', keyBg2: '#0E7490',
+};
+
+/** Full-width action button, always >=48px tall (shared Btn small is ~37px). */
+function ActionBtn({ label, onPress, tone = 'cyan', disabled }: {
+  label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple'; disabled?: boolean;
+}) {
+  const bg = tone === 'gold' ? V.gold : tone === 'red' ? V.red : tone === 'purple' ? V.purple : V.keyBg2;
+  return (
+    <Pressable
+      accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
+      onPress={() => { buzz(); onPress(); }} hitSlop={{ top: 4, bottom: 4 }}
+      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
+      <Text style={[styles.actionBtnText, tone === 'gold' && { color: C.ink }]} numberOfLines={1}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Selectable chip, always >=44px tall, shares the row width evenly. */
+function Chip({ label, on, onPress }: { label: string; on?: boolean; onPress: () => void }) {
+  return (
+    <Pressable
+      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: !!on }}
+      onPress={onPress} hitSlop={{ top: 4, bottom: 4 }}
+      style={({ pressed }) => [styles.chip, on && styles.chipOn, pressed && { opacity: 0.8 }]}>
+      <Text style={[styles.chipText, on && { color: C.ink }]} numberOfLines={1}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Win/lose banner overlaid on the board: clear result, zero layout shift. */
+function Overlay({ text, tone }: { text: string; tone: 'gold' | 'red' }) {
+  return (
+    <View pointerEvents="none" style={styles.overlay}>
+      <Banner text={text} tone={tone} />
+    </View>
+  );
+}
 
 /** Spring pop whenever `dep` changes (and on mount). */
 function Pop({ children, dep }: { children: React.ReactNode; dep: string | number | boolean }) {
@@ -22,28 +76,73 @@ const SUDOKU_REMOVE: Record<SudokuDiff, number> = { Easy: 32, Medium: 40, Hard: 
 
 function makeSudoku(removeTarget = 40) {
   const bandOrder = () => shuffle([0, 1, 2]).flatMap((b) => shuffle([0, 1, 2]).map((i) => b * 3 + i));
-  const rows = bandOrder();
-  const cols = bandOrder();
-  const digits = shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
-  const solution: number[] = new Array(81).fill(0);
-  for (let r = 0; r < 9; r++)
-    for (let c = 0; c < 9; c++) {
-      const pr = rows[r];
-      const pc = cols[c];
-      solution[r * 9 + c] = digits[(3 * (pr % 3) + Math.floor(pr / 3) + pc) % 9];
+  // Count solutions up to `limit`, always branching on the most-constrained
+  // empty cell (MRV). The old first-empty search could stall for seconds on
+  // Hard removals; MRV keeps every uniqueness check near-instant.
+  const countSolutions = (b: number[], limit = 2): number => {
+    let best = -1;
+    let bestCands: number[] | null = null;
+    for (let i = 0; i < 81; i++) {
+      if (b[i]) continue;
+      const r = Math.floor(i / 9);
+      const c = i % 9;
+      const used = new Set<number>();
+      for (let k = 0; k < 9; k++) {
+        used.add(b[r * 9 + k]);
+        used.add(b[k * 9 + c]);
+        used.add(b[(Math.floor(r / 3) * 3 + Math.floor(k / 3)) * 9 + Math.floor(c / 3) * 3 + (k % 3)]);
+      }
+      const cands = [1, 2, 3, 4, 5, 6, 7, 8, 9].filter((d) => !used.has(d));
+      if (!cands.length) return 0;
+      if (!bestCands || cands.length < bestCands.length) {
+        best = i;
+        bestCands = cands;
+        if (cands.length === 1) break;
+      }
     }
-  const board = [...solution];
-  const given = new Array<boolean>(81).fill(true);
-  const countSolutions=(b:number[],limit=2):number=>{const i=b.indexOf(0); if(i<0)return 1; let total=0; const r=Math.floor(i/9),c=i%9;
-    for(let d=1;d<=9;d++){let ok=true; for(let k=0;k<9;k++){if(b[r*9+k]===d||b[k*9+c]===d||b[(Math.floor(r/3)*3+Math.floor(k/3))*9+Math.floor(c/3)*3+(k%3)]===d){ok=false;break;}}
-      if(!ok)continue; b[i]=d; total+=countSolutions(b,limit); b[i]=0; if(total>=limit)return total;} return total;};
-  let removed=0;
-  for(const i of shuffle(Array.from({length:81},(_,i)=>i))){ if(removed>=removeTarget)break; const keep=board[i]; board[i]=0;
-    if(countSolutions([...board])!==1){board[i]=keep;} else {given[i]=false; removed++;} }
+    if (best < 0) return 1;
+    let total = 0;
+    for (const d of bestCands as number[]) {
+      b[best] = d;
+      total += countSolutions(b, limit);
+      b[best] = 0;
+      if (total >= limit) return total;
+    }
+    return total;
+  };
+  // A single removal pass sometimes stalls short of the target (puzzle easier
+  // than its label). Retry fresh grids and keep the best, so Hard is Hard.
+  let bestResult: { solution: number[]; board: number[]; given: boolean[]; removed: number } | null = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const rows = bandOrder();
+    const cols = bandOrder();
+    const digits = shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const solution: number[] = new Array(81).fill(0);
+    for (let r = 0; r < 9; r++)
+      for (let c = 0; c < 9; c++) {
+        const pr = rows[r];
+        const pc = cols[c];
+        solution[r * 9 + c] = digits[(3 * (pr % 3) + Math.floor(pr / 3) + pc) % 9];
+      }
+    const board = [...solution];
+    const given = new Array<boolean>(81).fill(true);
+    let removed = 0;
+    for (const i of shuffle(Array.from({ length: 81 }, (_, i) => i))) {
+      if (removed >= removeTarget) break;
+      const keep = board[i];
+      board[i] = 0;
+      if (countSolutions([...board]) !== 1) board[i] = keep;
+      else { given[i] = false; removed++; }
+    }
+    if (!bestResult || removed > bestResult.removed) bestResult = { solution, board, given, removed };
+    if (removed >= removeTarget) break;
+  }
+  const { solution, board, given } = bestResult as { solution: number[]; board: number[]; given: boolean[] };
   return { solution, board, given };
 }
 
 export function SudokuGame() {
+  const { bw, avail, compact } = useLayout();
   const [diff, setDiff] = useState<SudokuDiff>('Medium');
   const [game, setGame] = useState(() => makeSudoku(SUDOKU_REMOVE.Medium));
   const [board, setBoard] = useState<number[]>(game.board);
@@ -53,17 +152,17 @@ export function SudokuGame() {
   const [secs, setSecs] = useState(0);
   const [sel, setSel] = useState(-1);
   const [mistakes, setMistakes] = useState(0);
-  const [history, setHistory] = useState<{ board: number[]; notes: number[][]; mistakes: number; hints: number }[]>([]);
+  const [history, setHistory] = useState<{ board: number[]; notes: number[][] }[]>([]);
   const wonRef = useRef(false);
-  const pushHistory = () => setHistory((h) => [...h.slice(-99), { board, notes, mistakes, hints }]);
+  const pushHistory = () => setHistory((h) => [...h.slice(-99), { board, notes }]);
   const undo = () => {
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
     setBoard(last.board);
     setNotes(last.notes);
-    setMistakes(last.mistakes);
-    setHints(last.hints);
+    // Mistakes/hints are monotonic: undoing must not refund the penalty or
+    // let a spent hint be re-spent for free.
     wonRef.current = false;
     buzz('light');
   };
@@ -86,6 +185,8 @@ export function SudokuGame() {
 
   const filled = board.filter((v) => v !== 0).length;
   const won = filled === 81 && conflicts.size === 0;
+  const lost = !won && mistakes >= 5;
+  const over = won || lost;
 
   useEffect(() => {
     if (won && !wonRef.current) {
@@ -97,10 +198,10 @@ export function SudokuGame() {
   }, [won, mistakes, diff, hints, secs]);
 
   useEffect(() => {
-    if (won) return;
-    const t = setInterval(() => setSecs((s) => s + 1), 1000);
+    if (over) return;
+    const t = setInterval(() => setSecs((s) => Math.min(3599, s + 1)), 1000);
     return () => clearInterval(t);
-  }, [won]);
+  }, [over]);
 
   const newGame = (d: SudokuDiff = diff) => {
     const g = makeSudoku(SUDOKU_REMOVE[d]);
@@ -131,7 +232,10 @@ export function SudokuGame() {
   };
 
   const place = (d: number) => {
-    if (sel < 0 || game.given[sel] || won) return;
+    if (sel < 0 || game.given[sel] || over) return;
+    // A digit already placed 9 times is complete; placing it again can only
+    // create a conflict (and farm mistakes), so refuse it.
+    if (d !== 0 && board[sel] !== d && board.filter((v) => v === d).length >= 9) { buzz('error'); return; }
     if (notesMode && d !== 0) {
       if (board[sel] !== 0) return;
       pushHistory();
@@ -153,14 +257,17 @@ export function SudokuGame() {
     next[sel] = d;
     setBoard(next);
     if (d !== 0) setNotes((prev) => clearPeerNotes(sel, d, prev.map((ns, j) => (j === sel ? [] : ns))));
-    if (d !== 0 && d !== game.solution[sel]) {
+    // Only count a mistake when a fresh wrong digit lands; swapping one wrong
+    // digit for another in the same cell is the same mistake, not a new one.
+    const prevWrong = board[sel] !== 0 && board[sel] !== game.solution[sel];
+    if (d !== 0 && d !== game.solution[sel] && !prevWrong) {
       setMistakes((m) => m + 1);
       buzz('error');
     } else buzz('light');
   };
 
   const useHint = () => {
-    if (won) return;
+    if (over) return;
     // Reveal the selected cell if it is empty/wrong, else the first empty/wrong cell.
     let i = sel >= 0 && !game.given[sel] && board[sel] !== game.solution[sel] ? sel : -1;
     if (i < 0) i = board.findIndex((v, j) => !game.given[j] && v !== game.solution[j]);
@@ -176,34 +283,26 @@ export function SudokuGame() {
     buzz('success');
   };
 
-  const cell = Math.floor((BW - 42) / 9);
+  const cell = Math.max(26, Math.min(46, Math.floor(Math.min(bw, avail - (compact ? 276 : 294)) / 9)));
   const selVal = sel >= 0 ? board[sel] : 0;
   const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
       <Row>
         <Pill label="TIME" value={clock} />
-        <Pill label="MISTAKES" value={mistakes} />
+        <Pill label="MISTAKES" value={`${mistakes}/5`} />
         <Pill label="LEFT" value={81 - filled} />
       </Row>
       <View style={styles.chipRow}>
         {(['Easy', 'Medium', 'Hard'] as SudokuDiff[]).map((d) => (
-          <Pressable key={d} onPress={() => newGame(d)} style={[styles.chip, diff === d && styles.chipOn]}>
-            <Text style={[styles.chipText, diff === d && { color: C.ink }]}>{d === 'Medium' ? 'Med' : d}</Text>
-          </Pressable>
+          <Chip key={d} label={d === 'Medium' ? 'Med' : d} on={diff === d} onPress={() => newGame(d)} />
         ))}
-        <Pressable onPress={() => setNotesMode((n) => !n)} style={[styles.chip, notesMode && styles.chipOn]}>
-          <Text style={[styles.chipText, notesMode && { color: C.ink }]}>✎ Notes</Text>
-        </Pressable>
-        <Pressable onPress={useHint} style={styles.chip}>
-          <Text style={styles.chipText}>Hint·{hints}</Text>
-        </Pressable>
-        <Pressable onPress={undo} style={[styles.chip, !history.length && { opacity: 0.4 }]}>
-          <Text style={styles.chipText}>↩ Undo</Text>
-        </Pressable>
+        <Chip label="✎ Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
+        <Chip label={`Hint·${hints}`} onPress={useHint} />
+        <Chip label="↩ Undo" onPress={undo} />
       </View>
-      {won ? <Banner text="Puzzle complete. Brilliant!" tone="gold" /> : null}
+      <View style={{ position: 'relative' }}>
       <View style={[styles.sudokuBoard, { width: cell * 9 + 6, height: cell * 9 + 6 }]}>
         {board.map((v, i) => {
           const r = Math.floor(i / 9);
@@ -215,13 +314,15 @@ export function SudokuGame() {
           return (
             <Pressable
               key={i}
+              accessibilityRole="button"
+              accessibilityLabel={`Row ${r + 1} column ${c + 1}${v ? `, ${v}` : ', empty'}${game.given[i] ? ', clue' : ''}`}
               onPress={() => setSel(i)}
               style={{
                 width: cell,
                 height: cell,
                 alignItems: 'center',
                 justifyContent: 'center',
-                backgroundColor: bad ? 'rgba(242,96,76,0.55)' : isSel ? C.gold : same ? 'rgba(45,212,191,0.45)' : peer ? 'rgba(255,247,224,0.10)' : 'transparent',
+                backgroundColor: bad ? 'rgba(244,63,94,0.75)' : isSel ? V.gold : same ? 'rgba(34,211,238,0.55)' : peer ? 'rgba(34,211,238,0.16)' : (Math.floor(r / 3) + Math.floor(c / 3)) % 2 ? 'rgba(37,99,235,0.14)' : 'transparent',
                 borderRightWidth: c === 8 ? 0 : c % 3 === 2 ? 2.5 : 0.75,
                 borderBottomWidth: r === 8 ? 0 : r % 3 === 2 ? 2.5 : 0.75,
                 borderColor: (c%3===2||r%3===2)?'rgba(255,217,112,0.85)':C.line,
@@ -232,7 +333,7 @@ export function SudokuGame() {
                     style={{
                       fontFamily: game.given[i] ? FONT2 : FONT,
                       fontSize: cell * 0.52,
-                      color: bad ? '#fff' : isSel ? C.ink : game.given[i] ? C.cream : C.tealBright,
+                      color: bad ? '#fff' : isSel ? C.ink : game.given[i] ? '#FFFFFF' : V.cyanBright,
                     }}>
                     {v}
                   </Text>
@@ -259,8 +360,13 @@ export function SudokuGame() {
           );
         })}
       </View>
-      <Text style={styles.hint}>
-        {notesMode
+      {won ? <Overlay text="Puzzle complete. Brilliant!" tone="gold" /> : null}
+      {lost ? <Overlay text="5 mistakes — game over. Tap New Game!" tone="red" /> : null}
+      </View>
+      <Text style={styles.hint} numberOfLines={1}>
+        {over
+          ? won ? 'Tap New Game for another puzzle' : 'Out of mistakes — tap New Game to retry'
+          : notesMode
           ? 'Notes mode: tap numbers to pencil-mark the gold cell'
           : sel < 0
             ? 'Tap a cell, then tap a number'
@@ -271,19 +377,28 @@ export function SudokuGame() {
       <View style={styles.padRow}>
         {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => {
           const count = board.filter((v) => v === d).length;
+          const done = count >= 9;
           return (
-            <Pressable key={d} onPress={() => place(d)} style={[styles.padKey, count >= 9 && { opacity: 0.35 }]}>
-              <Text style={styles.padKeyText}>{d}</Text>
-              <Text style={styles.padKeySub}>{Math.max(0,9 - count)}</Text>
+            <Pressable
+              key={d} accessibilityRole="button" accessibilityLabel={`Place ${d}, ${Math.max(0, 9 - count)} left`}
+              onPress={() => place(d)} hitSlop={{ top: 4, bottom: 4 }}
+              style={({ pressed }) => [styles.padKey, selVal === d && { backgroundColor: V.gold }, done && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
+              <Text style={[styles.padKeyText, selVal === d && { color: C.ink }]}>{d}</Text>
+              <Text style={[styles.padKeySub, selVal === d && { color: C.ink }]}>{done ? '✓' : Math.max(0, 9 - count)}</Text>
             </Pressable>
           );
         })}
-        <Pressable onPress={() => place(0)} style={[styles.padKey, { backgroundColor: C.red }]}>
-          <Text style={[styles.padKeyText, { color: '#fff' }]}>X</Text>
+        <Pressable
+          accessibilityRole="button" accessibilityLabel="Erase cell"
+          onPress={() => place(0)} hitSlop={{ top: 4, bottom: 4 }}
+          style={({ pressed }) => [styles.padKey, { backgroundColor: V.red }, pressed && { transform: [{ scale: 0.93 }] }]}>
+          <Text style={[styles.padKeyText, { color: '#fff' }]}>⌫</Text>
           <Text style={[styles.padKeySub, { color: '#fff' }]}>erase</Text>
         </Pressable>
       </View>
-      <Btn label="New Game" gold onPress={() => newGame()} />
+      <View style={styles.actionRow}>
+        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+      </View>
     </View>
   );
 }
@@ -294,10 +409,11 @@ type MCell = { mine: boolean; rev: boolean; flag: boolean; n: number };
 type MineDiff = 'Easy' | 'Medium' | 'Hard';
 const MINE_CFG: Record<MineDiff, { rows: number; cols: number; mines: number; base: number }> = {
   Easy: { rows: 9, cols: 9, mines: 10, base: 1000 },
-  Medium: { rows: 12, cols: 12, mines: 24, base: 1600 },
-  Hard: { rows: 14, cols: 14, mines: 40, base: 2400 },
+  Medium: { rows: 11, cols: 10, mines: 22, base: 1600 },
+  Hard: { rows: 12, cols: 12, mines: 34, base: 2400 },
 };
-const MINE_COLORS = ['', C.tealBright, C.green, C.red, C.purple, C.gold, C.pink, C.blue, C.cream];
+const MINE_HINTS_MAX = 3;
+const MINE_COLORS = ['', '#22D3EE', '#4ADE80', '#FB7185', '#C084FC', '#FBBF24', '#F472B6', '#60A5FA', '#FFFFFF'];
 
 function neighbors(i: number, rows: number, cols: number): number[] {
   const r = Math.floor(i / cols);
@@ -325,6 +441,7 @@ function flood(next: MCell[], i: number, rows: number, cols: number) {
 }
 
 export function MinesweeperGame() {
+  const { bw, avail, compact } = useLayout();
   const [diff, setDiff] = useState<MineDiff>('Easy');
   const cfg = MINE_CFG[diff];
   const total = cfg.rows * cfg.cols;
@@ -338,10 +455,11 @@ export function MinesweeperGame() {
   const [secs, setSecs] = useState(0);
   const [hintIdx, setHintIdx] = useState(-1);
   const [hints, setHints] = useState(0);
+  const [boomIdx, setBoomIdx] = useState(-1);
 
   useEffect(() => {
     if (!started || over) return;
-    const t = setInterval(() => setSecs((s) => s + 1), 1000);
+    const t = setInterval(() => setSecs((s) => Math.min(999, s + 1)), 1000);
     return () => clearInterval(t);
   }, [started, over]);
 
@@ -358,6 +476,7 @@ export function MinesweeperGame() {
     setSecs(0);
     setHintIdx(-1);
     setHints(0);
+    setBoomIdx(-1);
   };
 
   const toggleFlag = (i: number) => {
@@ -374,8 +493,9 @@ export function MinesweeperGame() {
   };
 
   /** Commit a dug board: handles the loss reveal, the win check and scoring in one update. */
-  const commit = (next: MCell[], hitMine: boolean) => {
+  const commit = (next: MCell[], hitMine: boolean, boom = -1) => {
     if (hitMine) {
+      setBoomIdx(boom);
       next.forEach((c) => {
         if (c.mine) c.rev = true;
       });
@@ -410,7 +530,8 @@ export function MinesweeperGame() {
       const targets = ns.filter((j) => !cells[j].rev && !cells[j].flag);
       if (!targets.length) return;
       const next = cells.map((c) => ({ ...c }));
-      if (targets.some((j) => next[j].mine)) return commit(next, true);
+      const boom = targets.find((j) => next[j].mine);
+      if (boom !== undefined) return commit(next, true, boom);
       targets.forEach((j) => flood(next, j, cfg.rows, cfg.cols));
       commit(next, false);
       return;
@@ -429,13 +550,13 @@ export function MinesweeperGame() {
       for (let k = 0; k < total; k++) next[k].n = neighbors(k, cfg.rows, cfg.cols).filter((j) => next[j].mine).length;
       setStarted(true);
     }
-    if (next[i].mine) return commit(next, true);
+    if (next[i].mine) return commit(next, true, i);
     flood(next, i, cfg.rows, cfg.cols);
     commit(next, false);
   };
 
   const useHint = () => {
-    if (over || !started) {
+    if (over || !started || hints >= MINE_HINTS_MAX) {
       buzz('error');
       return;
     }
@@ -449,9 +570,9 @@ export function MinesweeperGame() {
     buzz('success');
   };
 
-  const cell = Math.floor((BW - 6) / cfg.cols);
+  const cell = Math.max(22, Math.min(Math.floor((bw - 6) / cfg.cols), Math.floor((avail - (compact ? 213 : 231)) / cfg.rows)));
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
       <Row>
         <Pill label="MINES LEFT" value={cfg.mines - flags} />
         <Pill label="TIME" value={`${secs}s`} />
@@ -459,34 +580,34 @@ export function MinesweeperGame() {
       </Row>
       <View style={styles.chipRow}>
         {(['Easy', 'Medium', 'Hard'] as MineDiff[]).map((d) => (
-          <Pressable key={d} onPress={() => newGame(d)} style={[styles.chip, diff === d && styles.chipOn]}>
-            <Text style={[styles.chipText, diff === d && { color: C.ink }]}>
-              {d === 'Medium' ? 'Med' : d} {MINE_CFG[d].cols}×{MINE_CFG[d].rows}·{MINE_CFG[d].mines}
-            </Text>
-          </Pressable>
+          <Chip key={d} label={`${d === 'Medium' ? 'Med' : d} ${MINE_CFG[d].cols}×${MINE_CFG[d].rows}·${MINE_CFG[d].mines}`} on={diff === d} onPress={() => newGame(d)} />
         ))}
       </View>
-      {over === 'win' ? <Banner text={`Field cleared in ${secs}s!`} tone="gold" /> : null}
-      {over === 'lose' ? <Banner text="Boom! That was a mine." tone="red" /> : null}
+      <View style={{ position: 'relative' }}>
       <View style={[styles.mineBoard, { width: cell * cfg.cols + 6, height: cell * cfg.rows + 6 }]}>
         {cells.map((c, i) => (
           <Pressable
             key={i}
+            accessibilityRole="button"
+            accessibilityLabel={`Tile ${i + 1}${c.flag ? ', flagged' : c.rev ? (c.mine ? ', mine' : `, ${c.n} nearby`) : ''}`}
             onPress={() => tap(i)}
             onLongPress={() => toggleFlag(i)}
             delayLongPress={250}
-            style={{
+            style={({ pressed }) => ({
               width: cell,
               height: cell,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: c.rev ? (c.mine ? C.red : 'rgba(0,0,0,0.32)') : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? C.panel2 : C.panel,
+              backgroundColor: i === boomIdx ? '#F43F5E' : c.rev ? (c.mine ? 'rgba(244,63,94,0.45)' : 'rgba(2,32,44,0.55)') : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? V.tealVivid : V.tealDeep,
               borderWidth: i === hintIdx ? 3 : 0.75,
-              borderColor: i === hintIdx ? C.gold : 'rgba(6,42,48,0.7)',
+              borderColor: i === hintIdx ? V.gold : 'rgba(6,42,48,0.55)',
               borderRadius: 4,
-            }}>
-            {c.flag && !c.rev ? (
-              <Pop dep={`f${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: C.gold }}>⚑</Text></Pop>
+              opacity: pressed && !c.rev ? 0.75 : 1,
+            })}>
+            {over === 'lose' && c.flag && !c.mine ? (
+              <Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: '#FB7185' }}>✕</Text>
+            ) : c.flag && !c.rev ? (
+              <Pop dep={`f${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: '#FDE68A' }}>⚑</Text></Pop>
             ) : c.rev && c.mine ? (
               <Pop dep={`m${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.6, color: '#fff' }}>✸</Text></Pop>
             ) : c.rev && c.n > 0 ? (
@@ -495,18 +616,23 @@ export function MinesweeperGame() {
           </Pressable>
         ))}
       </View>
-      <Text style={styles.hint}>
-        {hintIdx >= 0
-          ? 'The gold-ringed tile is safe to dig'
-          : flagMode
-            ? 'Flag mode: tap a tile to plant or lift a flag'
-            : 'Tap to dig. Long-press to flag. Tap a satisfied number to chord.'}
+      {over === 'win' ? <Overlay text={`Field cleared in ${secs}s!`} tone="gold" /> : null}
+      {over === 'lose' ? <Overlay text="Boom! That was a mine." tone="red" /> : null}
+      </View>
+      <Text style={styles.hint} numberOfLines={1}>
+        {over
+          ? over === 'win' ? 'Tap New Game for a fresh field' : '✕ marks a wrong flag — tap New Game'
+          : hintIdx >= 0
+            ? 'The gold-ringed tile is safe to dig'
+            : flagMode
+              ? 'Flag mode: tap a tile to plant or lift a flag'
+              : 'Tap to dig · long-press to flag · tap a number to chord'}
       </Text>
-      <Row>
-        <Btn label={flagMode ? '⚑ Flag: ON' : '⚑ Flag: OFF'} small gold={flagMode} onPress={() => setFlagMode((f) => !f)} />
-        <Btn label={`Hint·${hints}`} small onPress={useHint} />
-        <Btn label="New Game" small gold onPress={() => newGame()} />
-      </Row>
+      <View style={styles.actionRow}>
+        <ActionBtn label={flagMode ? '⚑ Flag: ON' : '⚑ Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
+        <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX || !!over} onPress={useHint} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+      </View>
     </View>
   );
 }
@@ -590,6 +716,7 @@ function sendToFoundation(s: SolState, sel: NonNullable<Sel>): SolState | null {
 }
 
 export function SolitaireGame() {
+  const { bw, avail, compact } = useLayout();
   const [st, setSt] = useState<SolState>(dealSolitaire);
   const [sel, setSel] = useState<Sel>(null);
   const [history, setHistory] = useState<SolState[]>([]);
@@ -601,7 +728,8 @@ export function SolitaireGame() {
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
-    setSt(last);
+    // Move counter is monotonic: undo restores the cards, not the score.
+    setSt({ ...last, moves: Math.max(last.moves, st.moves) });
     setSel(null);
     setHintMsg('');
     wonRef.current = false;
@@ -694,6 +822,7 @@ export function SolitaireGame() {
     if (isDouble) {
       const moved = sendToFoundation(st, next);
       if (moved) {
+        lastTap.current = { id: -1, t: 0 };
         pushHistory();
         setSt(moved);
         setSel(null);
@@ -705,6 +834,10 @@ export function SolitaireGame() {
     // If a different card is already selected, tapping a tableau card means "move onto its column".
     if (sel && next.src === 'tab' && !(sel.src === 'tab' && sel.col === next.col)) {
       if (tryMoveToTableau(next.col)) return;
+      // Tapped the destination column's top card but the move is illegal:
+      // keep the selection and say so, instead of reselecting the destination.
+      // Tapping a buried card still picks up that sequence instead.
+      if (next.idx === st.tab[next.col].length - 1) { buzz('error'); return; }
     }
     if (sel && sel.src === next.src && sel.col === next.col && sel.idx === next.idx) setSel(null);
     else {
@@ -786,22 +919,42 @@ export function SolitaireGame() {
       setSel(cands[0].sel);
       setHintMsg(cands[0].text);
       buzz('success');
-    } else if (st.stock.length || st.waste.length) {
-      setSel(null);
+      return;
+    }
+    // No move on the table. Cycling the stock only helps if some buried card
+    // could ever land on a foundation/tableau as things stand; otherwise the
+    // game is genuinely stuck and "draw" would loop forever.
+    const buried = [...st.stock, ...st.waste];
+    const buriedPlayable = buried.some(
+      (c) => canFoundation(c, st.found[c.suit], c.suit) || st.tab.some((pile) => canTableau(c, pile)),
+    );
+    setSel(null);
+    if (buriedPlayable) {
       setHintMsg(st.stock.length ? 'Hint: draw from the stock' : 'Hint: tap the stock slot to recycle the waste');
       buzz('success');
     } else {
-      setHintMsg('No moves left — start a New Game');
+      setHintMsg('No moves left — Undo or start a New Game');
       buzz('error');
     }
   };
 
   const gap = 6;
-  const cardW = Math.floor((BW - gap * 6) / 7);
-  const cardH = Math.round(cardW * 1.38);
+  const cardW = Math.floor((bw - gap * 6) / 7);
+  // Chrome: pills 52 + hint 20 + actions 48 + gaps. Split what's left between
+  // the top row and the tableau; shrink card height, then fan offsets, so a
+  // long column compresses instead of scrolling.
+  const cardsAvail = avail - (compact ? 160 : 176);
   const maxLen = Math.max(1, ...st.tab.map((p) => p.length));
-  const offUp = maxLen > 12 ? 13 : maxLen > 9 ? 16 : 20;
-  const offDown = 9;
+  const maxDown = Math.max(0, ...st.tab.map((p) => p.filter((c) => !c.up).length));
+  let cardH = Math.round(cardW * 1.38);
+  let tabAvail = cardsAvail - cardH - gap;
+  const offDown = 8;
+  let offUp = maxLen > 1 ? Math.floor((tabAvail - cardH - maxDown * offDown) / Math.max(1, maxLen - 1 - maxDown)) : 22;
+  offUp = Math.max(11, Math.min(22, offUp));
+  if (cardH + (maxLen - 1) * offUp > tabAvail) {
+    cardH = Math.max(46, tabAvail - (maxLen - 1) * offUp);
+    tabAvail = cardsAvail - cardH - gap;
+  }
   const colHeight = (pile: Card[]) =>
     pile.length === 0 ? cardH : cardH + pile.slice(0, -1).reduce((a, c) => a + (c.up ? offUp : offDown), 0);
   const tabH = Math.max(cardH, ...st.tab.map(colHeight));
@@ -813,30 +966,38 @@ export function SolitaireGame() {
     const red = isRed(card);
     const inner = card.up ? (
       <View style={[styles.cardFace, { width: cardW, height: cardH }, selected && styles.cardSel]}>
-        <Text style={[styles.cardRank, { color: red ? C.red : C.ink, fontSize: cardW * 0.34 }]}>{RANKS[card.rank]}</Text>
-        <Text style={[styles.cardSuit, { color: red ? C.red : C.ink, fontSize: cardW * 0.42 }]}>{SUITS[card.suit]}</Text>
+        <Text style={[styles.cardRank, { color: red ? '#E11D48' : '#111827', fontSize: cardW * 0.34 }]}>{RANKS[card.rank]}</Text>
+        <Text style={[styles.cardSuit, { color: red ? '#E11D48' : '#111827', fontSize: cardW * 0.42 }]}>{SUITS[card.suit]}</Text>
       </View>
     ) : (
       <View style={[styles.cardBack, { width: cardW, height: cardH }, selected && styles.cardSel]}>
         <Text style={{ color: C.gold2, fontSize: cardW * 0.4, fontFamily: FONT2 }}>◆</Text>
       </View>
     );
-    return onPress ? <Pressable onPress={onPress}>{inner}</Pressable> : inner;
+    return onPress ? (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={card.up ? `${RANKS[card.rank]} of ${SUITS[card.suit]}` : 'Face-down card'}
+        onPress={onPress}
+        style={({ pressed }) => (pressed ? { opacity: 0.8 } : null)}>
+        {inner}
+      </Pressable>
+    ) : inner;
   };
 
   const wasteTop = st.waste[st.waste.length - 1];
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
       <Row>
         <Pill label="MOVES" value={st.moves} />
         <Pill label="FOUNDATION" value={`${foundCount}/52`} />
         <Pill label="STOCK" value={st.stock.length} />
       </Row>
-      {won ? <Banner text="You win! Every card home." tone="gold" /> : null}
 
       {/* Top row: stock, waste, spacer, 4 foundations */}
-      <View style={{ flexDirection: 'row', gap, width: BW, justifyContent: 'space-between' }}>
+      <View style={{ flexDirection: 'row', gap, width: bw, justifyContent: 'space-between', position: 'relative' }}>
+        {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
         <Pressable onPress={drawStock}>
           {st.stock.length ? (
             renderCard(st.stock[st.stock.length - 1], false)
@@ -848,9 +1009,18 @@ export function SolitaireGame() {
         </Pressable>
         <View style={{ width: cardW, height: cardH }}>
           {wasteTop ? (
-            renderCard(wasteTop, isSelected('waste', 0, st.waste.length - 1), () =>
-              tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop),
-            )
+            <>
+              {/* Fan the last drawn cards into the spacer so Draw 3 is readable;
+                  only the top card is tappable. */}
+              {st.waste.slice(-3, -1).map((c, k, arr) => (
+                <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: (arr.length - k) * 13, top: 0, opacity: 0.85 }}>
+                  {renderCard(c, false)}
+                </View>
+              ))}
+              {renderCard(wasteTop, isSelected('waste', 0, st.waste.length - 1), () =>
+                tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop),
+              )}
+            </>
           ) : (
             <View style={[styles.cardSlot, { width: cardW, height: cardH }]} />
           )}
@@ -873,7 +1043,7 @@ export function SolitaireGame() {
       </View>
 
       {/* Tableau */}
-      <View style={{ flexDirection: 'row', gap, width: BW, height: tabH }}>
+      <View style={{ flexDirection: 'row', gap, width: bw, height: tabH }}>
         {st.tab.map((pile, col) => {
           let y = 0;
           const tops = pile.map((c) => {
@@ -883,12 +1053,17 @@ export function SolitaireGame() {
           });
           return (
             <View key={col} style={{ width: cardW, height: tabH }}>
+              {/* Whole column is the drop target, not just the empty slot:
+                  tapping anywhere below the pile moves the selection there. */}
               <Pressable
+                accessibilityRole="button" accessibilityLabel={`Column ${col + 1}`}
                 onPress={() => {
                   if (!tryMoveToTableau(col) && sel) buzz('error');
                 }}
-                style={[styles.cardSlot, { width: cardW, height: cardH, position: 'absolute', top: 0, left: 0 }]}>
-                <Text style={styles.slotText}>K</Text>
+                style={{ width: cardW, height: tabH, position: 'absolute', top: 0, left: 0 }}>
+                <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
+                  <Text style={styles.slotText}>K</Text>
+                </View>
               </Pressable>
               {pile.map((card, idx) => (
                 <View key={card.id} style={{ position: 'absolute', top: tops[idx], left: 0 }}>
@@ -904,22 +1079,16 @@ export function SolitaireGame() {
         })}
       </View>
 
-      <Text style={styles.hint}>
-        {hintMsg || (sel ? 'Now tap a column or foundation to move there' : 'Tap stock to draw. Tap a card, then its destination. Double-tap sends home.')}
+      <Text style={styles.hint} numberOfLines={1}>
+        {hintMsg || (sel ? 'Now tap a column or foundation' : 'Tap stock · tap card, then destination · double-tap = home')}
       </Text>
-      <View style={styles.chipRow}>
-        {([1, 3] as const).map((m) => (
-          <Pressable key={m} onPress={() => newGame(m)} style={[styles.chip, drawMode === m && styles.chipOn]}>
-            <Text style={[styles.chipText, drawMode === m && { color: C.ink }]}>Draw {m}</Text>
-          </Pressable>
-        ))}
+      <View style={styles.actionRow}>
+        <ActionBtn label="↩ Undo" disabled={!history.length} onPress={undo} />
+        <ActionBtn label="Hint" onPress={useHint} />
+        <ActionBtn label="AUTO ↑" tone="purple" onPress={auto} />
+        <ActionBtn label={`Draw ${drawMode}`} onPress={() => newGame(drawMode === 1 ? 3 : 1)} />
+        <ActionBtn label="New" tone="gold" onPress={() => newGame()} />
       </View>
-      <Row>
-        <Btn label="↩ Undo" small disabled={!history.length} onPress={undo} />
-        <Btn label="Hint" small onPress={useHint} />
-        <Btn label="AUTO ↑" small onPress={auto} />
-        <Btn label="New Game" small gold onPress={() => newGame()} />
-      </Row>
     </View>
   );
 }
@@ -964,6 +1133,7 @@ const WORD_TRIES: Record<WordDiff, number> = { Easy: 7, Normal: 6, Hard: 5 };
 const WORD_BASE: Record<WordDiff, number> = { Easy: 500, Normal: 700, Hard: 900 };
 
 export function WordGame() {
+  const { bw, avail, compact } = useLayout();
   const [diff, setDiff] = useState<WordDiff>('Normal');
   const maxTries = WORD_TRIES[diff];
   const [target, setTarget] = useState(() => WORDS[rnd(WORDS.length)]);
@@ -1020,6 +1190,12 @@ export function WordGame() {
         buzz('error');
         return;
       }
+      if (guesses.includes(current)) {
+        setMessage(`You already tried ${current}.`);
+        doShake();
+        buzz('error');
+        return;
+      }
       const next = [...guesses, current];
       setGuesses(next);
       setCurrent('');
@@ -1039,29 +1215,25 @@ export function WordGame() {
     if (current.length < 5) setCurrent((c) => c + k);
   };
 
-  const tile = Math.min(56, Math.floor((BW - 40) / 5));
-  const tileBg = (s?: LetterState) => (s === 'hit' ? C.green : s === 'near' ? C.gold : s === 'miss' ? 'rgba(0,0,0,0.45)' : 'transparent');
+  const keyH = compact ? 50 : 56;
+  const tile = Math.max(
+    25,
+    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 354 : 390)) / maxTries)),
+  );
+  const tileBg = (s?: LetterState) => (s === 'hit' ? V.green : s === 'near' ? V.gold : s === 'miss' ? 'rgba(2,32,44,0.65)' : 'transparent');
 
+  const nextDiff: WordDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
       <Row>
         <Pill label="TRY" value={`${Math.min(guesses.length + (over ? 0 : 1), maxTries)}/${maxTries}`} />
-        <Pill label="LETTERS" value={5} />
+        <Pill label="MODE" value={`${diff}·${maxTries}`} />
         <Pill label="HINT" value={hintText ?? '—'} />
       </Row>
-      <View style={styles.chipRow}>
-        {(['Easy', 'Normal', 'Hard'] as WordDiff[]).map((d) => (
-          <Pressable key={d} onPress={() => newGame(d)} style={[styles.chip, diff === d && styles.chipOn]}>
-            <Text style={[styles.chipText, diff === d && { color: C.ink }]}>
-              {d}·{WORD_TRIES[d]} tries
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-      {won ? <Banner text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
-      {lost ? <Banner text={`The word was ${target}`} tone="red" /> : null}
 
-      <View style={{ gap: 6 }}>
+      <View style={{ gap: 6, position: 'relative' }}>
+        {won ? <Overlay text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
+        {lost ? <Overlay text={`The word was ${target}`} tone="red" /> : null}
         {Array.from({ length: maxTries }, (_, row) => {
           const guess = guesses[row];
           const isCurrent = row === guesses.length && !over;
@@ -1079,9 +1251,9 @@ export function WordGame() {
                       borderRadius: 10,
                       alignItems: 'center',
                       justifyContent: 'center',
-                      backgroundColor: scored ? tileBg(scored[i]) : 'rgba(0,0,0,0.25)',
+                      backgroundColor: scored ? tileBg(scored[i]) : 'rgba(21,94,117,0.45)',
                       borderWidth: 2,
-                      borderColor: ch && !scored ? C.gold : C.line,
+                      borderColor: ch && !scored ? V.gold : 'rgba(34,211,238,0.4)',
                     }}>
                     {ch ? (
                       <Pop dep={`${row}-${i}-${ch}-${scored ? scored[i] : 'x'}`}>
@@ -1101,13 +1273,14 @@ export function WordGame() {
         })}
       </View>
 
-      <Text style={styles.hint}>{message}</Text>
+      <Text style={styles.hint} numberOfLines={1}>{message}</Text>
 
-      <View style={{ gap: 6, width: BW }}>
+      <View style={{ gap: 6, width: bw }}>
         {KEY_ROWS.map((rowStr, r) => (
-          <View key={r} style={{ flexDirection: 'row', gap: 5, justifyContent: 'center' }}>
+          <View key={r} style={{ flexDirection: 'row', gap: 4, justifyContent: 'center' }}>
             {r === 2 ? (
-              <Pressable onPress={() => pressKey('ENTER')} style={[styles.key, styles.keyWide, { backgroundColor: C.teal }]}>
+              <Pressable accessibilityRole="button" accessibilityLabel="Enter guess" onPress={() => pressKey('ENTER')} hitSlop={{ top: 3, bottom: 3 }}
+                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: V.tealVivid }, pressed && { transform: [{ scale: 0.94 }] }]}>
                 <Text style={[styles.keyText, { fontSize: 12 }]}>ENTER</Text>
               </Pressable>
             ) : null}
@@ -1116,25 +1289,27 @@ export function WordGame() {
               return (
                 <Pressable
                   key={k}
-                  onPress={() => pressKey(k)}
-                  style={[styles.key, { backgroundColor: s ? tileBg(s) : C.panel2 }, s === 'miss' && { opacity: 0.55 }]}>
+                  accessibilityRole="button" accessibilityLabel={`Letter ${k}`}
+                  onPress={() => pressKey(k)} hitSlop={{ top: 3, bottom: 3 }}
+                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: s ? tileBg(s) : V.keyBg }, s === 'miss' && { opacity: 0.5 }, pressed && { transform: [{ scale: 0.92 }] }]}>
                   <Text style={[styles.keyText, s === 'near' && { color: C.ink }]}>{k}</Text>
                 </Pressable>
               );
             })}
             {r === 2 ? (
-              <Pressable onPress={() => pressKey('DEL')} style={[styles.key, styles.keyWide, { backgroundColor: C.red }]}>
-                <Text style={[styles.keyText, { fontSize: 13 }]}>DEL</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="Delete letter" onPress={() => pressKey('DEL')} hitSlop={{ top: 3, bottom: 3 }}
+                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: V.red }, pressed && { transform: [{ scale: 0.94 }] }]}>
+                <Text style={[styles.keyText, { fontSize: 13 }]}>⌫</Text>
               </Pressable>
             ) : null}
           </View>
         ))}
       </View>
 
-      <Row>
-        <Btn
+      <View style={styles.actionRow}>
+        <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
+        <ActionBtn
           label="Hint"
-          small
           disabled={!!hintText || over}
           onPress={() => {
             const pinned = new Set<number>();
@@ -1148,8 +1323,8 @@ export function WordGame() {
             buzz('success');
           }}
         />
-        <Btn label="New Game" small gold onPress={() => newGame()} />
-      </Row>
+        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+      </View>
     </View>
   );
 }
@@ -1178,6 +1353,7 @@ const HANG_WRONG: Record<HangDiff, number> = { Easy: 8, Normal: 6, Hard: 4 };
 const HANG_BASE: Record<HangDiff, number> = { Easy: 450, Normal: 600, Hard: 800 };
 
 export function HangmanGame() {
+  const { bw, avail, compact } = useLayout();
   const [diff, setDiff] = useState<HangDiff>('Normal');
   const maxWrong = HANG_WRONG[diff];
   const [entry, setEntry] = useState<[string, string]>(() => HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)]);
@@ -1228,30 +1404,28 @@ export function HangmanGame() {
     buzz(word.includes(k) ? 'light' : 'error');
   };
 
-  const wood = C.cream;
-  const body = C.gold;
+  const wood = '#FDE68A';
+  const body = V.gold;
+  const keyH = compact ? 50 : 56;
+  // Gallows is drawn at 200x196 and scaled to whatever height is left after
+  // pills + blanks + hint + keyboard + actions, so it never pushes keys off.
+  const gallowsH = Math.max(104, Math.min(196, avail - (compact ? 378 : 408)));
+  const gScale = gallowsH / 196;
+  const nextDiff: HangDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
       <Row>
         <Pill label="CATEGORY" value={entry[1]} />
         <Pill label="WRONG" value={`${wrong}/${maxWrong}`} />
-        <Pill label="LETTERS" value={word.length} />
+        <Pill label="MODE" value={`${diff}·${maxWrong}`} />
       </Row>
-      <View style={styles.chipRow}>
-        {(['Easy', 'Normal', 'Hard'] as HangDiff[]).map((d) => (
-          <Pressable key={d} onPress={() => newGame(d)} style={[styles.chip, diff === d && styles.chipOn]}>
-            <Text style={[styles.chipText, diff === d && { color: C.ink }]}>
-              {d}·{HANG_WRONG[d]} misses
-            </Text>
-          </Pressable>
-        ))}
-      </View>
-      {won ? <Banner text={`You saved him! The word was ${word}`} tone="gold" /> : null}
-      {lost ? <Banner text={`Out of chances. The word was ${word}`} tone="red" /> : null}
 
-      {/* Gallows + figure, drawn with Views */}
-      <View style={{ width: 200, height: 196 }}>
+      {/* Gallows + figure, drawn with Views, scaled to fit the screen */}
+      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative' }}>
+        {won ? <Overlay text={`You saved him! The word was ${word}`} tone="gold" /> : null}
+        {lost ? <Overlay text={`Out of chances. The word was ${word}`} tone="red" /> : null}
+      <View style={{ width: 200, height: 196, position: 'absolute', left: -100 * (1 - gScale), top: -98 * (1 - gScale), transform: [{ scale: gScale }] }}>
         <View style={{ position: 'absolute', left: 20, bottom: 0, width: 130, height: 7, borderRadius: 4, backgroundColor: wood }} />
         <View style={{ position: 'absolute', left: 38, bottom: 0, width: 7, height: 188, borderRadius: 4, backgroundColor: wood }} />
         <View style={{ position: 'absolute', left: 38, top: 0, width: 112, height: 7, borderRadius: 4, backgroundColor: wood }} />
@@ -1266,43 +1440,45 @@ export function HangmanGame() {
         {stage >= 5 ? <View style={{ position: 'absolute', left: 104, top: 138, width: 42, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-38deg' }] }} /> : null}
         {stage >= 6 ? <View style={{ position: 'absolute', left: 140, top: 138, width: 42, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '38deg' }] }} /> : null}
       </View>
+      </View>
 
       {/* Word blanks */}
-      <View style={{ flexDirection: 'row', gap: 5, flexWrap: 'wrap', justifyContent: 'center', maxWidth: BW }}>
+      <View style={{ flexDirection: 'row', gap: 5, flexWrap: 'wrap', justifyContent: 'center', maxWidth: bw }}>
         {word.split('').map((ch, i) => {
           const show = guessed.includes(ch) || lost;
           const missed = lost && !guessed.includes(ch);
           return (
-            <View key={i} style={{ width: Math.min(30,Math.floor((BW-10)/word.length)-5), alignItems: 'center' }}>
+            <View key={i} style={{ width: Math.min(30,Math.floor((bw-10)/word.length)-5), alignItems: 'center' }}>
               <View style={{ height: 36, justifyContent: 'center' }}>
                 {show ? (
                   <Pop dep={`${word}-${i}-${ch}`}>
-                    <Text style={{ fontFamily: FONT2, fontSize: 26, color: missed ? C.red : C.cream }}>{ch}</Text>
+                    <Text style={{ fontFamily: FONT2, fontSize: 26, color: missed ? '#FB7185' : '#FFFFFF' }}>{ch}</Text>
                   </Pop>
                 ) : null}
               </View>
-              <View style={{ width: Math.min(28,Math.floor((BW-10)/word.length)-7), height: 4, borderRadius: 2, backgroundColor: show ? C.tealBright : C.gold }} />
+              <View style={{ width: Math.min(28,Math.floor((bw-10)/word.length)-7), height: 4, borderRadius: 2, backgroundColor: show ? V.cyanBright : V.gold }} />
             </View>
           );
         })}
       </View>
 
-      <Text style={styles.hint}>
+      <Text style={styles.hint} numberOfLines={1}>
         {over ? 'Tap New Game for another word' : `Guess a letter — ${maxWrong - wrong} wrong ${maxWrong - wrong === 1 ? 'guess' : 'guesses'} left`}
       </Text>
 
-      <View style={{ gap: 6, width: BW }}>
+      <View style={{ gap: 6, width: bw }}>
         {KEY_ROWS.map((rowStr, r) => (
-          <View key={r} style={{ flexDirection: 'row', gap: 5, justifyContent: 'center' }}>
+          <View key={r} style={{ flexDirection: 'row', gap: 4, justifyContent: 'center' }}>
             {rowStr.split('').map((k) => {
               const used = guessed.includes(k);
               const good = used && word.includes(k);
               return (
                 <Pressable
                   key={k}
+                  accessibilityRole="button" accessibilityLabel={`Letter ${k}`}
                   disabled={used || over}
-                  onPress={() => guess(k)}
-                  style={[styles.key, { backgroundColor: good ? C.green : used ? 'rgba(242,96,76,0.55)' : C.panel2 }, used && { opacity: 0.75 }]}>
+                  onPress={() => guess(k)} hitSlop={{ top: 3, bottom: 3 }}
+                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: good ? V.green : used ? 'rgba(244,63,94,0.6)' : V.keyBg }, used && { opacity: 0.7 }, pressed && { transform: [{ scale: 0.92 }] }]}>
                   <Text style={styles.keyText}>{k}</Text>
                 </Pressable>
               );
@@ -1311,10 +1487,11 @@ export function HangmanGame() {
         ))}
       </View>
 
-      <Row>
-        <Btn label="Hint" small disabled={hintUsed || over} onPress={useHint} />
-        <Btn label="New Game" small gold onPress={() => newGame()} />
-      </Row>
+      <View style={styles.actionRow}>
+        <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
+        <ActionBtn label="Hint" disabled={hintUsed || over} onPress={useHint} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+      </View>
     </View>
   );
 }
@@ -1322,55 +1499,76 @@ export function HangmanGame() {
 /* ---------------- Shared styles ---------------- */
 
 const styles = StyleSheet.create({
-  root: { width: BW, alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 6 },
-  hint: { fontFamily: FONT, color: C.muted, fontSize: 13, textAlign: 'center', paddingHorizontal: 8 },
-  chipRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', justifyContent: 'center', width: BW },
+  root: { alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 4 },
+  hint: { fontFamily: FONT, color: '#CFFAFE', fontSize: 13, textAlign: 'center', paddingHorizontal: 8 },
+  chipRow: { flexDirection: 'row', gap: 6, justifyContent: 'center', width: '100%' },
   chip: {
-    backgroundColor: C.panel2,
+    flex: 1,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#155E75',
     borderWidth: 1.5,
-    borderColor: C.line,
+    borderColor: 'rgba(34,211,238,0.45)',
     borderRadius: 999,
-    paddingVertical: 6,
-    paddingHorizontal: 12,
+    paddingHorizontal: 4,
     ...shadow,
   },
-  chipOn: { backgroundColor: C.gold, borderColor: '#FFE9A8' },
-  chipText: { fontFamily: FONT2, color: C.cream, fontSize: 13 },
+  chipOn: { backgroundColor: '#FBBF24', borderColor: '#FDE68A' },
+  chipText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 13 },
+  actionRow: { flexDirection: 'row', gap: 8, width: '100%' },
+  actionBtn: {
+    flex: 1,
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.35)',
+    paddingHorizontal: 4,
+    ...shadow,
+  },
+  actionBtnText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 14 },
+  overlay: {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5,
+    alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12,
+  },
   sudokuBoard: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    backgroundColor: 'rgba(0,0,0,0.28)',
+    backgroundColor: '#0B3B4A',
     borderWidth: 3,
-    borderColor: C.gold,
+    borderColor: '#FBBF24',
     borderRadius: 12,
     overflow: 'hidden',
     ...shadow,
   },
-  padRow: { flexDirection: 'row', gap: 5, width: BW, justifyContent: 'center' },
+  padRow: { flexDirection: 'row', gap: 5, width: '100%', justifyContent: 'center' },
   padKey: {
     flex: 1,
-    backgroundColor: C.panel2,
+    height: 56,
+    backgroundColor: '#0E7490',
     borderWidth: 1.5,
-    borderColor: C.line,
+    borderColor: 'rgba(34,211,238,0.55)',
     borderRadius: 10,
-    paddingVertical: 7,
     alignItems: 'center',
+    justifyContent: 'center',
     ...shadow,
   },
-  padKeyText: { fontFamily: FONT2, color: C.cream, fontSize: 19 },
-  padKeySub: { fontFamily: FONT, color: C.muted, fontSize: 9 },
+  padKeyText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 20 },
+  padKeySub: { fontFamily: FONT, color: '#A5F3FC', fontSize: 9 },
   mineBoard: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    backgroundColor: C.bg2,
+    backgroundColor: '#0B3B4A',
     borderWidth: 3,
-    borderColor: C.gold,
+    borderColor: '#FBBF24',
     borderRadius: 12,
     overflow: 'hidden',
     ...shadow,
   },
   cardFace: {
-    backgroundColor: C.cream,
+    backgroundColor: '#FFFFFF',
     borderRadius: 7,
     borderWidth: 1.5,
     borderColor: 'rgba(8,50,58,0.35)',
@@ -1379,38 +1577,37 @@ const styles = StyleSheet.create({
     ...shadow,
   },
   cardBack: {
-    backgroundColor: C.panel2,
+    backgroundColor: '#7C3AED',
     borderRadius: 7,
     borderWidth: 2,
-    borderColor: C.gold,
+    borderColor: '#FBBF24',
     alignItems: 'center',
     justifyContent: 'center',
     ...shadow,
   },
-  cardSel: { borderColor: C.gold, borderWidth: 3, backgroundColor: '#FFE9A8' },
+  cardSel: { borderColor: '#FBBF24', borderWidth: 3, backgroundColor: '#FEF3C7' },
   cardRank: { fontFamily: FONT2, lineHeight: 20 },
   cardSuit: { fontFamily: FONT2, lineHeight: 22, marginTop: -4 },
   cardSlot: {
     borderRadius: 7,
     borderWidth: 2,
     borderStyle: 'dashed',
-    borderColor: C.line,
-    backgroundColor: 'rgba(0,0,0,0.22)',
+    borderColor: 'rgba(34,211,238,0.55)',
+    backgroundColor: 'rgba(21,94,117,0.4)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  slotText: { fontFamily: FONT2, color: C.muted, fontSize: 18 },
+  slotText: { fontFamily: FONT2, color: '#A5F3FC', fontSize: 18 },
   key: {
     flex: 1,
-    maxWidth: 40,
-    height: 46,
+    height: 52,
     borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1.5,
-    borderColor: C.line,
+    borderColor: 'rgba(34,211,238,0.4)',
     ...shadow,
   },
-  keyWide: { flex: 1.6, maxWidth: 62 },
-  keyText: { fontFamily: FONT2, color: C.cream, fontSize: 16 },
+  keyWide: { flex: 1.6 },
+  keyText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 16 },
 });

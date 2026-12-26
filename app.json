@@ -6,7 +6,7 @@
         "foregroundImage": "./assets/adaptive-icon.png"
       },
       "package": "com.vitaiq.arcadechest",
-      "versionCode": 3
+      "versionCode": 4
     },
     "extra": {
       "eas": {
@@ -15,10 +15,11 @@
     },
     "icon": "./assets/icon.png",
     "ios": {
-      "buildNumber": "3",
+      "buildNumber": "4",
       "bundleIdentifier": "com.vitaiq.arcadechest",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSUserTrackingUsageDescription": "Allow Arcade Chest to use your data to show more relevant ads."
       },
       "supportsTablet": true
     },
@@ -28,7 +29,20 @@
     "plugins": [
       "expo-font",
       "expo-asset",
-      "expo-audio"
+      "expo-audio",
+      [
+        "react-native-google-mobile-ads",
+        {
+          "androidAppId": "ca-app-pub-3940256099942544~3347511713",
+          "iosAppId": "ca-app-pub-3940256099942544~1458002511"
+        }
+      ],
+      [
+        "expo-tracking-transparency",
+        {
+          "userTrackingPermission": "Allow Arcade Chest to use your data to show more relevant ads."
+        }
+      ]
     ],
     "scheme": "arcadechest",
     "slug": "arcadechest",
