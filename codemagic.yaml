@@ -18,26 +18,26 @@ workflows:
     scripts:
       - name: Restore binary assets
         script: |
-          for f in ci/assets.part.*.b64; do base64 -d "$f"; done > /tmp/assets.tar.gz
+          cat ci/assets.part.*.b64 | base64 -D > /tmp/assets.tar.gz
           tar -xzf /tmp/assets.tar.gz
           ls -l assets assets/fonts
       - name: Install dependencies
         script: npm install
       - name: Expo prebuild iOS
         script: |
-          npx expo prebuild --platform ios --clean --no-install
+          npx expo prebuild --platform ios --clean
           cd ios && pod install
       - name: Set build number
         script: |
           cd ios
-          xcrun agvtool new-version -all "$BUILD_NUMBER" || true
-      - name: Set up code signing
-        script: xcode-project use-profiles
-      - name: Build IPA
+          agvtool new-version -all "$BUILD_NUMBER"
+      - name: Build signed IPA
         script: |
-          WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
-          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
-          xcode-project build-ipa --workspace "$WORKSPACE" --scheme "$SCHEME"
+          xcode-project use-profiles
+          xcode-project build-ipa \
+            --workspace "ios/ArcadeChestOfflineGames.xcworkspace" \
+            --scheme "ArcadeChestOfflineGames" \
+            --archive-flags='CODE_SIGN_STYLE=Manual'
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
@@ -45,3 +45,4 @@ workflows:
       app_store_connect:
         auth: integration
         submit_to_testflight: true
+        submit_to_app_store: false
