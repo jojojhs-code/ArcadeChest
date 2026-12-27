@@ -32,8 +32,8 @@ export default function Paywall({ visible, onClose }: { visible: boolean; onClos
           <View style={{alignItems:'center'}}><Icon name="crown" size={54} /></View>
           <Text style={styles.title}>Remove Ads</Text>
           <Text style={styles.sub}>One payment, forever. No banners, no interruptions between games — just play.</Text>
-          {['✓ No banner ads', '✓ No ads between games', '✓ All 20 games, fully offline'].map((t) => <Text key={t} style={styles.point}>{t}</Text>)}
-          {noAds ? <Text style={styles.owned}>✓ Ads are already removed on this device</Text> : (
+          {['No banner ads', 'No ads between games', 'All 20 games, fully offline'].map((t) => <View key={t} style={{flexDirection:'row',alignItems:'center',gap:8,marginVertical:2}}><Icon name="check" size={18} color="#2FE6A8" /><Text style={styles.point}>{t}</Text></View>)}
+          {noAds ? <View style={{flexDirection:'row',alignItems:'center',gap:8,marginTop:18}}><Icon name="check" size={20} color="#2FE6A8" /><Text style={[styles.owned,{marginTop:0}]}>Ads are already removed on this device</Text></View> : (
             <Pressable disabled={busy} onPress={buy} style={[styles.buy, busy && { opacity: 0.6 }]}>
               {busy ? <ActivityIndicator color={C.ink} /> : <Text style={styles.buyText}>{price ? `Remove Ads · ${price}` : purchasesConfigured() ? 'Remove Ads' : 'Remove Ads · coming soon'}</Text>}
             </Pressable>
@@ -52,7 +52,6 @@ export default function Paywall({ visible, onClose }: { visible: boolean; onClos
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
   sheet: { borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 26, paddingBottom: 36, alignItems: 'center', borderWidth: 2, borderColor: C.line },
-  emoji: { fontSize: 44 },
   title: { fontFamily: FONT2, color: C.cream, fontSize: 32, marginTop: 6 },
   sub: { fontFamily: FONT, color: C.muted, fontSize: 15, textAlign: 'center', marginVertical: 10, lineHeight: 21 },
   point: { fontFamily: FONT, color: C.gold2, fontSize: 16, marginVertical: 2 },

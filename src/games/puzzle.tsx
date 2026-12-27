@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2, shadow } from '../theme';
 import { Banner, Pill, Row, buzz, playGameSound, rnd, saveBest, shuffle } from '../ui';
-import { LevelBar, useLevel, useMotivation } from '../progress';
+import { setTension } from '../juice';
+import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
+import { BoardTexture, burst } from '../fx';
 
 /**
  * Height-aware one-screen layout. The app shell reserves ~106px for its header
@@ -26,15 +28,15 @@ const V = {
 };
 
 /** Full-width action button, always >=48px tall (shared Btn small is ~37px). */
-function ActionBtn({ label, onPress, tone = 'cyan', disabled }: {
-  label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple'; disabled?: boolean;
+function ActionBtn({ label, onPress, tone = 'cyan', disabled, wide }: {
+  label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple'; disabled?: boolean; wide?: boolean;
 }) {
   const bg = tone === 'gold' ? V.gold : tone === 'red' ? V.red : tone === 'purple' ? V.purple : V.keyBg2;
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
       onPress={() => { buzz(); onPress(); }} hitSlop={{ top: 4, bottom: 4 }}
-      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
+      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg }, wide && { flex: 1.7 }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
       <Text style={[styles.actionBtnText, tone === 'gold' && { color: C.ink }]} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
@@ -61,14 +63,276 @@ function Overlay({ text, tone }: { text: string; tone: 'gold' | 'red' }) {
   );
 }
 
-/** Spring pop whenever `dep` changes (and on mount). */
-function Pop({ children, dep }: { children: React.ReactNode; dep: string | number | boolean }) {
-  const s = useRef(new Animated.Value(0.6)).current;
+/** Spring pop whenever `dep` changes (and on mount). `delay` staggers a
+    cascade (mines/sudoku/word), `flip` adds a rotateX reveal, `shake`
+    wobbles sideways (wrong sudoku digit). All native-driver transforms. */
+function Pop({ children, dep, delay = 0, flip, shake, scaleFrom = 0.45 }: {
+  children: React.ReactNode; dep: string | number | boolean; delay?: number; flip?: boolean; shake?: boolean; scaleFrom?: number;
+}) {
+  const s = useRef(new Animated.Value(0)).current;
+  const x = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    s.setValue(0.6);
-    Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 28, bounciness: 14 }).start();
-  }, [dep, s]);
-  return <Animated.View style={{ transform: [{ scale: s }], alignItems: 'center', justifyContent: 'center' }}>{children}</Animated.View>;
+    s.stopAnimation();
+    s.setValue(0);
+    const anim = Animated.spring(s, {
+      toValue: 1, useNativeDriver: true, delay, stiffness: 320, damping: 17, mass: 0.7,
+    });
+    anim.start();
+    let wobble: Animated.CompositeAnimation | null = null;
+    if (shake) {
+      x.setValue(0);
+      wobble = Animated.sequence([
+        Animated.timing(x, { toValue: 5, duration: 45, delay, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        Animated.timing(x, { toValue: -5, duration: 70, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+        Animated.timing(x, { toValue: 3, duration: 60, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+        Animated.timing(x, { toValue: 0, duration: 70, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      ]);
+      wobble.start();
+    }
+    return () => { anim.stop(); wobble?.stop(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dep, shake, s, x]);
+  const scale = s.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1] });
+  const rotateX = s.interpolate({ inputRange: [0, 1], outputRange: ['82deg', '0deg'] });
+  return (
+    <Animated.View style={{
+      opacity: s.interpolate({ inputRange: [0, 0.35, 1], outputRange: [scaleFrom < 0.8 ? 0 : 0.55, 1, 1] }),
+      transform: flip ? [{ perspective: 600 }, { rotateX }, { scale }, { translateX: x }] : [{ scale }, { translateX: x }],
+      alignItems: 'center', justifyContent: 'center',
+    }}>{children}</Animated.View>
+  );
+}
+
+/** Mount entrance: glide in from an offset with a spring settle (dealt /
+    drawn / landed cards, hangman parts). `flipDep` replays a rotateY flip
+    when it changes (a tableau card turning face-up in place). */
+function EnterAnim({ children, delay = 0, fromX = 0, fromY = 10, scaleFrom = 0.92, flip, flipDep, style }: {
+  children: React.ReactNode; delay?: number; fromX?: number; fromY?: number;
+  scaleFrom?: number; flip?: boolean; flipDep?: boolean; style?: object;
+}) {
+  const a = useRef(new Animated.Value(0)).current;
+  const f = useRef(new Animated.Value(1)).current;
+  const prevFlip = useRef(flipDep);
+  useEffect(() => {
+    const anim = Animated.spring(a, {
+      toValue: 1, useNativeDriver: true, delay, stiffness: 260, damping: 20, mass: 0.8,
+    });
+    anim.start();
+    return () => anim.stop();
+    // Mount-only entrance; later prop changes must not replay it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (prevFlip.current === flipDep) return;
+    prevFlip.current = flipDep;
+    f.setValue(0);
+    const anim = Animated.timing(f, {
+      toValue: 1, duration: 380, easing: Easing.inOut(Easing.cubic), useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+  }, [flipDep, f]);
+  const rotateY = (flip
+    ? a.interpolate({ inputRange: [0, 1], outputRange: ['-88deg', '0deg'] })
+    : f.interpolate({ inputRange: [0, 1], outputRange: ['-88deg', '0deg'] }));
+  return (
+    <Animated.View style={[style, {
+      opacity: a.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }),
+      transform: [
+        { perspective: 700 },
+        { translateX: a.interpolate({ inputRange: [0, 1], outputRange: [fromX, 0] }) },
+        { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [fromY, 0] }) },
+        { rotateY },
+        { scale: a.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1] }) },
+      ],
+    }]}>{children}</Animated.View>
+  );
+}
+
+/** Expanding flash ring/fill on mount, staggered by `delay`: makes a
+    flood-reveal cascade visible even on empty tiles. Ends invisible. */
+function RevealFlash({ delay = 0, color = 'rgba(165,243,252,0.55)', radius = 4 }: {
+  delay?: number; color?: string; radius?: number;
+}) {
+  const a = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    const anim = Animated.timing(a, {
+      toValue: 1, duration: 420, delay, easing: Easing.out(Easing.cubic), useNativeDriver: true,
+    });
+    anim.start();
+    return () => anim.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [a]);
+  return (
+    <Animated.View pointerEvents="none" style={{
+      position: 'absolute', left: 0, top: 0, right: 0, bottom: 0, borderRadius: radius,
+      backgroundColor: color,
+      opacity: a.interpolate({ inputRange: [0, 0.25, 1], outputRange: [0, 0.85, 0] }),
+      transform: [{ scale: a.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1.06] }) }],
+    }} />
+  );
+}
+
+/* ---------------- Drawn glyphs (no emoji anywhere) ----------------
+   Suit/flag/mine/check/key glyphs as text (spade, heart, flag, erase...)
+   fall back to the colour-emoji font on native when the display font lacks
+   them, ignoring the styled colour. Every icon below is drawn with plain
+   Views instead, so it always renders in the game's own colours. */
+
+const markBox = (size: number) => ({ width: size, height: size, position: 'relative' as const });
+const disc = (size: number, left: number, top: number, color: string) => ({
+  position: 'absolute' as const, left: left * size, top: top * size,
+  width: 0.52 * size, height: 0.52 * size, borderRadius: 0.26 * size, backgroundColor: color,
+});
+const diamondShape = (size: number, left: number, top: number, side: number, color: string) => ({
+  position: 'absolute' as const, left: left * size, top: top * size,
+  width: side * size, height: side * size, backgroundColor: color,
+  transform: [{ rotate: '45deg' }],
+});
+const stemShape = (size: number, color: string) => ({
+  position: 'absolute' as const, left: 0.33 * size, bottom: 0, width: 0.34 * size, height: 0,
+  borderLeftWidth: 0.09 * size, borderRightWidth: 0.09 * size, borderBottomWidth: 0.24 * size,
+  borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: color,
+});
+
+/** Card suit drawn with Views: 0 spades, 1 hearts, 2 diamonds, 3 clubs. */
+function SuitMark({ suit, size, color }: { suit: number; size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      {suit === 2 ? (
+        <View style={diamondShape(size, 0.19, 0.19, 0.62, color)} />
+      ) : suit === 1 ? (
+        <>
+          <View style={disc(size, 0.0, 0.06, color)} />
+          <View style={disc(size, 0.48, 0.06, color)} />
+          <View style={diamondShape(size, 0.21, 0.3, 0.58, color)} />
+        </>
+      ) : suit === 0 ? (
+        <>
+          <View style={diamondShape(size, 0.25, 0.12, 0.5, color)} />
+          <View style={disc(size, 0.02, 0.36, color)} />
+          <View style={disc(size, 0.46, 0.36, color)} />
+          <View style={stemShape(size, color)} />
+        </>
+      ) : (
+        <>
+          <View style={disc(size, 0.24, 0.0, color)} />
+          <View style={disc(size, 0.0, 0.34, color)} />
+          <View style={disc(size, 0.48, 0.34, color)} />
+          <View style={stemShape(size, color)} />
+        </>
+      )}
+    </View>
+  );
+}
+
+function FlagMark({ size, color }: { size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      <View style={{ position: 'absolute', left: 0.18 * size, top: 0.04 * size, width: Math.max(2, 0.11 * size), height: 0.92 * size, borderRadius: 2, backgroundColor: color }} />
+      <View style={{
+        position: 'absolute', left: 0.3 * size, top: 0.06 * size, width: 0, height: 0,
+        borderLeftWidth: 0.62 * size, borderTopWidth: 0.21 * size, borderBottomWidth: 0.21 * size,
+        borderLeftColor: color, borderTopColor: 'transparent', borderBottomColor: 'transparent',
+      }} />
+    </View>
+  );
+}
+
+function MineMark({ size, color }: { size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      {[0, 60, 120].map((deg) => (
+        <View key={deg} style={{
+          position: 'absolute', left: 0, top: 0.42 * size, width: size, height: 0.16 * size,
+          borderRadius: 0.08 * size, backgroundColor: color, transform: [{ rotate: `${deg}deg` }],
+        }} />
+      ))}
+      <View style={{
+        position: 'absolute', left: 0.21 * size, top: 0.21 * size, width: 0.58 * size, height: 0.58 * size,
+        borderRadius: 0.29 * size, backgroundColor: color,
+      }} />
+    </View>
+  );
+}
+
+function XMark({ size, color }: { size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      {[45, -45].map((deg) => (
+        <View key={deg} style={{
+          position: 'absolute', left: 0, top: 0.41 * size, width: size, height: 0.18 * size,
+          borderRadius: 0.09 * size, backgroundColor: color, transform: [{ rotate: `${deg}deg` }],
+        }} />
+      ))}
+    </View>
+  );
+}
+
+function CheckMark({ size, color }: { size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      <View style={{
+        position: 'absolute', left: 0.02 * size, top: 0.58 * size, width: 0.42 * size, height: 0.17 * size,
+        borderRadius: 0.08 * size, backgroundColor: color, transform: [{ rotate: '45deg' }],
+      }} />
+      <View style={{
+        position: 'absolute', left: 0.3 * size, top: 0.4 * size, width: 0.74 * size, height: 0.17 * size,
+        borderRadius: 0.08 * size, backgroundColor: color, transform: [{ rotate: '-45deg' }],
+      }} />
+    </View>
+  );
+}
+
+/** Circular-arrow "recycle the waste" mark for the empty stock slot. */
+function RecycleMark({ size, color }: { size: number; color: string }) {
+  return (
+    <View pointerEvents="none" style={markBox(size)}>
+      <View style={{
+        position: 'absolute', left: 0.08 * size, top: 0.08 * size, width: 0.84 * size, height: 0.84 * size,
+        borderRadius: 0.42 * size, borderWidth: Math.max(2.5, 0.15 * size), borderColor: color,
+        borderTopColor: 'transparent', transform: [{ rotate: '45deg' }],
+      }} />
+      <View style={{
+        position: 'absolute', right: -0.04 * size, top: -0.02 * size, width: 0, height: 0,
+        borderTopWidth: 0.3 * size, borderLeftWidth: 0.18 * size, borderRightWidth: 0.18 * size,
+        borderTopColor: color, borderLeftColor: 'transparent', borderRightColor: 'transparent',
+        transform: [{ rotate: '-35deg' }],
+      }} />
+    </View>
+  );
+}
+
+/* ---------------- Next Level ----------------
+   Solving a puzzle offers Next Level as the primary action: it advances the
+   game's actual persistent level via useLevel().advance() and regenerates
+   at the new level's tier. New Game stays secondary (same level), and a
+   loss offers Retry at the same tier. advance() may resolve with the new
+   {level, tier}, a level number, or nothing; the tier maths below covers
+   every shape, and a double-tap can never advance twice. */
+type AdvanceResult = { level?: number; tier?: number } | number | void;
+type Advanceable = { level: number; tier: number; advance?: () => Promise<AdvanceResult> | AdvanceResult };
+function useAdvance(lvl: Advanceable) {
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const nextTier = async (): Promise<number | null> => {
+    if (busyRef.current) return null;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const r = await lvl.advance?.();
+      if (typeof r === 'number' && Number.isFinite(r)) return tierForLevel(r);
+      if (r && typeof r === 'object' && typeof r.tier === 'number') return r.tier;
+      if (r && typeof r === 'object' && typeof r.level === 'number') return tierForLevel(r.level);
+      return tierForLevel(lvl.level + 1);
+    } catch {
+      return lvl.tier; // advance failed: still deal a fresh puzzle, same tier
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+  return { busy, nextTier };
 }
 
 /* ---------------- Sudoku ---------------- */
@@ -212,6 +476,7 @@ async function loadHintTokens(): Promise<number> {
 export function SudokuGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('sudoku');
+  const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   // Tier is snapshotted when a puzzle starts: levelling up mid-puzzle must
   // not change the givens under the player. Higher tier = slowly fewer givens.
@@ -227,9 +492,11 @@ export function SudokuGame() {
   const [secs, setSecs] = useState(0);
   const [sel, setSel] = useState(-1);
   const [mistakes, setMistakes] = useState(0);
+  useEffect(() => { setTension(mistakes>=4 ? 0.9 : mistakes===3 ? 0.5 : 0); return () => setTension(0); }, [mistakes]);
   const [history, setHistory] = useState<{ board: number[]; notes: number[][] }[]>([]);
   const [hintTokens, setHintTokens] = useState(0);
   const [hintMsg, setHintMsg] = useState('');
+  const [lastPlace, setLastPlace] = useState<{ i: number; stamp: number; wrong: boolean } | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const dirtyRef = useRef(false);     // player acted before the save loaded
   const restoredRef = useRef(false);  // resumed puzzle: tier re-deal must not wipe it
@@ -244,6 +511,7 @@ export function SudokuGame() {
     setHistory((h) => h.slice(0, -1));
     setBoard(last.board);
     setNotes(last.notes);
+    setLastPlace(null);
     // Mistakes/hints are monotonic: undoing must not refund the penalty or
     // let a spent hint be re-spent for free.
     wonRef.current = false;
@@ -351,8 +619,18 @@ export function SudokuGame() {
     setSel(-1);
     setMistakes(0);
     setHistory([]);
+    setLastPlace(null);
     wonRef.current = false;
   };
+
+  const nextLevel = async () => {
+    if (!won) return;
+    const tier = await adv.nextTier();
+    if (tier == null) return;
+    playGameSound('sudoku', 'tap');
+    newGame(diff, tier);
+  };
+  const retry = () => { playGameSound('sudoku', 'tap'); newGame(diff, tierSnap); };
 
   /** Clear digit d from the pencil marks of every peer (row/col/box) of cell i. */
   const clearPeerNotes = (i: number, d: number, from: number[][]) => {
@@ -365,6 +643,28 @@ export function SudokuGame() {
       const peer = r === r2 || c === c2 || (Math.floor(r / 3) === Math.floor(r2 / 3) && Math.floor(c / 3) === Math.floor(c2 / 3));
       return peer ? ns.filter((n) => n !== d) : ns;
     });
+  };
+
+  /** Sparkle when a placement newly completes its row, column or box.
+      Fired before the success sound so this positioned burst replaces the
+      central generic sparkle (small bursts throttle); the final cell is
+      left to the win celebrate. */
+  const unitBurst = (next: number[], i: number) => {
+    if (next.every((v, j) => v === game.solution[j])) return;
+    const r = Math.floor(i / 9);
+    const c = i % 9;
+    const row = Array.from({ length: 9 }, (_, k) => r * 9 + k).every((j) => next[j] === game.solution[j]);
+    const col = Array.from({ length: 9 }, (_, k) => k * 9 + c).every((j) => next[j] === game.solution[j]);
+    const br = Math.floor(r / 3) * 3;
+    const bc = Math.floor(c / 3) * 3;
+    const box = Array.from({ length: 9 }, (_, k) => (br + Math.floor(k / 3)) * 9 + bc + (k % 3))
+      .every((j) => next[j] === game.solution[j]);
+    if (row || col || box) {
+      burst('sparkle', {
+        x: 0.5 + (c - 4) * 0.094, y: 0.4 + (r - 4) * 0.045,
+        count: (row ? 1 : 0) + (col ? 1 : 0) + (box ? 1 : 0) > 1 ? 28 : 20, power: 0.85,
+      });
+    }
   };
 
   const place = (d: number) => {
@@ -393,6 +693,7 @@ export function SudokuGame() {
       return;
     }
     pushHistory();
+    setLastPlace({ i: sel, stamp: Date.now(), wrong: d !== 0 && d !== game.solution[sel] });
     const next = [...board];
     next[sel] = d;
     setBoard(next);
@@ -406,6 +707,7 @@ export function SudokuGame() {
       playGameSound('sudoku', 'error');
     } else if (d !== 0 && d === game.solution[sel]) {
       buzz('light');
+      unitBurst(next, sel);
       playGameSound('sudoku', 'success');
       noteSolve();
       // XP once per cell per puzzle: erase/undo/re-place cannot farm it.
@@ -444,9 +746,11 @@ export function SudokuGame() {
     setBoard(next);
     setNotes((prev) => clearPeerNotes(i, d, prev.map((ns, j) => (j === i ? [] : ns))));
     setSel(i);
+    setLastPlace({ i, stamp: Date.now(), wrong: false });
     setHints((h) => h + 1);
     rewardedRef.current.add(i);
     buzz('success');
+    unitBurst(next, i);
     playGameSound('sudoku', 'move');
   };
 
@@ -466,12 +770,13 @@ export function SudokuGame() {
         {(['Easy', 'Medium', 'Hard'] as SudokuDiff[]).map((d) => (
           <Chip key={d} label={d === 'Medium' ? 'Med' : d} on={diff === d} onPress={() => newGame(d)} />
         ))}
-        <Chip label="✎ Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
+        <Chip label="Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
         <Chip label={hints < SUDOKU_FREE_HINTS ? `Hint·${SUDOKU_FREE_HINTS - hints}` : `Hint·${hintTokens}`} onPress={useHint} />
-        <Chip label="↩ Undo" onPress={undo} />
+        <Chip label="Undo" onPress={undo} />
       </View>
       <View style={{ position: 'relative' }}>
       <View style={[styles.sudokuBoard, { width: cell * 9 + 6, height: cell * 9 + 6 }]}>
+        <BoardTexture radius={12} />
         {board.map((v, i) => {
           const r = Math.floor(i / 9);
           const c = i % 9;
@@ -479,6 +784,12 @@ export function SudokuGame() {
           const peer = sel >= 0 && (r === Math.floor(sel / 9) || c === sel % 9 || (Math.floor(r/3)===Math.floor(sel/27)&&Math.floor(c/3)===Math.floor((sel%9)/3)));
           const same = v !== 0 && v === selVal;
           const bad = conflicts.has(i);
+          const lp = lastPlace;
+          const lpPeer = !!lp && lp.i !== i && (r === Math.floor(lp.i / 9) || c === lp.i % 9
+            || (Math.floor(r / 3) === Math.floor(lp.i / 27) && Math.floor(c / 3) === Math.floor((lp.i % 9) / 3)));
+          const popDelay = lp && lp.i === i ? 0 : lpPeer && lp
+            ? Math.min(220, Math.max(Math.abs(r - Math.floor(lp.i / 9)), Math.abs(c - (lp.i % 9))) * 45)
+            : (r + c) * 16; // fresh puzzle: givens cascade in diagonally
           return (
             <Pressable
               key={i}
@@ -495,8 +806,15 @@ export function SudokuGame() {
                 borderBottomWidth: r === 8 ? 0 : r % 3 === 2 ? 2.5 : 0.75,
                 borderColor: (c%3===2||r%3===2)?'rgba(255,217,112,0.85)':C.line,
               }}>
+              {isSel ? (
+                <EnterAnim scaleFrom={0.7} fromY={0} style={{ position: 'absolute', left: 1, top: 1, right: 1, bottom: 1 }}>
+                  <View style={{ flex: 1, borderWidth: 2.5, borderColor: '#FFFFFF', borderRadius: 6 }} />
+                </EnterAnim>
+              ) : null}
               {v !== 0 ? (
-                <Pop dep={`${i}-${v}`}>
+                <Pop dep={lpPeer && lp ? `${i}-${v}-${lp.stamp}` : `${i}-${v}`} delay={popDelay}
+                  scaleFrom={lp && lp.i === i ? 0.4 : lpPeer ? 0.84 : 0.55}
+                  shake={!!lp && lp.i === i && lp.wrong}>
                   <Text
                     style={{
                       fontFamily: game.given[i] ? FONT2 : FONT,
@@ -507,6 +825,7 @@ export function SudokuGame() {
                   </Text>
                 </Pop>
               ) : notes[i].length ? (
+                <Pop dep={`${i}-notes-${notes[i].join('')}`} scaleFrom={0.72}>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', width: cell - 4, justifyContent: 'center' }}>
                   {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => (
                     <Text
@@ -523,17 +842,18 @@ export function SudokuGame() {
                     </Text>
                   ))}
                 </View>
+                </Pop>
               ) : null}
             </Pressable>
           );
         })}
       </View>
       {won ? <Overlay text="Puzzle complete. Brilliant!" tone="gold" /> : null}
-      {lost ? <Overlay text="5 mistakes — game over. Tap New Game!" tone="red" /> : null}
+      {lost ? <Overlay text="5 mistakes — game over. Tap Retry!" tone="red" /> : null}
       </View>
       <Text style={styles.hint} numberOfLines={1}>
         {!over && hintMsg ? hintMsg : over
-          ? won ? 'Tap New Game for another puzzle' : 'Out of mistakes — tap New Game to retry'
+          ? won ? 'Solved! Tap Next Level to keep going' : 'Out of mistakes — tap Retry for a fresh puzzle'
           : notesMode
           ? 'Notes mode: tap numbers to pencil-mark the gold cell'
           : sel < 0
@@ -552,7 +872,9 @@ export function SudokuGame() {
               onPress={() => place(d)} hitSlop={{ top: 4, bottom: 4 }}
               style={({ pressed }) => [styles.padKey, selVal === d && { backgroundColor: V.gold }, done && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
               <Text style={[styles.padKeyText, selVal === d && { color: C.ink }]}>{d}</Text>
-              <Text style={[styles.padKeySub, selVal === d && { color: C.ink }]}>{done ? '✓' : Math.max(0, 9 - count)}</Text>
+              {done
+                ? <CheckMark size={11} color={selVal === d ? C.ink : '#A5F3FC'} />
+                : <Text style={[styles.padKeySub, selVal === d && { color: C.ink }]}>{Math.max(0, 9 - count)}</Text>}
             </Pressable>
           );
         })}
@@ -560,12 +882,24 @@ export function SudokuGame() {
           accessibilityRole="button" accessibilityLabel="Erase cell"
           onPress={() => place(0)} hitSlop={{ top: 4, bottom: 4 }}
           style={({ pressed }) => [styles.padKey, { backgroundColor: V.red }, pressed && { transform: [{ scale: 0.93 }] }]}>
-          <Text style={[styles.padKeyText, { color: '#fff' }]}>⌫</Text>
+          <Text style={[styles.padKeyText, { color: '#fff', fontSize: 15 }]}>DEL</Text>
           <Text style={[styles.padKeySub, { color: '#fff' }]}>erase</Text>
         </Pressable>
       </View>
       <View style={styles.actionRow}>
-        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+        {won ? (
+          <>
+            <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+          </>
+        ) : lost ? (
+          <>
+            <ActionBtn label="Retry" tone="gold" wide onPress={retry} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+          </>
+        ) : (
+          <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+        )}
       </View>
       {splash}
     </View>
@@ -612,6 +946,7 @@ function flood(next: MCell[], i: number, rows: number, cols: number) {
 export function MinesweeperGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('mines');
+  const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   const [diff, setDiff] = useState<MineDiff>('Easy');
   // Tier snapshotted per field (a mid-game level-up must not resize the
@@ -637,6 +972,7 @@ export function MinesweeperGame() {
   const [hintIdx, setHintIdx] = useState(-1);
   const [hints, setHints] = useState(0);
   const [boomIdx, setBoomIdx] = useState(-1);
+  const [revealFrom, setRevealFrom] = useState(-1); // cascade origin (animation only)
 
   useEffect(() => {
     if (!started || over) return;
@@ -664,7 +1000,17 @@ export function MinesweeperGame() {
     setHintIdx(-1);
     setHints(0);
     setBoomIdx(-1);
+    setRevealFrom(-1);
   };
+
+  const nextLevel = async () => {
+    if (over !== 'win') return;
+    const tier = await adv.nextTier();
+    if (tier == null) return;
+    playGameSound('mines', 'tap');
+    newGame(diff, tier);
+  };
+  const retry = () => { playGameSound('mines', 'tap'); newGame(diff, tierSnap); };
 
   const toggleFlag = (i: number) => {
     if (over || cells[i].rev) return;
@@ -673,11 +1019,19 @@ export function MinesweeperGame() {
       playGameSound('mines', 'error');
       return;
     }
+    const placing = !cells[i].flag;
     const next = cells.map((c) => ({ ...c }));
     next[i].flag = !next[i].flag;
     setCells(next);
     if (hintIdx === i) setHintIdx(-1);
     buzz('light');
+    if (placing) {
+      burst('sparkle', {
+        x: 0.5 + ((i % cfg.cols) - (cfg.cols - 1) / 2) / cfg.cols * 0.85,
+        y: 0.4 + (Math.floor(i / cfg.cols) - (cfg.rows - 1) / 2) / cfg.rows * 0.42,
+        count: 8, power: 0.45,
+      });
+    }
     playGameSound('mines', 'tap');
   };
 
@@ -691,6 +1045,14 @@ export function MinesweeperGame() {
       setCells(next);
       setOver('lose');
       buzz('error');
+      // Bigger positioned smoke puff at the mine, fired before the error
+      // sound so it replaces the central generic smoke (throttle).
+      burst('smoke', {
+        x: boom >= 0 ? 0.5 + ((boom % cfg.cols) - (cfg.cols - 1) / 2) / cfg.cols * 0.85 : 0.5,
+        y: boom >= 0 ? 0.4 + (Math.floor(boom / cfg.cols) - (cfg.rows - 1) / 2) / cfg.rows * 0.42 : 0.4,
+        count: 28, power: 1.5,
+        colors: ['rgba(244,63,94,0.55)', 'rgba(120,130,140,0.5)', 'rgba(255,180,80,0.5)', 'rgba(255,255,255,0.4)'],
+      });
       playGameSound('mines', 'error');
       return;
     }
@@ -722,6 +1084,7 @@ export function MinesweeperGame() {
   const tap = (i: number) => {
     if (over) return;
     setHintIdx(-1);
+    setRevealFrom(i);
     // Chord: tapping a satisfied number digs all its unflagged neighbours at once.
     // Done in a single state update — recursing through tap() would read stale cells
     // and each neighbour would overwrite the previous one's reveal.
@@ -790,7 +1153,14 @@ export function MinesweeperGame() {
       </View>
       <View style={{ position: 'relative' }}>
       <View style={[styles.mineBoard, { width: cell * cfg.cols + 6, height: cell * cfg.rows + 6 }]}>
-        {cells.map((c, i) => (
+        <BoardTexture radius={12} />
+        {cells.map((c, i) => {
+          const origin = c.mine && boomIdx >= 0 ? boomIdx : revealFrom;
+          const dist = origin >= 0
+            ? Math.max(Math.abs(Math.floor(i / cfg.cols) - Math.floor(origin / cfg.cols)), Math.abs((i % cfg.cols) - (origin % cfg.cols)))
+            : 0;
+          const cascade = Math.min(420, dist * 34);
+          return (
           <Pressable
             key={i}
             accessibilityRole="button"
@@ -809,24 +1179,27 @@ export function MinesweeperGame() {
               borderRadius: 4,
               opacity: pressed && !c.rev ? 0.75 : 1,
             })}>
+            {c.rev ? <RevealFlash delay={cascade} color={c.mine ? 'rgba(251,113,133,0.6)' : undefined} /> : null}
+            {i === hintIdx ? <RevealFlash color="rgba(251,191,36,0.65)" /> : null}
             {over === 'lose' && c.flag && !c.mine ? (
-              <Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: '#FB7185' }}>✕</Text>
+              <Pop dep={`x${i}`} delay={cascade}><XMark size={cell * 0.5} color="#FB7185" /></Pop>
             ) : c.flag && !c.rev ? (
-              <Pop dep={`f${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: '#FDE68A' }}>⚑</Text></Pop>
+              <Pop dep={`f${i}`} delay={over === 'win' ? cascade : 0}><FlagMark size={cell * 0.62} color="#FDE68A" /></Pop>
             ) : c.rev && c.mine ? (
-              <Pop dep={`m${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.6, color: '#fff' }}>✸</Text></Pop>
+              <Pop dep={`m${i}`} delay={i === boomIdx ? 0 : cascade}><MineMark size={cell * 0.66} color="#fff" /></Pop>
             ) : c.rev && c.n > 0 ? (
-              <Pop dep={`n${i}`}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: MINE_COLORS[c.n] }}>{c.n}</Text></Pop>
+              <Pop dep={`n${i}`} delay={cascade}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: MINE_COLORS[c.n] }}>{c.n}</Text></Pop>
             ) : null}
           </Pressable>
-        ))}
+          );
+        })}
       </View>
       {over === 'win' ? <Overlay text={`Field cleared in ${secs}s!`} tone="gold" /> : null}
       {over === 'lose' ? <Overlay text="Boom! That was a mine." tone="red" /> : null}
       </View>
       <Text style={styles.hint} numberOfLines={1}>
         {over
-          ? over === 'win' ? 'Tap New Game for a fresh field' : '✕ marks a wrong flag — tap New Game'
+          ? over === 'win' ? 'Field cleared! Tap Next Level to keep going' : 'X marks a wrong flag — tap Retry'
           : hintIdx >= 0
             ? 'The gold-ringed tile is safe to dig'
             : flagMode
@@ -834,9 +1207,23 @@ export function MinesweeperGame() {
               : 'Tap to dig · long-press to flag · tap a number to chord'}
       </Text>
       <View style={styles.actionRow}>
-        <ActionBtn label={flagMode ? '⚑ Flag: ON' : '⚑ Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
-        <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX || !!over} onPress={useHint} />
-        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
+        {over === 'win' ? (
+          <>
+            <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
+          </>
+        ) : over === 'lose' ? (
+          <>
+            <ActionBtn label="Retry" tone="gold" wide onPress={retry} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
+          </>
+        ) : (
+          <>
+            <ActionBtn label={flagMode ? 'Flag: ON' : 'Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
+            <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX} onPress={useHint} />
+            <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
+          </>
+        )}
       </View>
       {splash}
     </View>
@@ -849,10 +1236,12 @@ type Card = { id: number; suit: number; rank: number; up: boolean };
 type Sel = { src: 'waste' | 'tab' | 'found'; col: number; idx: number } | null;
 type DragHover = { kind: 'found' | 'tab'; col: number; valid: boolean } | null;
 type DragInfo = { sel: NonNullable<Sel>; cards: Card[]; origin: { x: number; y: number }; offUp: number };
+type FlyInfo = { sel: NonNullable<Sel>; cards: Card[]; from: { x: number; y: number }; offUp: number };
 type Rect = { x: number; y: number; width: number; height: number };
 type SolState = { stock: Card[]; waste: Card[]; tab: Card[][]; found: Card[][]; moves: number };
 
-const SUITS = ['♠', '♥', '♦', '♣'];
+const SUIT_NAMES = ['Spades', 'Hearts', 'Diamonds', 'Clubs'];
+const SUIT_SHORT = ['S', 'H', 'D', 'C'];
 const RANKS = ['', 'A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
 const isRed = (c: Card) => c.suit === 1 || c.suit === 2;
 
@@ -933,6 +1322,7 @@ function isValidSequence(cards: Card[]): boolean {
 export function SolitaireGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('solitaire');
+  const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   // Tier snapshotted per deal: higher tiers deal Draw 3 more often and raise
   // the foundation target that pays a bonus.
@@ -946,41 +1336,152 @@ export function SolitaireGame() {
   const [history, setHistory] = useState<SolState[]>([]);
   const [drawMode, setDrawMode] = useState<1 | 3>(1);
   const [hintMsg, setHintMsg] = useState('');
-  /* Drag-and-drop: the lifted card/stack lives in an overlay positioned from
-     its measured origin (page coords minus the root's page coords) and moved
-     purely by Animated translation, so it keeps the exact grab offset and
-     never re-renders per move. Only drag start/end and hover-target changes
-     touch state, which keeps the swap original<->overlay in one render. */
+  /* Drag-and-drop, native-proofed:
+     - Each draggable is a plain, explicitly-sized, non-collapsable View that
+       claims the gesture in the CAPTURE phase; its card art is
+       pointerEvents="none", so the plain View is always the touch target
+       (inner Text/Views can never steal or offset the touch) and
+       locationX/Y are relative to the card itself.
+     - PanResponders are created ONCE per slot and delegate to the latest
+       render's handlers, so a re-render mid-drag (hover highlight, lifted
+       overlay) never swaps the responder under the finger.
+     - Origins are measured, not derived from the touch: every card caches
+       its root-local origin via measureLayout on layout, and the root /
+       foundation / tableau-column page rects are re-measured on layout and
+       at every grant. The overlay sits at the measured local origin and
+       moves purely by Animated translation (exact grab offset, no
+       re-render per move); hover/drop maths runs in page coords against
+       the measured target rects, frozen in one epoch per drag.
+     - A short touch is a tap (select / move-onto / double-tap home);
+       travelling past the threshold lifts a valid stack. Legal targets
+       ring green while dragging, the hovered one strong green/red;
+       release snaps onto a legal target or glides back home. */
   const [drag, setDrag] = useState<DragInfo | null>(null);
   const [hover, setHover] = useState<DragHover>(null);
   const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const dragScale = useRef(new Animated.Value(1)).current;
+  // Tap-move glide: the stack flies from its measured origin to the target
+  // slot on an arc, and the state commit lands only when it arrives, so a
+  // tap move reads exactly like a drag drop instead of teleporting.
+  const [fly, setFly] = useState<FlyInfo | null>(null);
+  const flyRef = useRef(false);
+  const flyPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const flyArc = useRef(new Animated.Value(0)).current;
+  const flyAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const geometryRef = useRef({ offUp: 22, cardW: 48, cardH: 66 });
+  const prevDownRef = useRef<Set<number>>(new Set());
   const rootRef = useRef<View>(null);
   const rootPageRef = useRef({ x: 0, y: 0 });
   const foundRefs = useRef<(View | null)[]>([]);
   const tabRefs = useRef<(View | null)[]>([]);
   const foundRectsRef = useRef<(Rect | null)[]>([null, null, null, null]);
   const tabRectsRef = useRef<(Rect | null)[]>([null, null, null, null, null, null, null]);
+  const nodeRefs = useRef(new Map<string, View>());
+  const nodeRefCbs = useRef(new Map<string, (v: View | null) => void>());
+  const nodeLocalRef = useRef(new Map<string, { x: number; y: number }>());
+  const nodePageRef = useRef(new Map<string, Rect>());
+  const panCache = useRef(new Map<string, ReturnType<typeof PanResponder.create>['panHandlers']>());
   const dragRef = useRef<null | {
-    sel: NonNullable<Sel>; cards: Card[]; originPage: { x: number; y: number };
-    originLocal: { x: number; y: number } | null; active: boolean; locked: boolean; hoverKey: string;
+    key: string; sel: NonNullable<Sel>; card: Card; cards: Card[];
+    originPage: { x: number; y: number }; originLocal: { x: number; y: number };
+    rootPage: { x: number; y: number };
+    active: boolean; locked: boolean; hoverKey: string; grantAt: number;
   }>(null);
+  const latestDragRef = useRef<{
+    canStart: (key: string) => boolean;
+    grant: (key: string, e: { nativeEvent: { pageX: number; pageY: number; locationX: number; locationY: number } }) => void;
+    move: (key: string, gs: { dx: number; dy: number }) => void;
+    release: (key: string, gs: { dx: number; dy: number }) => void;
+    terminate: (key: string) => void;
+  } | null>(null);
   const stRef = useRef(st);
   useEffect(() => { stRef.current = st; }, [st]);
+  useEffect(() => () => { dragPos.stopAnimation(); dragScale.stopAnimation(); flyAnimRef.current?.stop(); }, [dragPos, dragScale]);
   /** Re-measure drop targets in page coords (layout + every drag grant, so
       scrolling/layout shifts between deals cannot stale the rects). */
   const measureTargets = () => {
-    rootRef.current?.measureInWindow((x, y) => { rootPageRef.current = { x, y }; });
+    rootRef.current?.measureInWindow((x, y) => { if (Number.isFinite(x) && Number.isFinite(y)) rootPageRef.current = { x, y }; });
     foundRefs.current.forEach((v, i) => v?.measureInWindow((x, y, width, height) => { foundRectsRef.current[i] = { x, y, width, height }; }));
     tabRefs.current.forEach((v, i) => v?.measureInWindow((x, y, width, height) => { tabRectsRef.current[i] = { x, y, width, height }; }));
   };
+  /** Cache one card's measured origins: root-local (overlay placement) and
+      page (hover maths). Runs on the card's layout, so it is always warm
+      before a finger lands. */
+  const measureNode = (key: string) => {
+    const node = nodeRefs.current.get(key);
+    if (!node) return;
+    if (rootRef.current) {
+      node.measureLayout(rootRef.current as never,
+        (x, y) => { if (Number.isFinite(x) && Number.isFinite(y)) nodeLocalRef.current.set(key, { x, y }); },
+        () => {});
+    }
+    node.measureInWindow((x, y, width, height) => {
+      if (Number.isFinite(x) && Number.isFinite(y)) nodePageRef.current.set(key, { x, y, width, height });
+    });
+  };
+  const nodeRefCb = (key: string) => {
+    let cb = nodeRefCbs.current.get(key);
+    if (!cb) {
+      cb = (v: View | null) => { if (v) nodeRefs.current.set(key, v); else nodeRefs.current.delete(key); };
+      nodeRefCbs.current.set(key, cb);
+    }
+    return cb;
+  };
   const cancelDrag = () => {
+    flyAnimRef.current?.stop();
+    flyAnimRef.current = null;
+    flyRef.current = false;
+    setFly(null);
     dragRef.current = null;
     dragPos.stopAnimation();
     dragScale.stopAnimation();
+    dragScale.setValue(1);
     setDrag(null);
     setHover(null);
   };
+  /** Glide `cards` from sel's measured slot to a foundation/tableau slot,
+      then run `commit` (the exact state change the tap always made).
+      Missing measurements fall back to committing instantly. */
+  const startFly = (src: NonNullable<Sel>, cards: Card[], kind: 'found' | 'tab', col: number, commit: () => void) => {
+    const key = src.src === 'waste' ? 'waste' : src.src === 'found' ? `found:${src.col}` : `tab:${src.col}:${src.idx}`;
+    const origin = nodeLocalRef.current.get(key);
+    const rect = kind === 'found' ? foundRectsRef.current[col] : tabRectsRef.current[col];
+    if (!origin || !rect || flyRef.current) { commit(); return; }
+    const pile = stRef.current.tab[col];
+    const topOff = kind === 'tab' && pile.length
+      ? pile.reduce((a, c) => a + (c.up ? geometryRef.current.offUp : 8), 0)
+      : 0;
+    const to = { x: rect.x - rootPageRef.current.x, y: rect.y - rootPageRef.current.y + topOff };
+    flyRef.current = true;
+    flyPos.setValue({ x: 0, y: 0 });
+    flyArc.setValue(0);
+    setFly({ sel: src, cards, from: { ...origin }, offUp: geometryRef.current.offUp });
+    const dist = Math.hypot(to.x - origin.x, to.y - origin.y);
+    const duration = Math.max(220, Math.min(380, 200 + dist * 0.45));
+    const anim = Animated.parallel([
+      Animated.timing(flyPos, {
+        toValue: { x: to.x - origin.x, y: to.y - origin.y },
+        duration, easing: Easing.inOut(Easing.cubic), useNativeDriver: true,
+      }),
+      Animated.timing(flyArc, { toValue: 1, duration, easing: Easing.inOut(Easing.cubic), useNativeDriver: true }),
+    ]);
+    flyAnimRef.current = anim;
+    anim.start(({ finished }) => {
+      if (flyAnimRef.current !== anim) return; // superseded/cancelled flight
+      flyAnimRef.current = null;
+      flyRef.current = false;
+      setFly(null);
+      if (finished) commit(); // cancelled flight: the cancelling action owns state
+    });
+  };
+  // Refresh every measured origin after each state/layout change: a tableau
+  // card's own layout does not change when its wrapper's top shifts (fan
+  // offsets compress as piles grow), so onLayout alone would stale the cache.
+  useEffect(() => {
+    measureTargets();
+    nodeRefs.current.forEach((_node, key) => measureNode(key));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [st, bw, avail]);
   // Snapshots share card objects safely: every move replaces cards instead of mutating them.
   const pushHistory = () => setHistory((h) => [...h.slice(-99), cloneSol(st)]);
   const undo = () => {
@@ -1001,6 +1502,10 @@ export function SolitaireGame() {
 
   const foundCount = st.found.reduce((a, p) => a + p.length, 0);
   const won = foundCount === 52;
+  /** Sparkle at a foundation slot (top row, columns 3-6 of 7). Fired
+      before the success sound so it replaces the central generic sparkle. */
+  const foundationBurst = (f: number, count = 16) =>
+    burst('sparkle', { x: 0.04 + 0.92 * ((f + 3.5) / 7), y: 0.24, count, power: 0.65 });
 
   // XP on a foundation high-water mark: undo + re-send cannot farm it.
   useEffect(() => {
@@ -1040,6 +1545,14 @@ export function SolitaireGame() {
     setHistory([]);
     setHintMsg('');
     wonRef.current = false;
+  };
+
+  const nextLevel = async () => {
+    if (!won) return;
+    const tier = await adv.nextTier();
+    if (tier == null) return;
+    playGameSound('solitaire', 'tap');
+    newGame(drawMode, tier); // keep the chosen draw mode, deal at the new tier
   };
 
   const drawStock = () => {
@@ -1097,13 +1610,17 @@ export function SolitaireGame() {
       setSel(null);
       setHintMsg('');
       buzz('success');
+      // AUTO cascade sparkle over the foundations; a cascade that wins is
+      // left to the win sound's celebrate, not duplicated here.
+      if (cur.found.reduce((a, p) => a + p.length, 0) < 52)
+        burst('sparkle', { x: 0.72, y: 0.24, count: 26, power: 0.9 });
       playGameSound('solitaire', 'success');
     } else { buzz('error'); playGameSound('solitaire', 'error'); }
   };
 
   /** Tap on a selectable card. Handles double-tap to foundation. */
   const tapCard = (next: NonNullable<Sel>, card: Card) => {
-    if (won) return;
+    if (won || flyRef.current) return;
     const now = Date.now();
     const isDouble = lastTap.current.id === card.id && now - lastTap.current.t < 380;
     lastTap.current = { id: card.id, t: now };
@@ -1111,12 +1628,15 @@ export function SolitaireGame() {
       const moved = sendToFoundation(st, next);
       if (moved) {
         lastTap.current = { id: -1, t: 0 };
-        pushHistory();
-        setSt(moved);
-        setSel(null);
-        setHintMsg('');
         buzz('success');
+        foundationBurst(card.suit);
         playGameSound('solitaire', 'success');
+        startFly(next, [card], 'found', card.suit, () => {
+          pushHistory();
+          setSt(moved);
+          setSel(null);
+          setHintMsg('');
+        });
         return;
       }
     }
@@ -1137,7 +1657,7 @@ export function SolitaireGame() {
   };
 
   const tryMoveToTableau = (col: number): boolean => {
-    if (!sel || won) return false;
+    if (!sel || won || flyRef.current) return false;
     if (sel.src === 'tab' && sel.col === col) return false;
     const cards = selCards(st, sel);
     if (!cards.length || !canTableau(cards[0], st.tab[col])) return false;
@@ -1147,18 +1667,21 @@ export function SolitaireGame() {
     removeSel(next, sel);
     cards.forEach((c) => next.tab[col].push({ ...c, up: true }));
     next.moves++;
-    pushHistory();
-    setSt(next);
-    setSel(null);
-    setHintMsg('');
     buzz('light');
     playGameSound('solitaire', 'drop');
-    if (flips) noteSolve();
+    const src = sel;
+    startFly(src, cards, 'tab', col, () => {
+      pushHistory();
+      setSt(next);
+      setSel(null);
+      setHintMsg('');
+      if (flips) noteSolve();
+    });
     return true;
   };
 
   const tapFoundation = (f: number) => {
-    if (won) return;
+    if (won || flyRef.current) return;
     if (sel) {
       if (sel.src === 'found' && sel.col === f) {
         setSel(null);
@@ -1170,12 +1693,16 @@ export function SolitaireGame() {
         removeSel(next, sel);
         next.found[f].push({ ...cards[0], up: true });
         next.moves++;
-        pushHistory();
-        setSt(next);
-        setSel(null);
-        setHintMsg('');
         buzz('success');
+        foundationBurst(f);
         playGameSound('solitaire', 'success');
+        const src = sel;
+        startFly(src, cards, 'found', f, () => {
+          pushHistory();
+          setSt(next);
+          setSel(null);
+          setHintMsg('');
+        });
         return;
       }
       buzz('error');
@@ -1186,7 +1713,7 @@ export function SolitaireGame() {
     if (pile.length) tapCard({ src: 'found', col: f, idx: pile.length - 1 }, pile[pile.length - 1]);
   };
 
-  const cardName = (c: Card) => `${RANKS[c.rank]}${SUITS[c.suit]}`;
+  const cardName = (c: Card) => `${RANKS[c.rank]}${SUIT_SHORT[c.suit]}`;
   const useHint = () => {
     cancelDrag();
     if (won) return;
@@ -1257,26 +1784,34 @@ export function SolitaireGame() {
   const colHeight = (pile: Card[]) =>
     pile.length === 0 ? cardH : cardH + pile.slice(0, -1).reduce((a, c) => a + (c.up ? offUp : offDown), 0);
   const tabH = Math.max(cardH, ...st.tab.map(colHeight));
+  geometryRef.current = { offUp, cardW, cardH };
+  useEffect(() => {
+    prevDownRef.current = new Set(st.tab.flatMap((pile) => pile.filter((c) => !c.up).map((c) => c.id)));
+  }, [st]);
 
   const isSelected = (src: string, col: number, idx: number) =>
     !!sel && sel.src === src && sel.col === col && idx >= sel.idx;
 
   const renderCard = (card: Card, selected: boolean, onPress?: () => void) => {
     const red = isRed(card);
+    const ink = red ? '#E11D48' : '#111827';
     const inner = card.up ? (
-      <View style={[styles.cardFace, { width: cardW, height: cardH }, selected && styles.cardSel]}>
-        <Text style={[styles.cardRank, { color: red ? '#E11D48' : '#111827', fontSize: cardW * 0.34 }]}>{RANKS[card.rank]}</Text>
-        <Text style={[styles.cardSuit, { color: red ? '#E11D48' : '#111827', fontSize: cardW * 0.42 }]}>{SUITS[card.suit]}</Text>
+      <View pointerEvents="none" style={[styles.cardFace, { width: cardW, height: cardH }, selected && styles.cardSel]}>
+        <Text style={[styles.cardRank, { color: ink, fontSize: cardW * 0.34 }]}>{RANKS[card.rank]}</Text>
+        <SuitMark suit={card.suit} size={cardW * 0.42} color={ink} />
       </View>
     ) : (
-      <View style={[styles.cardBack, { width: cardW, height: cardH }, selected && styles.cardSel]}>
-        <Text style={{ color: C.gold2, fontSize: cardW * 0.4, fontFamily: FONT2 }}>◆</Text>
+      <View pointerEvents="none" style={[styles.cardBack, { width: cardW, height: cardH }, selected && styles.cardSel]}>
+        <View style={{
+          width: cardW * 0.34, height: cardW * 0.34, backgroundColor: C.gold2,
+          borderRadius: 3, transform: [{ rotate: '45deg' }],
+        }} />
       </View>
     );
     return onPress ? (
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={card.up ? `${RANKS[card.rank]} of ${SUITS[card.suit]}` : 'Face-down card'}
+        accessibilityLabel={card.up ? `${RANKS[card.rank]} of ${SUIT_NAMES[card.suit]}` : 'Face-down card'}
         onPress={onPress}
         style={({ pressed }) => (pressed ? { opacity: 0.8 } : null)}>
         {inner}
@@ -1285,7 +1820,8 @@ export function SolitaireGame() {
   };
 
   const isDragged = (src: string, col: number, idx: number) =>
-    !!drag && drag.sel.src === src && drag.sel.col === col && (src === 'tab' ? idx >= drag.sel.idx : true);
+    (!!drag && drag.sel.src === src && drag.sel.col === col && (src === 'tab' ? idx >= drag.sel.idx : true))
+    || (!!fly && fly.sel.src === src && fly.sel.col === col && (src === 'tab' ? idx >= fly.sel.idx : true));
   const isSource = (kind: 'found' | 'tab', col: number, src: NonNullable<Sel>) =>
     (kind === 'found' && src.src === 'found' && src.col === col)
     || (kind === 'tab' && src.src === 'tab' && src.col === col);
@@ -1295,8 +1831,11 @@ export function SolitaireGame() {
     if (!stRef.current.tab[col].length && src.src === 'tab' && src.idx === 0) return false; // whole King column sideways
     return canTableau(cards[0], stRef.current.tab[col]);
   };
-  /** Drop target under the dragged top card's centre (page coords). Tableau
-      columns accept anywhere in the column, like the tap target does. */
+  /** Drop target under the dragged top card's centre (page coords, measured
+      rects). Tableau columns accept anywhere in the column, like the tap
+      target does. If the centre lands just outside every target, the
+      nearest LEGAL target within a forgiving margin still counts, so a
+      near-miss drop on a small phone screen lands instead of bouncing. */
   const hoverAt = (cx: number, cy: number, cards: Card[], src: NonNullable<Sel>): DragHover => {
     for (let f = 0; f < 4; f++) {
       const r = foundRectsRef.current[f];
@@ -1308,7 +1847,18 @@ export function SolitaireGame() {
       if (r && cx >= r.x - 3 && cx <= r.x + r.width + 3 && cy >= r.y - 6 && cy <= r.y + r.height + 10)
         return isSource('tab', col, src) ? null : { kind: 'tab', col, valid: targetValid('tab', col, cards, src) };
     }
-    return null;
+    let best: DragHover = null;
+    let bestDist = 26; // forgiving margin around a legal target, px
+    const consider = (kind: 'found' | 'tab', col: number, r: Rect | null) => {
+      if (!r || isSource(kind, col, src) || !targetValid(kind, col, cards, src)) return;
+      const dx = Math.max(r.x - cx, 0, cx - (r.x + r.width));
+      const dy = Math.max(r.y - cy, 0, cy - (r.y + r.height));
+      const dist = Math.hypot(dx, dy);
+      if (dist < bestDist) { bestDist = dist; best = { kind, col, valid: true }; }
+    };
+    foundRectsRef.current.forEach((r, f) => consider('found', f, r));
+    tabRectsRef.current.forEach((r, col) => consider('tab', col, r));
+    return best;
   };
   const commitDrag = (src: NonNullable<Sel>, dest: NonNullable<DragHover>) => {
     const cur = stRef.current;
@@ -1325,25 +1875,30 @@ export function SolitaireGame() {
     setDrag(null);
     setSel(null);
     setHintMsg('');
-    if (dest.kind === 'found') { buzz('success'); playGameSound('solitaire', 'success'); }
+    if (dest.kind === 'found') { buzz('success'); foundationBurst(dest.col); playGameSound('solitaire', 'success'); }
     else { buzz('light'); playGameSound('solitaire', 'drop'); if (flips) noteSolve(); }
   };
   /** Snap to a legal target (committing only once the overlay sits exactly
       where the real card will appear) or glide back to the origin. */
   const finishDrag = (dest: DragHover, d: NonNullable<typeof dragRef.current>) => {
     d.locked = true;
-    const origin = d.originLocal as { x: number; y: number };
+    const origin = d.originLocal;
     let to = { x: 0, y: 0 };
     if (dest?.valid) {
       const r = dest.kind === 'found' ? foundRectsRef.current[dest.col] : tabRectsRef.current[dest.col];
       if (!r) { dragRef.current = null; setHover(null); commitDrag(d.sel, dest); return; }
       const pile = stRef.current.tab[dest.col];
       const topOff = dest.kind === 'tab' && pile.length ? colHeight(pile) - cardH + offUp : 0;
-      to = { x: r.x - rootPageRef.current.x - origin.x, y: r.y - rootPageRef.current.y + topOff - origin.y };
+      // Page rect minus the drag's frozen root origin = root-local landing spot.
+      to = { x: r.x - d.rootPage.x - origin.x, y: r.y - d.rootPage.y + topOff - origin.y };
     } else if (dest) { buzz('error'); playGameSound('solitaire', 'error'); }
     Animated.parallel([
-      Animated.timing(dragPos, { toValue: to, duration: dest?.valid ? 130 : 170, useNativeDriver: true }),
-      Animated.timing(dragScale, { toValue: 1, duration: dest?.valid ? 130 : 170, useNativeDriver: true }),
+      Animated.spring(dragPos, {
+        toValue: to, useNativeDriver: true,
+        stiffness: dest?.valid ? 280 : 210, damping: dest?.valid ? 25 : 23, mass: 0.9,
+        restDisplacementThreshold: 0.4, restSpeedThreshold: 0.4,
+      }),
+      Animated.spring(dragScale, { toValue: 1, stiffness: 280, damping: 22, mass: 0.8, useNativeDriver: true }),
     ]).start(({ finished }) => {
       if (!finished) return; // cancelled by a button: that action owns state now
       dragRef.current = null;
@@ -1352,70 +1907,143 @@ export function SolitaireGame() {
       else { setDrag(null); setSel(d.sel); } // returned home, left selected for tap-to-move
     });
   };
-  /** PanResponder for a face-up card/stack. A short touch with no travel is
-      a tap (select / move-onto / double-tap home via `tapFn`); travelling
-      past the threshold lifts a valid stack and drags it. */
-  const makePan = (src: NonNullable<Sel>, card: Card, tapFn: () => void) =>
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => !won,
-      onMoveShouldSetPanResponder: () => !won,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (e) => {
-        if (won || dragRef.current?.locked || dragRef.current?.active) return; // snap/drag in flight owns the overlay
-        const cards = selCards(stRef.current, src);
-        if (!cards.length || cards[0].id !== card.id) { dragRef.current = null; return; }
-        measureTargets();
-        const { pageX, pageY, locationX, locationY } = e.nativeEvent;
-        dragRef.current = {
-          sel: src, cards, originPage: { x: pageX - locationX, y: pageY - locationY },
-          originLocal: null, active: false, locked: false, hoverKey: '',
-        };
-      },
-      onPanResponderMove: (_e, gs) => {
-        const d = dragRef.current;
-        if (!d || d.locked || d.sel.src !== src.src || d.sel.col !== src.col || d.sel.idx !== src.idx) return;
-        if (!d.active) {
-          if (Math.hypot(gs.dx, gs.dy) < 7 || !isValidSequence(d.cards)) return;
-          d.active = true;
-          d.originLocal = { x: d.originPage.x - rootPageRef.current.x, y: d.originPage.y - rootPageRef.current.y };
-          dragPos.setValue({ x: gs.dx, y: gs.dy });
-          dragScale.setValue(1.03);
-          setSel(null);
-          setDrag({ sel: d.sel, cards: d.cards, origin: d.originLocal, offUp });
-          buzz('light');
-        } else {
-          dragPos.setValue({ x: gs.dx, y: gs.dy });
-        }
-        const h = hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel);
-        const key = h ? `${h.kind}${h.col}${h.valid}` : '';
-        if (key !== d.hoverKey) { d.hoverKey = key; setHover(h); }
-      },
-      onPanResponderRelease: (_e, gs) => {
-        const d = dragRef.current;
-        if (!d || d.locked || d.sel.src !== src.src || d.sel.col !== src.col || d.sel.idx !== src.idx) return;
-        if (!d.active) {
-          dragRef.current = null;
-          if (Math.hypot(gs.dx, gs.dy) < 10) tapFn();
-          return;
-        }
-        finishDrag(hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel), d);
-      },
-      onPanResponderTerminate: () => {
-        const d = dragRef.current;
-        if (!d) return;
-        if (d.active && !d.locked) finishDrag(null, d);
-        else if (!d.locked) dragRef.current = null;
-      },
-    }).panHandlers;
-  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void) => (
-    <View
-      accessible accessibilityRole="button" onAccessibilityTap={tapFn}
-      accessibilityLabel={`${RANKS[card.rank]} of ${SUITS[card.suit]}`}
-      style={{ opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
-      {...makePan(src, card, tapFn)}>
-      {renderCard(card, isSelected(src.src, src.col, src.idx))}
-    </View>
-  );
+  /* Slot keys: waste/foundation are single slots (top card resolved at
+     grant time), tableau slots are per column+index. */
+  const keyOf = (src: NonNullable<Sel>) =>
+    src.src === 'waste' ? 'waste' : src.src === 'found' ? `found:${src.col}` : `tab:${src.col}:${src.idx}`;
+  const resolveSel = (key: string): NonNullable<Sel> | null => {
+    const cur = stRef.current;
+    if (key === 'waste') return cur.waste.length ? { src: 'waste', col: 0, idx: cur.waste.length - 1 } : null;
+    const [kind, a, b] = key.split(':');
+    if (kind === 'found') {
+      const col = Number(a);
+      return cur.found[col].length ? { src: 'found', col, idx: cur.found[col].length - 1 } : null;
+    }
+    const col = Number(a);
+    const idx = Number(b);
+    return cur.tab[col][idx]?.up ? { src: 'tab', col, idx } : null;
+  };
+  const tapFor = (d: NonNullable<typeof dragRef.current>) => {
+    if (d.sel.src === 'found') tapFoundation(d.sel.col);
+    else tapCard(d.sel, d.card);
+  };
+  latestDragRef.current = {
+    canStart: (key) => {
+      if (won || flyRef.current) return false;
+      const d = dragRef.current;
+      if (!d) return true;
+      if (d.active || d.locked) return false; // live drag / snap owns the board
+      if (d.key === key) return false; // second finger on the pending card
+      // A stale pending (never-lifted) touch older than 2s cannot block
+      // the board forever.
+      return Date.now() - d.grantAt > 2000;
+    },
+    grant: (key, e) => {
+      if (won) return;
+      const prev = dragRef.current;
+      if (prev && (prev.active || prev.locked)) return;
+      const src = resolveSel(key);
+      if (!src) { dragRef.current = null; return; }
+      const cards = selCards(stRef.current, src);
+      if (!cards.length || !cards[0].up) { dragRef.current = null; return; }
+      measureTargets(); // refresh target rects for this drag's hover maths
+      measureNode(key);
+      const rootPage = { ...rootPageRef.current };
+      const { pageX, pageY, locationX, locationY } = e.nativeEvent;
+      // Measured origin first; touch-derived origin only as a cold-cache
+      // fallback (location is card-relative: art is pointerEvents="none").
+      const local = nodeLocalRef.current.get(key);
+      const page = nodePageRef.current.get(key);
+      const originLocal = local
+        ? { ...local }
+        : page
+          ? { x: page.x - rootPage.x, y: page.y - rootPage.y }
+          : { x: pageX - locationX - rootPage.x, y: pageY - locationY - rootPage.y };
+      dragRef.current = {
+        key, sel: src, card: cards[0], cards,
+        originLocal,
+        originPage: { x: rootPage.x + originLocal.x, y: rootPage.y + originLocal.y },
+        rootPage, active: false, locked: false, hoverKey: '', grantAt: Date.now(),
+      };
+    },
+    move: (key, gs) => {
+      const d = dragRef.current;
+      if (!d || d.locked || d.key !== key) return;
+      if (!d.active) {
+        if (Math.hypot(gs.dx, gs.dy) < 7 || !isValidSequence(d.cards)) return; // drag threshold
+        d.active = true;
+        dragPos.setValue({ x: gs.dx, y: gs.dy });
+        dragScale.stopAnimation();
+        Animated.spring(dragScale, { toValue: 1.06, stiffness: 320, damping: 17, mass: 0.7, useNativeDriver: true }).start();
+        setSel(null);
+        setDrag({ sel: d.sel, cards: d.cards, origin: d.originLocal, offUp });
+        buzz('light');
+      } else {
+        dragPos.setValue({ x: gs.dx, y: gs.dy });
+      }
+      const h = hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel);
+      const hKey = h ? `${h.kind}${h.col}${h.valid}` : '';
+      if (hKey !== d.hoverKey) { d.hoverKey = hKey; setHover(h); }
+    },
+    release: (key, gs) => {
+      const d = dragRef.current;
+      if (!d || d.locked || d.key !== key) return;
+      if (!d.active) {
+        dragRef.current = null;
+        if (Math.hypot(gs.dx, gs.dy) < 10) tapFor(d); // tap / double-tap fallback
+        return;
+      }
+      finishDrag(hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel), d);
+    },
+    terminate: (key) => {
+      const d = dragRef.current;
+      if (!d || d.key !== key) return;
+      if (d.active && !d.locked) finishDrag(null, d); // glide back home
+      else if (!d.locked) dragRef.current = null;
+    },
+  };
+  /** One PanResponder per slot, created once and never swapped mid-drag;
+      capture-phase claiming beats any ancestor/sibling pressable. */
+  const getPan = (key: string) => {
+    let pan = panCache.current.get(key);
+    if (!pan) {
+      pan = PanResponder.create({
+        onStartShouldSetPanResponderCapture: () => latestDragRef.current?.canStart(key) ?? false,
+        onStartShouldSetPanResponder: () => latestDragRef.current?.canStart(key) ?? false,
+        onMoveShouldSetPanResponderCapture: () =>
+          dragRef.current?.key === key || (latestDragRef.current?.canStart(key) ?? false),
+        onMoveShouldSetPanResponder: () =>
+          dragRef.current?.key === key || (latestDragRef.current?.canStart(key) ?? false),
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (e) => latestDragRef.current?.grant(key, e),
+        onPanResponderMove: (_e, gs) => latestDragRef.current?.move(key, gs),
+        onPanResponderRelease: (_e, gs) => latestDragRef.current?.release(key, gs),
+        onPanResponderTerminate: () => latestDragRef.current?.terminate(key),
+      }).panHandlers;
+      panCache.current.set(key, pan);
+    }
+    return pan;
+  };
+  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void,
+    enter?: { fromX?: number; fromY?: number; scaleFrom?: number; flip?: boolean }) => {
+    const key = keyOf(src);
+    const art = renderCard(card, isSelected(src.src, src.col, src.idx));
+    return (
+      <View
+        key={card.id}
+        ref={nodeRefCb(key)} collapsable={false}
+        onLayout={() => measureNode(key)}
+        accessible accessibilityRole="button" onAccessibilityTap={tapFn}
+        accessibilityLabel={`${RANKS[card.rank]} of ${SUIT_NAMES[card.suit]}`}
+        style={{ width: cardW, height: cardH, opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
+        {...getPan(key)}>
+        {enter ? (
+          <EnterAnim fromX={enter.fromX ?? 0} fromY={enter.fromY ?? 0}
+            scaleFrom={enter.scaleFrom ?? 0.94} flip={enter.flip}>{art}</EnterAnim>
+        ) : art}
+      </View>
+    );
+  };
   /** Faint ring on every legal target while dragging; strong green/red on
       the hovered one. */
   const targetHighlight = (kind: 'found' | 'tab', col: number, top = 0) => {
@@ -1446,12 +2074,14 @@ export function SolitaireGame() {
       {/* Top row: stock, waste, spacer, 4 foundations */}
       <View style={{ flexDirection: 'row', gap, width: bw, justifyContent: 'space-between', position: 'relative' }}>
         {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
-        <Pressable onPress={drawStock}>
+        <Pressable accessibilityRole="button" accessibilityLabel={st.stock.length ? 'Draw from stock' : 'Recycle waste into stock'} onPress={drawStock}>
           {st.stock.length ? (
-            renderCard(st.stock[st.stock.length - 1], false)
+            <EnterAnim key={st.stock[st.stock.length - 1].id} fromY={-7} scaleFrom={0.92}>
+              {renderCard(st.stock[st.stock.length - 1], false)}
+            </EnterAnim>
           ) : (
-            <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
-              <Text style={styles.slotText}>↻</Text>
+            <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
+              <RecycleMark size={cardW * 0.44} color="#A5F3FC" />
             </View>
           )}
         </Pressable>
@@ -1467,6 +2097,7 @@ export function SolitaireGame() {
               ))}
               {renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
                 tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop),
+                { fromX: -cardW * 0.75, fromY: 0, scaleFrom: 0.96, flip: true },
               )}
             </>
           ) : (
@@ -1480,11 +2111,12 @@ export function SolitaireGame() {
             <View key={f} ref={(v) => { foundRefs.current[f] = v; }} onLayout={measureTargets}
               style={{ width: cardW, height: cardH, position: 'relative' }}>
               {top ? (
-                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f))
+                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f),
+                  { fromY: 9, scaleFrom: 0.8 })
               ) : (
-                <Pressable accessibilityRole="button" accessibilityLabel={`Foundation ${SUITS[f]}`} onPress={() => tapFoundation(f)}>
-                  <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
-                    <Text style={[styles.slotText, { color: f === 1 || f === 2 ? 'rgba(242,96,76,0.7)' : C.muted }]}>{SUITS[f]}</Text>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Foundation ${SUIT_NAMES[f]}`} onPress={() => tapFoundation(f)}>
+                  <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
+                    <SuitMark suit={f} size={cardW * 0.44} color={f === 1 || f === 2 ? 'rgba(242,96,76,0.7)' : C.muted} />
                   </View>
                 </Pressable>
               )}
@@ -1511,18 +2143,24 @@ export function SolitaireGame() {
               <Pressable
                 accessibilityRole="button" accessibilityLabel={`Column ${col + 1}`}
                 onPress={() => {
-                  if (!tryMoveToTableau(col) && sel) { buzz('error'); playGameSound('solitaire', 'error'); }
+                  if (!fly && !tryMoveToTableau(col) && sel) { buzz('error'); playGameSound('solitaire', 'error'); }
                 }}
                 style={{ width: cardW, height: tabH, position: 'absolute', top: 0, left: 0 }}>
-                <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
+                <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
                   <Text style={styles.slotText}>K</Text>
                 </View>
               </Pressable>
               {pile.map((card, idx) => (
-                <View key={card.id} style={{ position: 'absolute', top: tops[idx], left: 0 }}>
-                  {card.up
-                    ? renderDraggable({ src: 'tab', col, idx }, card, () => tapCard({ src: 'tab', col, idx }, card))
-                    : renderCard(card, false)}
+                <View key={card.id} pointerEvents={card.up ? 'auto' : 'none'}
+                  style={{ position: 'absolute', top: tops[idx], left: 0, width: cardW, height: cardH }}>
+                  <EnterAnim
+                    delay={st.moves === 0 ? col * 55 + idx * 40 : 0}
+                    fromY={st.moves === 0 ? -16 : -5} scaleFrom={st.moves === 0 ? 0.94 : 0.97}
+                    flipDep={card.up}>
+                    {card.up
+                      ? renderDraggable({ src: 'tab', col, idx }, card, () => tapCard({ src: 'tab', col, idx }, card))
+                      : renderCard(card, false)}
+                  </EnterAnim>
                 </View>
               ))}
               {targetHighlight('tab', col, pile.length ? colHeight(pile) - cardH : 0)}
@@ -1532,16 +2170,45 @@ export function SolitaireGame() {
       </View>
 
       <Text style={styles.hint} numberOfLines={1}>
-        {hintMsg || (drag ? 'Drop on a green target' : sel ? 'Now tap a column or foundation' : `Target ${target} home · drag or tap · double-tap = home`)}
+        {won ? 'Every card home! Tap Next Level to keep going'
+          : hintMsg || (drag ? 'Drop on a green target' : sel ? 'Now tap a column or foundation' : `Target ${target} home · drag or tap · double-tap = home`)}
       </Text>
       <View style={styles.actionRow}>
-        <ActionBtn label="↩ Undo" disabled={!history.length} onPress={undo} />
-        <ActionBtn label="Hint" onPress={useHint} />
-        <ActionBtn label="AUTO ↑" tone="purple" onPress={auto} />
-        <ActionBtn label={`Draw ${drawMode}`} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
-        <ActionBtn label="New" tone="gold" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
+        {won ? (
+          <>
+            <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
+          </>
+        ) : (
+          <>
+            <ActionBtn label="Undo" disabled={!history.length} onPress={undo} />
+            <ActionBtn label="Hint" onPress={useHint} />
+            <ActionBtn label="AUTO" tone="purple" onPress={auto} />
+            <ActionBtn label={`Draw ${drawMode}`} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
+            <ActionBtn label="New" tone="gold" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
+          </>
+        )}
       </View>
       {splash}
+      {fly ? (
+        <Animated.View pointerEvents="none" style={{
+          position: 'absolute', left: fly.from.x, top: fly.from.y, width: cardW,
+          height: cardH + (fly.cards.length - 1) * fly.offUp, zIndex: 59, elevation: 11, opacity: 0.98,
+          transform: [
+            { translateX: flyPos.x },
+            { translateY: flyPos.y },
+            { translateY: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, -18, 0] }) },
+            { scale: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 1.07, 1] }) },
+            { rotate: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: ['0deg', '-1.6deg', '0deg'] }) },
+          ],
+        }}>
+          {fly.cards.map((c, i) => (
+            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * fly.offUp, width: cardW, height: cardH }}>
+              {renderCard(c, true)}
+            </View>
+          ))}
+        </Animated.View>
+      ) : null}
       {drag ? (
         <Animated.View pointerEvents="none" style={{
           position: 'absolute', left: drag.origin.x, top: drag.origin.y, width: cardW,
@@ -1549,7 +2216,7 @@ export function SolitaireGame() {
           transform: [{ translateX: dragPos.x }, { translateY: dragPos.y }, { scale: dragScale }],
         }}>
           {drag.cards.map((c, i) => (
-            <View key={c.id} style={{ position: 'absolute', left: 0, top: i * drag.offUp }}>
+            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * drag.offUp, width: cardW, height: cardH }}>
               {renderCard(c, true)}
             </View>
           ))}
@@ -1611,9 +2278,66 @@ function pickWord(tier: number, exclude?: string): string {
   return w;
 }
 
+/** One guess tile. On scoring it flips (rotateX to edge-on, colour swaps
+    at the midpoint, flips back), staggered left-to-right; a winning row
+    then bounces tile by tile. Typing pops the letter via Pop. */
+function WordTile({ tile, ch, state, index, bounce }: {
+  tile: number; ch: string; state?: LetterState; index: number; bounce?: boolean;
+}) {
+  const flip = useRef(new Animated.Value(0)).current;
+  const hop = useRef(new Animated.Value(0)).current;
+  const [revealed, setRevealed] = useState(false);
+  useEffect(() => {
+    if (!state) { setRevealed(false); flip.setValue(0); return; }
+    const delay = index * 150;
+    const t1 = setTimeout(() => {
+      Animated.timing(flip, { toValue: 1, duration: 460, easing: Easing.inOut(Easing.cubic), useNativeDriver: true }).start();
+    }, delay);
+    const t2 = setTimeout(() => setRevealed(true), delay + 230);
+    return () => { clearTimeout(t1); clearTimeout(t2); };
+  }, [state, index, flip]);
+  useEffect(() => {
+    if (!bounce) return;
+    hop.setValue(0);
+    const anim = Animated.sequence([
+      Animated.delay(850 + index * 95),
+      Animated.timing(hop, { toValue: -13, duration: 170, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.spring(hop, { toValue: 0, stiffness: 300, damping: 11, mass: 0.7, useNativeDriver: true }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [bounce, index, hop]);
+  const bg = revealed && state
+    ? (state === 'hit' ? V.green : state === 'near' ? V.gold : 'rgba(2,32,44,0.65)')
+    : 'rgba(21,94,117,0.45)';
+  return (
+    <Animated.View style={{
+      width: tile, height: tile, borderRadius: 10, alignItems: 'center', justifyContent: 'center',
+      backgroundColor: bg, borderWidth: 2,
+      borderColor: ch && !state ? V.gold : 'rgba(34,211,238,0.4)',
+      transform: [
+        { perspective: 650 },
+        { translateY: hop },
+        { rotateX: flip.interpolate({ inputRange: [0, 0.5, 1], outputRange: ['0deg', '88deg', '0deg'] }) },
+        { scale: flip.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.94, 1] }) },
+      ],
+    }}>
+      {ch ? (
+        <Pop dep={`${index}-${ch}`} scaleFrom={0.55}>
+          <Text style={{
+            fontFamily: FONT2, fontSize: tile * 0.5,
+            color: revealed && state === 'near' ? C.ink : C.cream,
+          }}>{ch}</Text>
+        </Pop>
+      ) : null}
+    </Animated.View>
+  );
+}
+
 export function WordGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('word');
+  const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   const [tierSnap, setTierSnap] = useState(0);
   const knownHitRef = useRef<Set<number>>(new Set());
@@ -1627,6 +2351,7 @@ export function WordGame() {
   const [hintText, setHintText] = useState<string | null>(null);
   const shake = useRef(new Animated.Value(0)).current;
 
+  useEffect(() => { setTension(guesses.length===maxTries-1 ? 0.9 : 0); return () => setTension(0); }, [guesses.length, maxTries]);
   const won = guesses.length > 0 && guesses[guesses.length - 1] === target;
   const lost = !won && guesses.length >= maxTries;
   const over = won || lost;
@@ -1660,13 +2385,23 @@ export function WordGame() {
     setMessage('Green = right spot, gold = wrong spot. Find the hidden word.');
   };
 
+  const nextLevel = async () => {
+    if (!won) return;
+    const tier = await adv.nextTier();
+    if (tier == null) return;
+    playGameSound('word', 'tap');
+    newGame(diff, tier);
+  };
+  const retry = () => { playGameSound('word', 'tap'); newGame(diff, tierSnap); };
+
   const doShake = () => {
     shake.setValue(0);
     Animated.sequence([
-      Animated.timing(shake, { toValue: 8, duration: 45, useNativeDriver: true }),
-      Animated.timing(shake, { toValue: -8, duration: 45, useNativeDriver: true }),
-      Animated.timing(shake, { toValue: 5, duration: 45, useNativeDriver: true }),
-      Animated.timing(shake, { toValue: 0, duration: 45, useNativeDriver: true }),
+      Animated.timing(shake, { toValue: 9, duration: 55, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.timing(shake, { toValue: -9, duration: 85, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.timing(shake, { toValue: 6, duration: 75, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.timing(shake, { toValue: -3, duration: 65, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.spring(shake, { toValue: 0, stiffness: 320, damping: 15, useNativeDriver: true }),
     ]).start();
   };
 
@@ -1702,13 +2437,20 @@ export function WordGame() {
       if (xp > 0) lvl.award(xp);
       if (newHit) noteSolve();
       if (current === target) {
-        setMessage('You found it!');
+        setMessage('You found it! Tap Next Level to keep going.');
         buzz('success');
+        // Stars over the all-green row, timed to the tile-flip reveal /
+        // bounce; the win sound's celebrate confetti runs alongside.
+        const rowY = Math.min(0.62, 0.27 + (next.length - 1) * 0.06);
+        setTimeout(() => burst('stars', {
+          x: 0.5, y: rowY, count: 28, power: 0.9,
+          colors: ['#22C55E', '#FBBF24', '#FFF9E6', '#4ADE80'],
+        }), 800);
         playGameSound('word', 'win');
         lvl.award(35 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Normal' ? 10 : 0));
         saveBest('word', Math.max(100, WORD_BASE[diff] - next.length * 80 - (hintText ? 150 : 0)));
       } else if (next.length >= maxTries) {
-        setMessage(`Out of tries. The word was ${target}.`);
+        setMessage(`Out of tries. The word was ${target}. Tap Retry.`);
         buzz('error');
         playGameSound('word', 'error');
       } else {
@@ -1738,7 +2480,10 @@ export function WordGame() {
         <Pill label="HINT" value={hintText ?? '—'} />
       </Row>
 
-      <View style={{ gap: 6, position: 'relative' }}>
+      {/* No overflow clip here: the winning row bounces above the board and
+          the current row shakes sideways; BoardTexture self-clips instead. */}
+      <View style={{ gap: 6, position: 'relative', borderRadius: 16 }}>
+        <BoardTexture radius={16} />
         {won ? <Overlay text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
         {lost ? <Overlay text={`The word was ${target}`} tone="red" /> : null}
         {Array.from({ length: maxTries }, (_, row) => {
@@ -1750,24 +2495,9 @@ export function WordGame() {
               {Array.from({ length: 5 }, (_, i) => {
                 const ch = guess ? guess[i] : isCurrent ? current[i] || '' : '';
                 return (
-                  <View
-                    key={i}
-                    style={{
-                      width: tile,
-                      height: tile,
-                      borderRadius: 10,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      backgroundColor: scored ? tileBg(scored[i]) : 'rgba(21,94,117,0.45)',
-                      borderWidth: 2,
-                      borderColor: ch && !scored ? V.gold : 'rgba(34,211,238,0.4)',
-                    }}>
-                    {ch ? (
-                      <Pop dep={`${row}-${i}-${ch}-${scored ? scored[i] : 'x'}`}>
-                        <Text style={{ fontFamily: FONT2, fontSize: tile * 0.5, color: scored && scored[i] === 'near' ? C.ink : C.cream }}>{ch}</Text>
-                      </Pop>
-                    ) : null}
-                  </View>
+                  <WordTile key={i} tile={tile} ch={ch} index={i}
+                    state={scored ? scored[i] : undefined}
+                    bounce={won && row === guesses.length - 1} />
                 );
               })}
             </View>
@@ -1791,7 +2521,7 @@ export function WordGame() {
                 <Text style={[styles.keyText, { fontSize: 12 }]}>ENTER</Text>
               </Pressable>
             ) : null}
-            {rowStr.split('').map((k) => {
+            {rowStr.split('').map((k, ki) => {
               const s = keyStates[k];
               return (
                 <Pressable
@@ -1799,14 +2529,16 @@ export function WordGame() {
                   accessibilityRole="button" accessibilityLabel={`Letter ${k}`}
                   onPress={() => pressKey(k)} hitSlop={{ top: 3, bottom: 3 }}
                   style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: s ? tileBg(s) : V.keyBg }, s === 'miss' && { opacity: 0.5 }, pressed && { transform: [{ scale: 0.92 }] }]}>
-                  <Text style={[styles.keyText, s === 'near' && { color: C.ink }]}>{k}</Text>
+                  <Pop dep={`${k}-${s ?? 'x'}`} delay={ki * 10} scaleFrom={0.6}>
+                    <Text style={[styles.keyText, s === 'near' && { color: C.ink }]}>{k}</Text>
+                  </Pop>
                 </Pressable>
               );
             })}
             {r === 2 ? (
               <Pressable accessibilityRole="button" accessibilityLabel="Delete letter" onPress={() => pressKey('DEL')} hitSlop={{ top: 3, bottom: 3 }}
                 style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: V.red }, pressed && { transform: [{ scale: 0.94 }] }]}>
-                <Text style={[styles.keyText, { fontSize: 13 }]}>⌫</Text>
+                <Text style={[styles.keyText, { fontSize: 12 }]}>DEL</Text>
               </Pressable>
             ) : null}
           </View>
@@ -1814,9 +2546,23 @@ export function WordGame() {
       </View>
 
       <View style={styles.actionRow}>
-        <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
+        {over ? (
+          won ? (
+            <>
+              <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
+              <ActionBtn label="New Game" onPress={() => { playGameSound('word', 'tap'); newGame(); }} />
+            </>
+          ) : (
+            <>
+              <ActionBtn label="Retry" tone="gold" wide onPress={retry} />
+              <ActionBtn label="New Game" onPress={() => { playGameSound('word', 'tap'); newGame(); }} />
+            </>
+          )
+        ) : (
+          <>
+        <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
         <ActionBtn
-          label={tierSnap >= 8 ? 'Hint ✕' : 'Hint'}
+          label="Hint"
           disabled={!!hintText || over || tierSnap >= 8}
           onPress={() => {
             // Higher tiers get a weaker hint: from tier 4 it only counts
@@ -1839,6 +2585,8 @@ export function WordGame() {
           }}
         />
         <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('word', 'tap'); newGame(); }} />
+          </>
+        )}
       </View>
       {splash}
     </View>
@@ -1882,6 +2630,7 @@ function pickHangman(tier: number, exclude?: string): [string, string] {
 export function HangmanGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('hangman');
+  const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   const [tierSnap, setTierSnap] = useState(0);
   const [diff, setDiff] = useState<HangDiff>('Normal');
@@ -1890,6 +2639,7 @@ export function HangmanGame() {
   const [guessed, setGuessed] = useState<string[]>([]);
   const [hintUsed, setHintUsed] = useState(false);
   const scoredRef = useRef(false);
+  const streakRef = useRef(0); // consecutive correct letters, for the streak burst
   const word = entry[0];
   const wrong = guessed.filter((g) => !word.includes(g)).length;
   const won = word.split('').every((ch) => guessed.includes(ch));
@@ -1897,6 +2647,7 @@ export function HangmanGame() {
   const over = won || lost;
   // The figure always has 6 parts; map the wrong-guess budget onto them.
   const stage = wrong === 0 ? 0 : Math.ceil((wrong / maxWrong) * 6);
+  useEffect(() => { setTension(wrong===maxWrong-1 ? 0.9 : 0); return () => setTension(0); }, [wrong, maxWrong]);
 
   useEffect(() => {
     if ((won || lost) && !scoredRef.current) {
@@ -1923,7 +2674,17 @@ export function HangmanGame() {
     setGuessed([]);
     setHintUsed(false);
     scoredRef.current = false;
+    streakRef.current = 0;
   };
+
+  const nextLevel = async () => {
+    if (!won) return;
+    const tier = await adv.nextTier();
+    if (tier == null) return;
+    playGameSound('hangman', 'tap');
+    newGame(diff, tier);
+  };
+  const retry = () => { playGameSound('hangman', 'tap'); newGame(diff, tierSnap); };
 
   const useHint = () => {
     if (over || hintUsed || tierSnap >= 7) return; // no hint at high tiers
@@ -1940,10 +2701,18 @@ export function HangmanGame() {
     setGuessed((g) => [...g, k]);
     if (word.includes(k)) {
       buzz('light');
+      streakRef.current += 1;
+      // 3+ correct in a row: stars over the blanks, before the success
+      // sound so it replaces the central sparkle. The solving letter is
+      // left to the win sound's celebrate.
+      const completes = word.split('').every((ch) => ch === k || guessed.includes(ch));
+      if (streakRef.current >= 3 && !completes)
+        burst('stars', { x: 0.5, y: 0.54, count: 20, power: 0.8 });
       playGameSound('hangman', 'success');
       noteSolve();
       lvl.award(3); // each letter can only be guessed once: no farming
     } else {
+      streakRef.current = 0;
       buzz('error');
       playGameSound('hangman', 'error');
     }
@@ -1951,6 +2720,19 @@ export function HangmanGame() {
 
   const wood = '#FDE68A';
   const body = V.gold;
+  const sway = useRef(new Animated.Value(0)).current;
+  const prevStageRef = useRef(0);
+  useEffect(() => {
+    if (stage <= prevStageRef.current) { prevStageRef.current = stage; return; }
+    prevStageRef.current = stage;
+    sway.setValue(0);
+    const anim = Animated.sequence([
+      Animated.timing(sway, { toValue: 1, duration: 160, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.spring(sway, { toValue: 0, stiffness: 90, damping: 7, mass: 1.1, useNativeDriver: true }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [stage, sway]);
   const keyH = compact ? 46 : 52;
   // Gallows is drawn at 200x196 and scaled to whatever height is left after
   // pills + blanks + hint + keyboard + actions, so it never pushes keys off.
@@ -1967,8 +2749,11 @@ export function HangmanGame() {
         <Pill label="MODE" value={`${diff}·${maxWrong}`} />
       </Row>
 
-      {/* Gallows + figure, drawn with Views, scaled to fit the screen */}
-      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative' }}>
+      {/* Gallows + figure, drawn with Views, scaled to fit the screen.
+          No overflow clip: the result banner is wider than this container
+          and must spill out; BoardTexture self-clips to its radius. */}
+      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative', borderRadius: 16 }}>
+        <BoardTexture radius={16} />
         {won ? <Overlay text={`You saved him! The word was ${word}`} tone="gold" /> : null}
         {lost ? <Overlay text={`Out of chances. The word was ${word}`} tone="red" /> : null}
       <View style={{ width: 200, height: 196, position: 'absolute', left: -100 * (1 - gScale), top: -98 * (1 - gScale), transform: [{ scale: gScale }] }}>
@@ -1977,14 +2762,42 @@ export function HangmanGame() {
         <View style={{ position: 'absolute', left: 38, top: 0, width: 112, height: 7, borderRadius: 4, backgroundColor: wood }} />
         <View style={{ position: 'absolute', left: 38, top: 26, width: 44, height: 6, borderRadius: 3, backgroundColor: wood, transform: [{ rotate: '-38deg' }] }} />
         <View style={{ position: 'absolute', left: 140, top: 0, width: 4, height: 30, backgroundColor: C.muted }} />
+        <Animated.View style={{
+          position: 'absolute', left: 0, top: 0, width: 200, height: 196,
+          transformOrigin: '142px 28px',
+          transform: [{ rotate: sway.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '3.2deg'] }) }],
+        }}>
         {stage >= 1 ? (
-          <View style={{ position: 'absolute', left: 122, top: 30, width: 40, height: 40, borderRadius: 20, borderWidth: 5, borderColor: body }} />
+          <EnterAnim fromY={-8} scaleFrom={0.3} style={{ position: 'absolute', left: 122, top: 30, width: 40, height: 40 }}>
+            <View style={{ flex: 1, borderRadius: 20, borderWidth: 5, borderColor: body }} />
+          </EnterAnim>
         ) : null}
-        {stage >= 2 ? <View style={{ position: 'absolute', left: 139, top: 70, width: 6, height: 52, borderRadius: 3, backgroundColor: body }} /> : null}
-        {stage >= 3 ? <View style={{ position: 'absolute', left: 104, top: 88, width: 40, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '32deg' }] }} /> : null}
-        {stage >= 4 ? <View style={{ position: 'absolute', left: 140, top: 88, width: 40, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-32deg' }] }} /> : null}
-        {stage >= 5 ? <View style={{ position: 'absolute', left: 104, top: 138, width: 42, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-38deg' }] }} /> : null}
-        {stage >= 6 ? <View style={{ position: 'absolute', left: 140, top: 138, width: 42, height: 6, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '38deg' }] }} /> : null}
+        {stage >= 2 ? (
+          <EnterAnim fromY={-14} scaleFrom={0.35} style={{ position: 'absolute', left: 139, top: 70, width: 6, height: 52, transformOrigin: '50% 0%' }}>
+            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body }} />
+          </EnterAnim>
+        ) : null}
+        {stage >= 3 ? (
+          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 88, width: 40, height: 6, transformOrigin: '100% 50%' }}>
+            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '32deg' }] }} />
+          </EnterAnim>
+        ) : null}
+        {stage >= 4 ? (
+          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 88, width: 40, height: 6, transformOrigin: '0% 50%' }}>
+            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-32deg' }] }} />
+          </EnterAnim>
+        ) : null}
+        {stage >= 5 ? (
+          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 138, width: 42, height: 6, transformOrigin: '100% 50%' }}>
+            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-38deg' }] }} />
+          </EnterAnim>
+        ) : null}
+        {stage >= 6 ? (
+          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 138, width: 42, height: 6, transformOrigin: '0% 50%' }}>
+            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '38deg' }] }} />
+          </EnterAnim>
+        ) : null}
+        </Animated.View>
       </View>
       </View>
 
@@ -1997,7 +2810,7 @@ export function HangmanGame() {
             <View key={i} style={{ width: Math.min(30,Math.floor((bw-10)/word.length)-5), alignItems: 'center' }}>
               <View style={{ height: 36, justifyContent: 'center' }}>
                 {show ? (
-                  <Pop dep={`${word}-${i}-${ch}`}>
+                  <Pop dep={`${word}-${i}-${ch}`} delay={i * 70} flip>
                     <Text style={{ fontFamily: FONT2, fontSize: 26, color: missed ? '#FB7185' : '#FFFFFF' }}>{ch}</Text>
                   </Pop>
                 ) : null}
@@ -2009,7 +2822,7 @@ export function HangmanGame() {
       </View>
 
       <Text style={styles.hint} numberOfLines={1}>
-        {over ? 'Tap New Game for another word' : `Guess a letter — ${maxWrong - wrong} wrong ${maxWrong - wrong === 1 ? 'guess' : 'guesses'} left`}
+        {won ? 'You saved him! Tap Next Level to keep going' : lost ? 'Out of chances — tap Retry for another word' : `Guess a letter — ${maxWrong - wrong} wrong ${maxWrong - wrong === 1 ? 'guess' : 'guesses'} left`}
       </Text>
 
       <View style={{ gap: 6, width: bw }}>
@@ -2025,7 +2838,9 @@ export function HangmanGame() {
                   disabled={used || over}
                   onPress={() => guess(k)} hitSlop={{ top: 3, bottom: 3 }}
                   style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: good ? V.green : used ? 'rgba(244,63,94,0.6)' : V.keyBg }, used && { opacity: 0.7 }, pressed && { transform: [{ scale: 0.92 }] }]}>
-                  <Text style={styles.keyText}>{k}</Text>
+                  <Pop dep={`${k}-${used ? (good ? 'g' : 'b') : 'x'}`} scaleFrom={0.6}>
+                    <Text style={styles.keyText}>{k}</Text>
+                  </Pop>
                 </Pressable>
               );
             })}
@@ -2034,9 +2849,23 @@ export function HangmanGame() {
       </View>
 
       <View style={styles.actionRow}>
-        <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
-        <ActionBtn label={tierSnap >= 7 ? 'Hint ✕' : 'Hint'} disabled={hintUsed || over || tierSnap >= 7} onPress={useHint} />
-        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
+        {won ? (
+          <>
+            <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
+          </>
+        ) : lost ? (
+          <>
+            <ActionBtn label="Retry" tone="gold" wide onPress={retry} />
+            <ActionBtn label="New Game" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
+          </>
+        ) : (
+          <>
+            <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
+            <ActionBtn label="Hint" disabled={hintUsed || tierSnap >= 7} onPress={useHint} />
+            <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
+          </>
+        )}
       </View>
       {splash}
     </View>
@@ -2134,7 +2963,6 @@ const styles = StyleSheet.create({
   },
   cardSel: { borderColor: '#FBBF24', borderWidth: 3, backgroundColor: '#FEF3C7' },
   cardRank: { fontFamily: FONT2, lineHeight: 20 },
-  cardSuit: { fontFamily: FONT2, lineHeight: 22, marginTop: -4 },
   cardSlot: {
     borderRadius: 7,
     borderWidth: 2,

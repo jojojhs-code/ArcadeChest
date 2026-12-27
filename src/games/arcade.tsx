@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { FONT, FONT2, shadow } from '../theme';
-import { Banner, Btn, Pill, Row, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
-import { LevelBar, useLevel, useMotivation } from '../progress';
+import { LinearGradient } from 'expo-linear-gradient';
+import { FONT, FONT2, GRAD, gloss, shadow } from '../theme';
+import { AnimatedPill, Banner, Btn, Pill, Row, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { setTension } from '../juice';
+import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
+import { Mark, TriMark, type MarkKind } from '../icons';
+import { BoardTexture, GlassShine, burst, celebrate } from '../fx';
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                      */
@@ -137,8 +141,20 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
   return responder.panHandlers;
 }
 
+/** Gradient depth + top light laid inside a board; parent radius clips it. */
+function BoardSheen({ radius = 24 }: { radius?: number }) {
+  return (
+    <>
+      <LinearGradient pointerEvents="none" colors={['rgba(120,225,255,0.20)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.24)']}
+        locations={[0, 0.42, 1]} start={{ x: 0.1, y: 0 }} end={{ x: 0.8, y: 1 }}
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: radius }} />
+      <View pointerEvents="none" style={{ position: 'absolute', left: 14, right: 14, top: 3, height: 3, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.35)' }} />
+    </>
+  );
+}
+
 /** Small round-ish pressable with a spring squash, used for arrows. */
-function PadButton({ glyph, label, onPress, size = 52 }: { glyph: string; label: string; onPress: () => void; size?: number }) {
+function PadButton({ dir, label, onPress, size = 52 }: { dir: Dir; label: string; onPress: () => void; size?: number }) {
   const s = useRef(new Animated.Value(1)).current;
   const spring = (to: number) =>
     Animated.spring(s, { toValue: to, useNativeDriver: true, speed: 45, bounciness: 8 }).start();
@@ -151,7 +167,9 @@ function PadButton({ glyph, label, onPress, size = 52 }: { glyph: string; label:
       hitSlop={4}
     >
       <Animated.View style={[styles.padBtn, { width: size, height: size * 0.82, transform: [{ scale: s }] }]}>
-        <Text style={styles.padGlyph}>{glyph}</Text>
+        <LinearGradient pointerEvents="none" colors={GRAD.purple} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+        <View pointerEvents="none" style={gloss} />
+        <TriMark dir={dir} size={size * 0.4} color="#FFFFFF" />
       </Animated.View>
     </Pressable>
   );
@@ -162,11 +180,11 @@ function ArrowPad({ onDir }: { onDir: (d: Dir) => void }) {
   const size = height < 700 ? 44 : 54;
   return (
     <View style={styles.pad}>
-      <PadButton glyph="▲" label="Move up" size={size} onPress={() => onDir('up')} />
+      <PadButton dir="up" label="Move up" size={size} onPress={() => onDir('up')} />
       <View style={styles.padRow}>
-        <PadButton glyph="◀" label="Move left" size={size} onPress={() => onDir('left')} />
-        <PadButton glyph="▼" label="Move down" size={size} onPress={() => onDir('down')} />
-        <PadButton glyph="▶" label="Move right" size={size} onPress={() => onDir('right')} />
+        <PadButton dir="left" label="Move left" size={size} onPress={() => onDir('left')} />
+        <PadButton dir="down" label="Move down" size={size} onPress={() => onDir('down')} />
+        <PadButton dir="right" label="Move right" size={size} onPress={() => onDir('right')} />
       </View>
     </View>
   );
@@ -203,12 +221,19 @@ function ModeToggle({ mode, soloLabel, onChange }: { mode: Mode; soloLabel: stri
 /** Whose-turn bar: coloured dot + text, impossible to miss between turns. */
 function TurnBar({ color, text }: { color: string; text: string }) {
   const a = useRef(new Animated.Value(1)).current;
+  const firstBar = useRef(true);
   useEffect(() => {
-    a.setValue(0.92);
-    Animated.spring(a, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start();
+    if (firstBar.current) { firstBar.current = false; return; }
+    // Grow-then-settle from the current scale: no setValue teleport.
+    Animated.sequence([
+      Animated.timing(a, { toValue: 1.035, duration: 90, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.spring(a, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }),
+    ]).start();
   }, [text, a]);
   return (
     <Animated.View style={[styles.turnBar, { borderColor: color, transform: [{ scale: a }] }]}>
+      <LinearGradient pointerEvents="none" colors={GRAD.deep} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+      <View pointerEvents="none" style={gloss} />
       <View style={[styles.turnDot, { backgroundColor: color }]} />
       <Text style={styles.turnText}>{text}</Text>
     </Animated.View>
@@ -219,25 +244,33 @@ const fmtTime = (secs: number) => `${Math.floor(secs / 60)}:${String(secs % 60).
 
 /** Pops its children in with a spring whenever `popKey` changes. */
 function Pop({ popKey, children }: { popKey: string | number; children: React.ReactNode }) {
-  const s = useRef(new Animated.Value(0.4)).current;
+  const s = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    s.setValue(0.4);
-    Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 14 }).start();
+    s.setValue(0); // mount/key-change only: children are new, nothing to jump from
+    Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 13 }).start();
   }, [popKey, s]);
-  return <Animated.View style={{ transform: [{ scale: s }] }}>{children}</Animated.View>;
+  return (
+    <Animated.View style={{
+      opacity: s.interpolate({ inputRange: [0, 0.45, 1], outputRange: [0, 1, 1] }),
+      transform: [
+        { scale: s.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }) },
+        { rotate: s.interpolate({ inputRange: [0, 1], outputRange: ['-14deg', '0deg'] }) },
+      ],
+    }}>{children}</Animated.View>
+  );
 }
 
 /** Banner floating over the board's bottom edge — saves a layout row. */
 function OverlayBanner({ text, tone }: { text: string; tone?: 'gold' | 'red' | 'teal' }) {
   return (
     <View pointerEvents="none" style={styles.overlay}>
-      <Banner text={text} tone={tone} />
+      <Banner key={text} text={text} tone={tone} />
     </View>
   );
 }
 
 /* ------------------------------------------------------------------ */
-/* Snake — fixed-timestep sim, stable memoised grid cells (no flash)   */
+/* Snake — fixed-timestep sim, rAF-interpolated render (no jump/flash) */
 /* ------------------------------------------------------------------ */
 
 const S_COLS = 16;
@@ -264,8 +297,53 @@ const snakeStepMs = (diff: SnakeDiff, score: number, tier = 0) =>
   Math.max(SNAKE_SPEED[diff].floor - tier * 2,
     SNAKE_SPEED[diff].base - tier * 3 - Math.floor(score / 10) * 6);
 
+// snake-logic:start
+/**
+ * Pure steering/interpolation logic (extracted & unit-tested by
+ * tools/test_snake_logic.js — keep this block free of RN imports).
+ *
+ * queueSnakeDir: buffer up to 3 turns, each legal against the previous
+ * buffered turn (or current heading). Same/opposite directions and spam
+ * past the buffer are dropped, so a fast double-swipe around a corner
+ * registers instantly but can never queue a delayed 180-degree death.
+ */
+export function queueSnakeDir(queue: Dir[], current: Dir, d: Dir): Dir[] {
+  const last = queue.length ? queue[queue.length - 1] : current;
+  if (d === last || d === OPPOSITE[last] || queue.length >= 3) return queue;
+  return [...queue, d];
+}
+
+/** Dominant-axis swipe direction once travel passes `threshold` pt. */
+export function swipeDir(dx: number, dy: number, threshold: number): Dir | null {
+  const ax = Math.abs(dx); const ay = Math.abs(dy);
+  if (Math.max(ax, ay) < threshold) return null;
+  return ax > ay ? (dx > 0 ? 'right' : 'left') : dy > 0 ? 'down' : 'up';
+}
+
+/**
+ * Render positions between the previous and current sim cells.
+ * Segment i lerps prev[i] -> curr[i] (follow-the-leader path, corners
+ * cut slightly). A just-grown tail segment lerps out of the old tail
+ * cell instead of popping in. alpha is clamped; positions are monotonic
+ * in alpha, so a segment can never jump backwards between frames.
+ */
+export function interpSnakePts(prev: Pt[], curr: Pt[], alpha: number): Pt[] {
+  const a = Math.max(0, Math.min(1, alpha));
+  return curr.map((c, i) => {
+    const p = prev[Math.min(i, prev.length - 1)] ?? c;
+    return { x: p.x + (c.x - p.x) * a, y: p.y + (c.y - p.y) * a };
+  });
+}
+// snake-logic:end
+
+/** Rendered size of segment i of `count` (head slightly larger, tail tapers). */
+function snakeSegSize(i: number, count: number, cell: number): number {
+  const taper = i > count - 4 ? (count - i) / 4 : 1;
+  return Math.max(6, (cell - 2) * (i === 0 ? 1.04 : 0.72 + 0.28 * taper));
+}
+
 export function SnakeGame() {
-  const { tier, award } = useLevel('snake');
+  const { tier, award, advance } = useLevel('snake');
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const { height: winH } = useWindowDimensions();
@@ -274,7 +352,35 @@ export function SnakeGame() {
   const boardPx = cell * S_COLS;
   const outer = boardPx + 16;
 
-  const [snake, setSnake] = useState<Pt[]>(freshSnake);
+  // Segment positions live in Animated.ValueXYs painted from the rAF loop
+  // (transform only, native side) — NOT React state. The old design set
+  // state every frame and positioned segments with left/top, so the whole
+  // screen (LevelBar, pills, chips, pad) re-rendered + re-laid-out 60x/s;
+  // dropped frames there are exactly the "jumpy" motion Jad saw. React now
+  // re-renders Snake only on eat/turn/status changes; segCount is the only
+  // per-segment state and changes only when the snake grows/shrinks.
+  const [segCount, setSegCount] = useState(() => freshSnake().length);
+  const segValsRef = useRef<Animated.ValueXY[] | null>(null);
+  if (!segValsRef.current) {
+    const start = freshSnake();
+    segValsRef.current = start.map((pt, i) => {
+      const off = (cell - snakeSegSize(i, start.length, cell)) / 2;
+      return new Animated.ValueXY({ x: pt.x * cell + off, y: pt.y * cell + off });
+    });
+  }
+  const cellRef = useRef(cell);
+  cellRef.current = cell;
+  /** Paint interpolated points onto the segment Animated values (no setState). */
+  const paintSegments = useCallback((pts: Pt[]) => {
+    const vals = segValsRef.current!;
+    const c = cellRef.current;
+    for (let i = 0; i < pts.length; i++) {
+      const off = (c - snakeSegSize(i, pts.length, c)) / 2;
+      const x = pts[i].x * c + off, y = pts[i].y * c + off;
+      if (vals[i]) vals[i].setValue({ x, y });
+      else vals[i] = new Animated.ValueXY({ x, y }); // just-grown tail, born at its lerped spot
+    }
+  }, []);
   const [food, setFood] = useState<Pt>(() => snakeFood(freshSnake()));
   const [score, setScore] = useState(0);
   const [status, setStatus] = useState<'ready' | 'playing' | 'paused' | 'over'>('ready');
@@ -286,16 +392,15 @@ export function SnakeGame() {
 
   const shake = useRef(new Animated.Value(0)).current;
   const winAwardedRef = useRef(false);
-  // NOTE (flashing root cause): segments used to render at the *previous*
-  // tick's cell with a native-driver interpolation value reset to 0 in the
-  // same handler that called setSnake. The native value reset landed before
-  // React committed the new positions, so every segment jumped back one
-  // cell for a frame each tick (and fresh interpolate() nodes each render
-  // rebuilt the native graph). Fix: no interpolation at all — a fixed grid
-  // of memoised cells whose kind changes in one commit. Nothing can
-  // back-jump, and only ~3 cells re-render per tick.
+  // Level goal: reach this score to clear the level (board-clear also
+  // wins). Locked at reset so mid-run tier changes can't move the target.
+  const [goal, setGoal] = useState(() => 150 + tier * 50);
+  useEffect(() => { setTension(status==='playing' && goal-score<=20 && score<goal ? 0.8 : 0); return () => setTension(0); }, [score, goal, status]);
+  const goalRef = useRef(goal);
+  const goalClearedRef = useRef(false);
 
-  const snakeRef = useRef(snake);
+  const snakeRef = useRef<Pt[]>(freshSnake()); // current sim cells
+  const prevRef = useRef<Pt[]>(snakeRef.current); // sim cells one step ago
   const foodRef = useRef(food);
   const dirRef = useRef<Dir>('right');
   const queueRef = useRef<Dir[]>([]);
@@ -303,23 +408,23 @@ export function SnakeGame() {
   const statusRef = useRef(status);
   const diffRef = useRef(diff);
   diffRef.current = diff;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const accRef = useRef(0); // ms accumulated toward the next sim step
   const outerRef = useRef(outer);
   outerRef.current = outer;
-
-  const clearTimer = () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
-
-  /** One fixed sim step, then schedule the next. */
-  const tickRef = useRef<() => void>(() => {});
-  const schedule = useCallback((fraction = 1) => {
-    clearTimer();
-    const step = snakeStepMs(diffRef.current, scoreRef.current, tierRef.current);
-    const ms = Math.max(16, Math.round(step * fraction));
-    timerRef.current = setTimeout(() => tickRef.current(), ms);
+  // Measured page-space origin of the board. Touch coords MUST come from
+  // pageX/pageY minus this: locationX/locationY are relative to the
+  // deepest touched child (a segment/food view), so tap-to-steer used to
+  // read near-zero coords and steer left/up almost regardless of tap side.
+  const boardViewRef = useRef<View>(null);
+  const boardOriginRef = useRef({ x: 0, y: 0 });
+  const measureBoard = useCallback(() => {
+    boardViewRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; });
   }, []);
 
-  tickRef.current = () => {
-    if (statusRef.current !== 'playing') return;
+  useEffect(() => { paintSegments(snakeRef.current); }, [cell, paintSegments]);
+
+  /** One fixed sim step. Returns false when the run ended. */
+  const stepSim = useCallback((): boolean => {
     const next = queueRef.current.shift();
     if (next && next !== OPPOSITE[dirRef.current]) { dirRef.current = next; setDirUi(next); }
     const head = snakeRef.current[0];
@@ -341,46 +446,99 @@ export function SnakeGame() {
         Animated.timing(shake, { toValue: -4, duration: 60, useNativeDriver: true }),
         Animated.timing(shake, { toValue: 0, duration: 60, useNativeDriver: true }),
       ]).start();
-      return;
+      return false;
     }
     const grown = [nh, ...body];
     snakeRef.current = grown;
-    setSnake(grown);
     if (eats) {
+      // Birth the new tail's Animated value at the old tail cell BEFORE the
+      // segCount render, so it lerps out of the tail instead of popping in.
+      const vals = segValsRef.current!;
+      const tail = prevRef.current[prevRef.current.length - 1] ?? nh;
+      const c = cellRef.current;
+      const off = (c - snakeSegSize(grown.length - 1, grown.length, c)) / 2;
+      if (vals[grown.length - 1]) vals[grown.length - 1].setValue({ x: tail.x * c + off, y: tail.y * c + off });
+      else vals[grown.length - 1] = new Animated.ValueXY({ x: tail.x * c + off, y: tail.y * c + off });
+      setSegCount(grown.length);
       scoreRef.current += 10;
       setScore(scoreRef.current);
       updateBest(scoreRef.current);
       setEatFx({ x: nh.x, y: nh.y, key: Date.now() });
+      // Local stars at the head, fired before the eat sound so the central
+      // success burst is throttled out instead of doubling up.
+      burst('stars', {
+        x: 0.2 + 0.6 * (nh.x / (S_COLS - 1)), y: 0.3 + 0.32 * (nh.y / (S_ROWS - 1)),
+        count: 14, power: 0.55, colors: [V.gold, V.teal, V.cream],
+      });
       playGameSound('snake', 'eat');
       award(2); // small XP per food; finite board, no loop to farm
-      if (grown.length >= S_COLS * S_ROWS) {
+      if (grown.length >= S_COLS * S_ROWS || (!goalClearedRef.current && scoreRef.current >= goalRef.current)) {
+        goalClearedRef.current = true;
         setWon(true);
         playGameSound('snake', 'win');
-        if (!winAwardedRef.current) { winAwardedRef.current = true; award(50); }
+        if (!winAwardedRef.current) { winAwardedRef.current = true; award(grown.length >= S_COLS * S_ROWS ? 50 : 20); }
         statusRef.current = 'over';
         setStatus('over');
-        return;
+        return false;
       }
       const f = snakeFood(grown);
       foodRef.current = f;
       setFood(f);
     }
-    schedule(1);
-  };
+    return true;
+  }, [award, shake, updateBest]);
 
-  useEffect(() => () => { clearTimer(); }, []);
+  // Fixed-timestep sim decoupled from render: rAF only accumulates real
+  // elapsed time, the sim advances in whole snakeStepMs steps, and the
+  // render interpolates prev->curr by the leftover fraction. Display
+  // refresh rate (60/120Hz, dropped frames) changes neither game speed
+  // nor smoothness; a long stall is clamped so it can't spiral.
+  useEffect(() => {
+    if (status !== 'playing') return;
+    let raf = 0;
+    let last = 0;
+    const loop = (now: number) => {
+      if (statusRef.current !== 'playing') return;
+      if (!last) last = now;
+      accRef.current += Math.min(100, Math.max(0, now - last));
+      last = now;
+      let stepMs = snakeStepMs(diffRef.current, scoreRef.current, tierRef.current);
+      let steps = 0;
+      while (accRef.current >= stepMs && steps < 4) {
+        prevRef.current = snakeRef.current;
+        const alive = stepSim();
+        accRef.current -= stepMs;
+        steps++;
+        if (!alive || statusRef.current !== 'playing') {
+          paintSegments(snakeRef.current); // settle exactly on the final cells
+          return;
+        }
+        stepMs = snakeStepMs(diffRef.current, scoreRef.current, tierRef.current);
+      }
+      if (steps === 4 && accRef.current >= stepMs) accRef.current %= stepMs; // drop backlog, keep phase
+      paintSegments(interpSnakePts(prevRef.current, snakeRef.current, accRef.current / stepMs));
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [status, stepSim, paintSegments]);
 
-  const reset = useCallback((play: boolean) => {
-    clearTimer();
+  const reset = useCallback((play: boolean, tierOverride?: number) => {
     winAwardedRef.current = false;
+    goalClearedRef.current = false;
+    goalRef.current = 150 + (tierOverride ?? tierRef.current) * 50;
+    setGoal(goalRef.current);
     const s = freshSnake();
     const f = snakeFood(s);
     snakeRef.current = s;
+    prevRef.current = s;
     foodRef.current = f;
     dirRef.current = 'right';
     queueRef.current = [];
     scoreRef.current = 0;
-    setSnake(s);
+    accRef.current = 0;
+    setSegCount(s.length);
+    paintSegments(s);
     setFood(f);
     setScore(0);
     setWon(false);
@@ -388,30 +546,26 @@ export function SnakeGame() {
     setDirUi('right');
     statusRef.current = play ? 'playing' : 'ready';
     setStatus(statusRef.current);
-    if (play) schedule(1);
-  }, [schedule]);
+  }, [paintSegments]);
 
   const steer = useCallback((d: Dir) => {
     if (statusRef.current === 'over' || statusRef.current === 'paused') return;
-    const last = queueRef.current[queueRef.current.length - 1] ?? dirRef.current;
-    // Buffer up to 2 turns, each legal vs the previous buffered turn, applied
-    // the instant the swipe crosses 12pt (not on touch-end). Spam beyond
-    // that is dropped, never queued into a delayed death.
-    if (d === OPPOSITE[last]) return;
-    if (d !== last && queueRef.current.length < 2) {
+    const q = queueSnakeDir(queueRef.current, dirRef.current, d);
+    if (q !== queueRef.current) {
       if (queueRef.current.length === 0) setDirUi(d); // eyes turn now: swipe registers instantly
-      queueRef.current.push(d);
+      queueRef.current = q;
       playGameSound('snake', 'move');
     }
     if (statusRef.current === 'ready') {
+      accRef.current = 0;
       statusRef.current = 'playing';
       setStatus('playing');
-      schedule(1);
     }
-  }, [schedule]);
+  }, []);
 
   /** Tap a side of the board to steer that way; tapping behind you turns
-   *  toward the nearer perpendicular side instead of doing nothing. */
+   *  toward the nearer perpendicular side instead of doing nothing.
+   *  x/y are board-local points derived from page coords (see pan). */
   const tapSteer = useCallback((x: number, y: number) => {
     const c = outerRef.current / 2;
     const dx = x - c, dy = y - c;
@@ -424,18 +578,47 @@ export function SnakeGame() {
     steer(d);
   }, [steer]);
 
-  const pan = useSwipe(steer, tapSteer);
+  // Capture-phase PanResponder: the board claims the touch before any
+  // child or ancestor (page ScrollView) can steal it mid-swipe, and
+  // refuses termination. Steering fires on the move itself per 10pt of
+  // travel from a page-coord anchor (reset on each fire, so one long
+  // drag chains turns); taps are resolved from pageX/pageY minus the
+  // measured board origin, never locationX/locationY.
+  const touchRef = useRef<{ id: string; ax: number; ay: number; at: number; handled: boolean } | null>(null);
+  const pan = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onStartShouldSetPanResponderCapture: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponderCapture: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: (e) => {
+      measureBoard();
+      const { pageX, pageY, identifier } = e.nativeEvent;
+      touchRef.current = { id: identifier, ax: pageX, ay: pageY, at: Date.now(), handled: false };
+    },
+    onPanResponderMove: (e) => {
+      const t = touchRef.current;
+      if (!t || e.nativeEvent.identifier !== t.id) return;
+      const { pageX, pageY } = e.nativeEvent;
+      const d = swipeDir(pageX - t.ax, pageY - t.ay, 10);
+      if (!d) return;
+      t.ax = pageX; t.ay = pageY; t.handled = true;
+      steer(d);
+    },
+    onPanResponderRelease: (e) => {
+      const t = touchRef.current;
+      touchRef.current = null;
+      if (!t || e.nativeEvent.identifier !== t.id || t.handled) return;
+      if (Date.now() - t.at < 350) {
+        const o = boardOriginRef.current;
+        tapSteer(e.nativeEvent.pageX - o.x, e.nativeEvent.pageY - o.y);
+      }
+    },
+    onPanResponderTerminate: () => { touchRef.current = null; },
+  }), [measureBoard, steer, tapSteer]);
 
-  const pause = () => {
-    clearTimer();
-    statusRef.current = 'paused';
-    setStatus('paused');
-  };
-  const resume = () => {
-    statusRef.current = 'playing';
-    setStatus('playing');
-    schedule(0.6); // brief beat, then full-speed steps
-  };
+  const pause = () => { statusRef.current = 'paused'; setStatus('paused'); };
+  const resume = () => { statusRef.current = 'playing'; setStatus('playing'); }; // acc kept: motion resumes mid-step, no jump
   const changeDiff = (d: SnakeDiff) => {
     if (d === diff) return;
     setDiff(d);
@@ -443,23 +626,26 @@ export function SnakeGame() {
     reset(false); // difficulty never changes mid-run (best-score exploit)
   };
 
-  // kind per cell: 0 empty, 1 body, 2 head, 3 food. Cells are fixed-position
-  // and memoised, so a tick only re-renders the cells that changed.
-  const kinds = useMemo(() => {
-    const k = new Array<number>(S_COLS * S_ROWS).fill(0);
-    if (food.x >= 0) k[food.y * S_COLS + food.x] = 3;
-    for (let i = snake.length - 1; i >= 1; i--) k[snake[i].y * S_COLS + snake[i].x] = 1;
-    if (snake[0]) k[snake[0].y * S_COLS + snake[0].x] = 2;
-    return k;
-  }, [snake, food]);
+  const nextLevel = async () => {
+    const lvl = await advance(); // exactly one level (deduped vs win XP)
+    reset(true, tierForLevel(lvl));
+  };
+  const keepPlaying = () => {
+    // Goal already cleared this run; endless from here, no re-trigger.
+    prevRef.current = snakeRef.current;
+    accRef.current = 0;
+    statusRef.current = 'playing';
+    setStatus('playing');
+  };
 
+  const dim = status === 'over' && !won;
   return (
     <View style={styles.wrap}>
       <LevelBar gameId="snake" />
       <Row>
-        <Pill label="SCORE" value={score} />
-        <Pill label="BEST" value={Math.max(best, score)} />
-        <Pill label="LENGTH" value={snake.length} />
+        <AnimatedPill label="SCORE" value={`${score}/${goal}`} />
+        <AnimatedPill label="BEST" value={Math.max(best, score)} />
+        <AnimatedPill label="LENGTH" value={segCount} />
       </Row>
       <DiffChips
         options={[{ value: 'chill', label: 'Chill' }, { value: 'classic', label: 'Classic' }, { value: 'turbo', label: 'Turbo' }]}
@@ -468,37 +654,73 @@ export function SnakeGame() {
       />
 
       <View style={{ width: outer, height: outer }}>
-        <Animated.View
-          style={[styles.board, { width: outer, height: outer, transform: [{ translateX: shake }] }]}
-          {...pan}
+        <View
+          ref={boardViewRef}
+          onLayout={measureBoard}
+          style={{ width: outer, height: outer }}
+          {...pan.panHandlers}
         >
-          <View style={{ width: boardPx, height: boardPx }}>
-            {kinds.map((kind, i) => (
-              <SnakeCell
-                key={i}
-                x={i % S_COLS}
-                y={Math.floor(i / S_COLS)}
-                cell={cell}
-                kind={kind}
-                dir={kind === 2 ? dirUi : undefined}
-                dim={kind !== 0 && kind !== 3 && status === 'over' && !won}
-              />
-            ))}
-            {eatFx ? <EatFx key={eatFx.key} x={eatFx.x} y={eatFx.y} cell={cell} /> : null}
-          </View>
-        </Animated.View>
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.board, { width: outer, height: outer, transform: [{ translateX: shake }] }]}
+          >
+            <BoardTexture radius={25} />
+            <BoardSheen />
+            <View style={{ width: boardPx, height: boardPx }}>
+              <SnakeChecker cell={cell} />
+              {food.x >= 0 ? (
+                <SnakeFoodView key={`${food.x}-${food.y}`} x={food.x} y={food.y} cell={cell} />
+              ) : null}
+              {/* tail first so the head draws on top; colour by segment
+                  index (stable per segment) — colouring by cell parity
+                  made every segment flip shade each step. Position comes
+                  from the Animated value (transform), never left/top. */}
+              {Array.from({ length: segCount }, (_v, k) => segCount - 1 - k).map((i) => {
+                const head = i === 0;
+                const size = snakeSegSize(i, segCount, cell);
+                const val = segValsRef.current![i];
+                if (!val) return null;
+                return (
+                  <Animated.View
+                    key={i}
+                    pointerEvents="none"
+                    style={{
+                      position: 'absolute', left: 0, top: 0,
+                      width: size, height: size,
+                      borderRadius: head ? size / 2.15 : size / 2.55,
+                      backgroundColor: head ? V.gold : i % 2 === 0 ? V.teal : V.green,
+                      borderWidth: head ? 2 : 1, borderColor: head ? '#FFF3C4' : 'rgba(255,255,255,0.4)',
+                      borderBottomWidth: head ? 3 : 2, borderBottomColor: 'rgba(4,60,50,0.45)',
+                      opacity: dim ? 0.55 : 1,
+                      alignItems: 'center', justifyContent: 'center',
+                      transform: val.getTranslateTransform(),
+                    }}
+                  >
+                    {head ? <SnakeEyes dir={dirUi} /> : null}
+                  </Animated.View>
+                );
+              })}
+              {eatFx ? <EatFx key={eatFx.key} x={eatFx.x} y={eatFx.y} cell={cell} /> : null}
+            </View>
+          </Animated.View>
+        </View>
         {status === 'over' ? (
-          <OverlayBanner text={won ? `Board cleared — score ${score}!` : `Game over — score ${score}`} tone={won ? 'gold' : 'red'} />
+          <OverlayBanner text={won ? `Level cleared — score ${score}!` : `Game over — score ${score}`} tone={won ? 'gold' : 'red'} />
         ) : status === 'paused' ? (
           <OverlayBanner text="Paused" tone="teal" />
         ) : status === 'ready' ? (
-          <OverlayBanner text="Swipe, tap a side, or use arrows" tone="teal" />
+          <OverlayBanner text={`Swipe to steer · reach ${goal} to clear the level`} tone="teal" />
         ) : null}
       </View>
 
       <ArrowPad onDir={steer} />
       <Row>
-        {status === 'playing' ? (
+        {status === 'over' && won ? (
+          <>
+            <Btn label="Next Level" gold onPress={nextLevel} />
+            {segCount < S_COLS * S_ROWS ? <Btn label="Keep Playing" small onPress={keepPlaying} /> : null}
+          </>
+        ) : status === 'playing' ? (
           <Btn label="Pause" small onPress={pause} />
         ) : status === 'paused' ? (
           <Btn label="Resume" small gold onPress={resume} />
@@ -511,48 +733,79 @@ export function SnakeGame() {
   );
 }
 
-/** One fixed grid cell. Memoised: unchanged cells never re-render, and a
- *  cell's position never moves — only its kind flips in a single commit,
- *  so there is no interpolation race and no flashing. Body colour comes
- *  from checker parity (stable per cell), not segment index. */
-const SnakeCell = React.memo(function SnakeCell({ x, y, cell, kind, dir, dim }: {
-  x: number; y: number; cell: number; kind: number; dir?: Dir; dim?: boolean;
-}) {
-  const parity = (x + y) % 2 === 0;
+/** Static checkerboard (32 translucent 2x2 blocks), memoised on cell
+ *  size only — never re-renders during play. */
+const SnakeChecker = React.memo(function SnakeChecker({ cell }: { cell: number }) {
+  const blocks: React.ReactNode[] = [];
+  for (let y = 0; y < S_ROWS / 2; y++) {
+    for (let x = 0; x < S_COLS / 2; x++) {
+      if ((x + y) % 2 === 0) continue;
+      blocks.push(
+        <View
+          key={`${x}-${y}`}
+          pointerEvents="none"
+          style={{
+            position: 'absolute', left: x * cell * 2, top: y * cell * 2,
+            width: cell * 2, height: cell * 2, backgroundColor: 'rgba(255,255,255,0.07)',
+          }}
+        />,
+      );
+    }
+  }
+  return <>{blocks}</>;
+});
+
+/** Food pops in with a spring, then pulses gently so it reads as alive. */
+function SnakeFoodView({ x, y, cell }: { x: number; y: number; cell: number }) {
+  const pop = useRef(new Animated.Value(0.3)).current;
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    Animated.spring(pop, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 14 }).start();
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(pulse, { toValue: 1.13, duration: 620, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+      Animated.timing(pulse, { toValue: 1, duration: 620, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => loop.stop();
+  }, [pop, pulse]);
   return (
-    <View
+    <Animated.View
+      pointerEvents="none"
       style={{
-        position: 'absolute', left: x * cell, top: y * cell, width: cell, height: cell,
-        backgroundColor: parity ? 'transparent' : 'rgba(255,255,255,0.055)',
-        alignItems: 'center', justifyContent: 'center',
+        position: 'absolute', left: x * cell + 2, top: y * cell + 2,
+        width: cell - 4, height: cell - 4, borderRadius: (cell - 4) / 2,
+        transform: [{ scale: Animated.multiply(pop, pulse) }],
       }}
     >
-      {kind === 3 ? (
-        <View style={[styles.snakeFood, { width: cell - 4, height: cell - 4, borderRadius: (cell - 4) / 2 }]}>
-          <View style={styles.snakeFoodShine} />
-        </View>
-      ) : kind !== 0 ? (
-        <View
-          style={{
-            width: cell - 2, height: cell - 2,
-            borderRadius: kind === 2 ? cell / 2.4 : cell / 3,
-            backgroundColor: kind === 2 ? V.gold : parity ? V.teal : V.green,
-            borderWidth: kind === 2 ? 2 : 0, borderColor: '#FFE9A8',
-            opacity: dim ? 0.55 : 1,
-            alignItems: 'center', justifyContent: 'center',
-          }}
-        >
-          {kind === 2 ? (
-            <View style={[styles.snakeEyes, dir === 'left' || dir === 'right' ? styles.snakeEyesCol : null]}>
-              <View style={styles.snakeEye} />
-              <View style={styles.snakeEye} />
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-    </View>
+      <View style={[styles.snakeFood, { width: cell - 4, height: cell - 4, borderRadius: (cell - 4) / 2 }]}>
+        <View style={styles.snakeFoodShine} />
+      </View>
+    </Animated.View>
   );
-});
+}
+
+/** Head eyes glide toward the steering direction (spring), not teleport. */
+function SnakeEyes({ dir }: { dir: Dir }) {
+  const off = useRef(new Animated.ValueXY({ x: 3, y: 0 })).current;
+  useEffect(() => {
+    Animated.spring(off, {
+      toValue: { x: dir === 'right' ? 3 : dir === 'left' ? -3 : 0, y: dir === 'down' ? 3 : dir === 'up' ? -3 : 0 },
+      useNativeDriver: true, speed: 34, bounciness: 9,
+    }).start();
+  }, [dir, off]);
+  return (
+    <Animated.View
+      style={[
+        styles.snakeEyes,
+        dir === 'left' || dir === 'right' ? styles.snakeEyesCol : null,
+        { transform: off.getTranslateTransform() },
+      ]}
+    >
+      <View style={styles.snakeEye} />
+      <View style={styles.snakeEye} />
+    </Animated.View>
+  );
+}
 
 /** Expanding ring + floating +10 where food was eaten. */
 function EatFx({ x, y, cell }: { x: number; y: number; cell: number }) {
@@ -598,7 +851,7 @@ const isPow2 = (n: number) => Number.isInteger(n) && n >= 2 && n <= 131072 && (n
 const validBoard2048 = (b: unknown): b is number[] =>
   Array.isArray(b) && b.length === 16 && b.every((n) => typeof n === 'number' && (n === 0 || isPow2(n)));
 
-// Level tier slowly raises the 4-spawn chance: 10% at tier 0 → 19% at
+// Level tier slowly raises the 4-spawn chance: 10% at tier 0 to 19% at
 // tier 9. Slightly tighter boards, never a sudden wall.
 const fourChance = (tier: number) => 0.1 + Math.min(9, Math.max(0, tier)) * 0.01;
 function spawnCell(board: number[], p4 = 0.1): { idx: number; value: number } | null {
@@ -684,28 +937,33 @@ function hint2048(board: number[]): Dir | null {
   }
   return bestDir;
 }
-const DIR_ARROW: Record<Dir, string> = { up: '↑', down: '↓', left: '←', right: '→' };
+const DIR_WORD: Record<Dir, string> = { up: 'up', down: 'down', left: 'left', right: 'right' };
 
 /** A tile with identity: slides from (fr,fc) to (r,c), then pops if merged/spawned. */
 type Tile = {
   id: number; v: number; r: number; c: number; fr: number; fc: number;
-  spawn?: boolean; merged?: boolean; gone?: boolean;
+  spawn?: boolean; merged?: boolean; gone?: boolean; delay?: number;
 };
 type Snap2048 = { board: number[]; score: number; won: boolean };
 
-function TileView({ tile, cell, step, pad, prog }: {
+const TileView = React.memo(function TileView({ tile, cell, step, pad, prog }: {
   tile: Tile; cell: number; step: number; pad: number; prog: Animated.Value;
 }) {
-  const scale = useRef(new Animated.Value(tile.spawn ? 0 : 1)).current;
+  const scale = useRef(new Animated.Value(tile.spawn ? 0.4 : 1)).current;
   useEffect(() => {
     if (tile.spawn) {
-      scale.setValue(0);
-      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 12, delay: 20 }).start();
+      // Grow+fade in (staggered on deal/undo/reset) instead of popping in.
+      scale.setValue(0.4);
+      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 12, delay: tile.delay ?? 40 }).start();
     } else if (tile.merged) {
-      scale.setValue(1.22);
-      Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 14 }).start();
+      // Swell then settle from the current scale — the old setValue(1.22)
+      // teleported the tile big in one frame.
+      Animated.sequence([
+        Animated.timing(scale, { toValue: 1.18, duration: 90, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 14 }),
+      ]).start();
     }
-  }, [tile.spawn, tile.merged, tile.v, scale]);
+  }, [tile.spawn, tile.merged, tile.v, tile.delay, scale]);
   const col = tileStyle(tile.v);
   const tx = prog.interpolate({ inputRange: [0, 1], outputRange: [0, (tile.c - tile.fc) * step] });
   const ty = prog.interpolate({ inputRange: [0, 1], outputRange: [0, (tile.r - tile.fr) * step] });
@@ -719,19 +977,43 @@ function TileView({ tile, cell, step, pad, prog }: {
           left: pad + tile.fc * step, top: pad + tile.fr * step,
           backgroundColor: col.bg, borderColor: col.edge, borderWidth: 2,
           zIndex: tile.gone ? 1 : tile.spawn ? 3 : 2,
+          opacity: tile.spawn
+            ? scale.interpolate({ inputRange: [0.4, 0.85, 1], outputRange: [0, 1, 1] })
+            : 1,
           transform: [{ translateX: tx }, { translateY: ty }, { scale }],
         },
       ]}
     >
+      <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.38)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.16)']}
+        locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+      {tile.v >= 256 ? <GlassShine radius={17} /> : null}
       <Text style={[styles.tile2048Text, { color: col.fg, fontSize: cell * (digits >= 5 ? 0.3 : digits === 4 ? 0.36 : digits === 3 ? 0.44 : 0.52) }]}>
         {tile.v}
       </Text>
     </Animated.View>
   );
-}
+});
+
+/** Static empty-cell grid, memoised so moves never re-render it. */
+const Cells2048 = React.memo(function Cells2048({ cell, step, pad }: { cell: number; step: number; pad: number }) {
+  return (
+    <>
+      {Array.from({ length: 16 }, (_v, i) => (
+        <View
+          key={i}
+          style={{
+            position: 'absolute', width: cell, height: cell, borderRadius: 16, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.14)', borderBottomColor: 'rgba(0,0,0,0.3)',
+            left: pad + (i % 4) * step, top: pad + Math.floor(i / 4) * step,
+            backgroundColor: V.empty,
+          }}
+        />
+      ))}
+    </>
+  );
+});
 
 export function Game2048() {
-  const { tier, award } = useLevel('2048');
+  const { tier, award, advance } = useLevel('2048');
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const { noteSolve, splash } = useMotivation();
@@ -745,13 +1027,16 @@ export function Game2048() {
   const boardPx = pad * 2 + cell * 4 + gap * 3;
 
   const idRef = useRef(1);
-  const tilesFrom = useCallback((board: number[]): Tile[] =>
+  // deal=true: tiles grow in staggered (new game / undo / resume) instead
+  // of the whole board teleporting to its new state in one frame.
+  const tilesFrom = useCallback((board: number[], deal = false): Tile[] =>
     board.flatMap((v, i) => (v === 0 ? [] : [{
       id: idRef.current++, v, r: Math.floor(i / 4), c: i % 4, fr: Math.floor(i / 4), fc: i % 4,
+      ...(deal ? { spawn: true, delay: Math.min(i, 8) * 35 } : null),
     }])), []);
 
   const [board, setBoard] = useState<number[]>(fresh2048);
-  const [tiles, setTiles] = useState<Tile[]>(() => tilesFrom(board));
+  const [tiles, setTiles] = useState<Tile[]>(() => tilesFrom(board, true));
   const [score, setScore] = useState(0);
   const [over, setOver] = useState(false);
   const [showWin, setShowWin] = useState(false);
@@ -794,7 +1079,7 @@ export function Game2048() {
             : [];
           stateRef.current = { board: b, score: sc, over: !canMove2048(b) };
           setBoard(b);
-          setTiles(tilesFrom(b));
+          setTiles(tilesFrom(b, true));
           setScore(sc);
           setOver(!canMove2048(b));
           setHistory(hist);
@@ -809,7 +1094,7 @@ export function Game2048() {
     AsyncStorage.setItem('ac-2048-game', JSON.stringify({ board, score, won: wonRef.current, history: history.slice(-20) })).catch(() => {});
   }, [board, score, history, hydrated]);
 
-  const reset = useCallback(() => {
+  const reset = useCallback((tierOverride?: number) => {
     dirtyRef.current = true;
     genRef.current += 1;
     prog.stopAnimation();
@@ -820,10 +1105,10 @@ export function Game2048() {
     wonRef.current = false;
     xpWatermarkRef.current = 0;
     winAwardedRef.current = false;
-    const b = fresh2048(tierRef.current);
+    const b = fresh2048(tierOverride ?? tierRef.current);
     stateRef.current = { board: b, score: 0, over: false };
     setBoard(b);
-    setTiles(tilesFrom(b));
+    setTiles(tilesFrom(b, true));
     setScore(0);
     setOver(false);
     setShowWin(false);
@@ -889,6 +1174,16 @@ export function Game2048() {
     setHistory((h) => [...h.slice(-29), { board: cur.board, score: cur.score, won: wonRef.current }]);
     if (res.gained > 0) {
       setGainFx({ n: res.gained, key: Date.now() });
+      // Big merges get a stronger local sparkle in the new tile's colour,
+      // fired before the merge sound so the central success burst is
+      // throttled out rather than doubling. Small merges keep the central one.
+      const biggestMerged = Math.max(0, ...final.filter((t) => t.merged).map((t) => t.v));
+      if (biggestMerged >= 256) {
+        burst('sparkle', {
+          count: 26, power: 1.35,
+          colors: [tileStyle(biggestMerged).bg, tileStyle(biggestMerged).edge, V.cream],
+        });
+      }
       playGameSound('2048', 'merge');
       noteSolve(); // splash only if they thought >4.5s before this merge
       // XP only for score beyond this run's watermark: undo + re-merge
@@ -903,9 +1198,9 @@ export function Game2048() {
     lockRef.current = true;
     setLocked(true);
     const gen = ++genRef.current;
+    prog.setValue(0); // before the moving tiles commit: no one-frame flash at destination
     setTiles(moving);
-    prog.setValue(0);
-    Animated.timing(prog, { toValue: 1, duration: 135, easing: Easing.out(Easing.quad), useNativeDriver: true })
+    Animated.timing(prog, { toValue: 1, duration: 170, easing: Easing.out(Easing.cubic), useNativeDriver: true })
       .start(({ finished }) => {
         if (!finished || genRef.current !== gen) return;
         lockRef.current = false;
@@ -919,6 +1214,7 @@ export function Game2048() {
         if (!wonRef.current && nextBoard.some((v) => v >= 2048)) {
           wonRef.current = true;
           setShowWin(true);
+          celebrate({ count: 30 }); // the 2048 tile itself, on top of the win sound's central confetti
           playGameSound('2048', 'win');
           if (!winAwardedRef.current) { winAwardedRef.current = true; award(40); }
         }
@@ -939,7 +1235,7 @@ export function Game2048() {
     wonRef.current = h.won;               // undoing past 2048 re-arms the win banner
     stateRef.current = { board: h.board, score: h.score, over: !canMove2048(h.board) };
     prog.setValue(1);
-    setTiles(tilesFrom(h.board));
+    setTiles(tilesFrom(h.board, true));
     setBoard(h.board);
     setScore(h.score);
     setOver(!canMove2048(h.board));
@@ -955,9 +1251,9 @@ export function Game2048() {
     <View style={styles.wrap}>
       <LevelBar gameId="2048" />
       <Row>
-        <Pill label="SCORE" value={score} />
-        <Pill label="BEST" value={Math.max(best, score)} />
-        <Pill label="TOP TILE" value={top} />
+        <AnimatedPill label="SCORE" value={score} />
+        <AnimatedPill label="BEST" value={Math.max(best, score)} />
+        <AnimatedPill label="TOP TILE" value={top} />
       </Row>
 
       <View style={{ width: boardPx, height: boardPx }}>
@@ -965,16 +1261,9 @@ export function Game2048() {
           style={[styles.board, { width: boardPx, height: boardPx, transform: [{ translateX: shake }] }]}
           {...pan}
         >
-          {Array.from({ length: 16 }, (_v, i) => (
-            <View
-              key={i}
-              style={{
-                position: 'absolute', width: cell, height: cell, borderRadius: 14,
-                left: pad + (i % 4) * step, top: pad + Math.floor(i / 4) * step,
-                backgroundColor: V.empty,
-              }}
-            />
-          ))}
+          <BoardTexture radius={25} />
+          <BoardSheen />
+          <Cells2048 cell={cell} step={step} pad={pad} />
           {tiles.map((t) => (
             <TileView key={t.id} tile={t} cell={cell} step={step} pad={pad} prog={prog} />
           ))}
@@ -985,16 +1274,17 @@ export function Game2048() {
         ) : showWin ? (
           <OverlayBanner text="You made 2048! Keep going" />
         ) : hint ? (
-          <OverlayBanner text={`Hint: swipe ${DIR_ARROW[hint]}`} tone="teal" />
+          <OverlayBanner text={`Hint: swipe ${DIR_WORD[hint]}`} tone="teal" />
         ) : null}
       </View>
 
       <ArrowPad onDir={doMove} />
       <Row>
-        {showWin && !over ? <Btn label="Continue" small gold onPress={() => setShowWin(false)} /> : null}
+        {showWin && !over ? <Btn label="Next Level" gold onPress={async () => reset(tierForLevel(await advance()))} /> : null}
+        {showWin && !over ? <Btn label="Continue" small onPress={() => setShowWin(false)} /> : null}
         <Btn label="Hint" small disabled={over || locked} onPress={() => setHint(hint2048(stateRef.current.board))} />
         <Btn label="Undo" small disabled={!history.length || locked} onPress={undo} />
-        <Btn label="New Game" small gold={!showWin || over} onPress={reset} />
+        <Btn label="New Game" small gold={!showWin || over} onPress={() => reset()} />
       </Row>
       {splash}
     </View>
@@ -1024,12 +1314,13 @@ function GainFx({ n }: { n: number }) {
 /* Memory — solo, or pass-and-play: match to keep your turn            */
 /* ------------------------------------------------------------------ */
 
-const MEM_SYMBOLS = ['◆', '●', '▲', '■', '★', '✚', '✦', '⬢', '♥', '☀', '☾', '♠'];
+const MEM_MARKS: MarkKind[] = ['diamond', 'dot', 'tri', 'square', 'star', 'cross', 'sparkle', 'hex', 'heart', 'sun', 'moon', 'spade'];
+const MEM_NAMES = ['diamond', 'dot', 'triangle', 'square', 'star', 'cross', 'sparkle', 'hexagon', 'heart', 'sun', 'moon', 'spade'];
 const MEM_COLORS = ['#FF9E2C', '#FF5C8A', '#22D3EE', '#8B5CF6', '#FFC93C', '#2DE17B', '#C65CF6', '#FF5A4E', '#FF5C8A', '#FF9E2C', '#38BDF8', '#2DE1C2'];
 
 type MemLevel = 'easy' | 'classic' | 'hard';
 const MEM_PAIRS: Record<MemLevel, number> = { easy: 6, classic: 8, hard: 12 };
-// Level tier slowly adds pairs: +1 every 3 tiers, capped at the 12 symbols.
+// Level tier slowly adds pairs: +1 every 3 tiers, capped at the 12 marks.
 // Locked in at deal time (see dealtPairs) so levelling up mid-game can
 // never change the win target under the player.
 const memPairs = (level: MemLevel, tier: number) =>
@@ -1042,62 +1333,108 @@ function freshMemory(pairCount: number): MemCard[] {
   return syms.map((sym, id) => ({ id, sym, flipped: false, matched: false, owner: 0 as const }));
 }
 
-function MemoryCardView({ card, size, peek, onPress }: { card: MemCard; size: number; peek: boolean; onPress: () => void }) {
+/**
+ * True 3D flip: two faces (backfaceVisibility hidden) rotateY 0->180deg
+ * with in-out cubic easing on the native driver. The old scaleX squash
+ * (linear to 0, swap face, bouncy spring back past full width) read as a
+ * jump. Cards also deal in staggered on a new game, peek flips cascade
+ * across the grid, and a match swells-then-settles once the flip lands.
+ */
+const MemoryCardView = React.memo(function MemoryCardView({ card, size, peek, index, onFlip }: {
+  card: MemCard; size: number; peek: boolean; index: number; onFlip: (id: number) => void;
+}) {
   const faceUp = card.flipped || card.matched || (peek && !card.matched);
-  const scaleX = useRef(new Animated.Value(1)).current;
+  const flipA = useRef(new Animated.Value(faceUp ? 1 : 0)).current;
+  const enter = useRef(new Animated.Value(0)).current;
   const pop = useRef(new Animated.Value(1)).current;
-  const [showFace, setShowFace] = useState(faceUp);
-  const first = useRef(true);
+  const prevPeek = useRef(peek);
+  const prevMatched = useRef(card.matched);
 
   useEffect(() => {
-    if (first.current) { first.current = false; setShowFace(faceUp); return; }
-    Animated.timing(scaleX, { toValue: 0, duration: 105, useNativeDriver: true }).start(({ finished }) => {
-      if (!finished) return;
-      setShowFace(faceUp);
-      Animated.spring(scaleX, { toValue: 1, useNativeDriver: true, speed: 32, bounciness: 9 }).start();
-    });
-    return () => { scaleX.stopAnimation(); };
-  }, [faceUp, scaleX]);
+    Animated.spring(enter, {
+      toValue: 1, useNativeDriver: true, speed: 20, bounciness: 10,
+      delay: Math.min(420, index * 28),
+    }).start();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enter]);
 
   useEffect(() => {
-    if (!card.matched) return;
-    pop.setValue(1.14);
-    Animated.spring(pop, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 13 }).start();
+    const cascade = peek !== prevPeek.current; // peek open/close ripples across the grid
+    prevPeek.current = peek;
+    Animated.timing(flipA, {
+      toValue: faceUp ? 1 : 0, duration: 300,
+      delay: cascade ? Math.min(360, index * 18) : 0,
+      easing: Easing.inOut(Easing.cubic), useNativeDriver: true,
+    }).start();
+  }, [faceUp, peek, index, flipA]);
+
+  useEffect(() => {
+    if (card.matched && !prevMatched.current) {
+      Animated.sequence([
+        Animated.delay(170), // let the flip land first
+        Animated.timing(pop, { toValue: 1.13, duration: 100, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        Animated.spring(pop, { toValue: 1, useNativeDriver: true, speed: 24, bounciness: 13 }),
+      ]).start();
+    }
+    prevMatched.current = card.matched;
   }, [card.matched, pop]);
 
   const ownerColor = card.owner === 1 ? P1 : card.owner === 2 ? P2 : V.gold;
+  const faceBg = card.matched
+    ? (card.owner === 1 ? '#FFE0EB' : card.owner === 2 ? '#D8F6FF' : '#FFF3C4')
+    : V.cream;
+  const faceBase = {
+    position: 'absolute' as const, left: 0, top: 0, width: size, height: size,
+    backfaceVisibility: 'hidden' as const,
+  };
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={faceUp ? `Card ${MEM_SYMBOLS[card.sym]}` : 'Hidden card'}
-      onPress={onPress} disabled={faceUp}
+      accessibilityLabel={faceUp ? `Card ${MEM_NAMES[card.sym]}` : 'Hidden card'}
+      onPress={() => onFlip(card.id)} disabled={faceUp}
     >
       <Animated.View
-        style={[
-          styles.memCard,
-          {
-            width: size, height: size,
-            backgroundColor: showFace
-              ? card.matched ? (card.owner === 1 ? '#FFE0EB' : card.owner === 2 ? '#D8F6FF' : '#FFF3C4') : V.cream
-              : V.purple,
-            borderColor: card.matched ? ownerColor : showFace ? MEM_COLORS[card.sym] : '#C4B0FF',
-            borderWidth: card.matched ? 3 : 2,
-            transform: [{ scaleX }, { scale: pop }],
-          },
-        ]}
+        style={{
+          width: size, height: size,
+          opacity: enter.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1] }),
+          transform: [
+            { perspective: 800 },
+            { scale: Animated.multiply(
+                enter.interpolate({ inputRange: [0, 1], outputRange: [0.55, 1] }), pop) },
+          ],
+        }}
       >
-        {showFace ? (
-          <Text style={[styles.memGlyph, { color: MEM_COLORS[card.sym], fontSize: size * 0.46 }]}>{MEM_SYMBOLS[card.sym]}</Text>
-        ) : (
-          <Text style={[styles.memBack, { fontSize: size * 0.42 }]}>✦</Text>
-        )}
+        {/* back face */}
+        <Animated.View
+          style={[styles.memCard, faceBase, {
+            backgroundColor: V.purple, borderColor: '#C4B0FF', borderWidth: 2,
+            transform: [{ perspective: 800 }, { rotateY: flipA.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }],
+          }]}
+        >
+          <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.34)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.14)']}
+            locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+          <Mark kind="sparkle" size={size * 0.42} color={V.gold} />
+        </Animated.View>
+        {/* front face */}
+        <Animated.View
+          style={[styles.memCard, faceBase, {
+            backgroundColor: faceBg,
+            borderColor: card.matched ? ownerColor : MEM_COLORS[card.sym],
+            borderWidth: card.matched ? 3 : 2,
+            transform: [{ perspective: 800 }, { rotateY: flipA.interpolate({ inputRange: [0, 1], outputRange: ['180deg', '360deg'] }) }],
+          }]}
+        >
+          <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.34)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.14)']}
+            locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+          <Mark kind={MEM_MARKS[card.sym]} size={size * 0.46} color={MEM_COLORS[card.sym]} bg={faceBg} />
+        </Animated.View>
       </Animated.View>
     </Pressable>
   );
-}
+});
 
 export function MemoryGame() {
-  const { tier, award } = useLevel('memory');
+  const { tier, award, advance } = useLevel('memory');
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const { noteSolve, splash } = useMotivation();
@@ -1116,6 +1453,7 @@ export function MemoryGame() {
   const [cards, setCards] = useState<MemCard[]>(() => freshMemory(8));
   const [moves, setMoves] = useState(0);
   const [pairs, setPairs] = useState(0);
+  useEffect(() => { setTension(pairCount-pairs===1 ? 0.75 : 0); return () => setTension(0); }, [pairs, pairCount]);
   const [secs, setSecs] = useState(0);
   const [started, setStarted] = useState(false);
   const [peek, setPeek] = useState(false);
@@ -1218,7 +1556,7 @@ export function MemoryGame() {
     }, 1200);
   };
 
-  const flip = (id: number) => {
+  const flip = useCallback((id: number) => {
     if (lockRef.current || peek) return;
     if (openRef.current.includes(id)) return; // fast double-tap must not pair a card with itself
     const card = cardsRef.current[id];
@@ -1243,6 +1581,9 @@ export function MemoryGame() {
 
     if (next[a].sym === next[b].sym) {
       const isFinal = pairsRef.current + 1 === pairCount;
+      // Sparkle in the matched symbol's colour, before the sound so the
+      // central success burst is throttled out instead of doubling.
+      burst('sparkle', { count: 20, power: 0.85, colors: [MEM_COLORS[next[a].sym], V.gold, V.cream] });
       playGameSound('memory', isFinal ? 'win' : 'success');
       noteSolve(); // splash only after >4.5s of thinking
       award(duo ? 2 : 3); // per match; finite pairs per deal, no farm loop
@@ -1290,14 +1631,14 @@ export function MemoryGame() {
         }
       }, 880);
     }
-  };
+  }, [pairCount, peek, award, noteSolve, updateBest, setDuoTally]);
 
   const duo = mode === 'duo';
   const status = won
     ? duo
       ? duoScore.p1 === duoScore.p2
-        ? `It's a tie ${duoScore.p1}–${duoScore.p2}!`
-        : `Player ${duoScore.p1 > duoScore.p2 ? 1 : 2} wins ${Math.max(duoScore.p1, duoScore.p2)}–${Math.min(duoScore.p1, duoScore.p2)}!`
+        ? `It's a tie ${duoScore.p1}-${duoScore.p2}!`
+        : `Player ${duoScore.p1 > duoScore.p2 ? 1 : 2} wins ${Math.max(duoScore.p1, duoScore.p2)}-${Math.min(duoScore.p1, duoScore.p2)}!`
       : `All pairs in ${moves} moves · ${fmtTime(secs)}!`
     : duo
       ? `Player ${turn}'s turn — match to go again · ${pairCount - pairs} left`
@@ -1308,14 +1649,14 @@ export function MemoryGame() {
       <LevelBar gameId="memory" />
       {duo ? (
         <Row>
-          <Pill label="PLAYER 1 ●" value={duoScore.p1} />
-          <Pill label="● PLAYER 2" value={duoScore.p2} />
-          <Pill label="ROUNDS" value={`${duoTally?.p1 ?? 0}–${duoTally?.p2 ?? 0}`} />
+          <AnimatedPill label="PLAYER 1" value={duoScore.p1} />
+          <AnimatedPill label="PLAYER 2" value={duoScore.p2} />
+          <AnimatedPill label="ROUNDS" value={`${duoTally?.p1 ?? 0}-${duoTally?.p2 ?? 0}`} />
         </Row>
       ) : (
         <Row>
-          <Pill label="MOVES" value={moves} />
-          <Pill label="PAIRS" value={`${pairs}/${pairCount}`} />
+          <AnimatedPill label="MOVES" value={moves} />
+          <AnimatedPill label="PAIRS" value={`${pairs}/${pairCount}`} />
           <Pill label="TIME" value={fmtTime(secs)} />
         </Row>
       )}
@@ -1331,15 +1672,21 @@ export function MemoryGame() {
       />
 
       <View style={[styles.memGrid, { width: cell * cols + gap * (cols - 1) }]}>
-        {cards.map((card) => (
-          <MemoryCardView key={`${gameId}-${card.id}`} card={card} size={cell} peek={peek} onPress={() => flip(card.id)} />
+        {/* No overflow:'hidden' here: matched cards pop to 1.13 scale and
+            edge cards would clip. BoardTexture clips itself to its radius. */}
+        <BoardTexture radius={20} />
+        {cards.map((card, i) => (
+          <MemoryCardView key={`${gameId}-${card.id}`} card={card} size={cell} peek={peek} index={i} onFlip={flip} />
         ))}
       </View>
 
       <TurnBar color={won ? V.gold : duo ? (turn === 1 ? P1 : P2) : V.teal} text={status} />
       <Row>
         {!duo ? <Btn label={`Peek (${peeksLeft})`} small disabled={peeksLeft <= 0 || peek || won} onPress={doPeek} /> : null}
-        <Btn label="New Game" small gold onPress={() => reset(memPairs(level, tier))} />
+        {won ? (
+          <Btn label="Next Level" gold onPress={async () => reset(memPairs(level, tierForLevel(await advance())))} />
+        ) : null}
+        <Btn label="New Game" small gold={!won} onPress={() => reset(memPairs(level, tier))} />
         {duo ? <Btn label="Reset Rounds" small onPress={() => { setDuoTally({ p1: 0, p2: 0, d: 0 }); reset(memPairs(level, tier)); }} /> : null}
       </Row>
       {splash}
@@ -1409,13 +1756,73 @@ function tttHintMove(b: Mark[]): number {
 
 type TttDiff = 'easy' | 'medium' | 'hard';
 const TTT_BLUNDER: Record<TttDiff, number> = { easy: 0.65, medium: 0.32, hard: 0 };
-// Level tier slowly sharpens the AI: blunder rate −3pts per tier
-// (easy 65%→38%, medium 32%→5% by tier 9; hard is already perfect).
+// Level tier slowly sharpens the AI: blunder rate -3pts per tier
+// (easy 65% to 38%, medium 32% to 5% by tier 9; hard is already perfect).
 const tttBlunder = (diff: TttDiff, tier: number) =>
   Math.max(0, TTT_BLUNDER[diff] - Math.min(9, Math.max(0, tier)) * 0.03);
 
+/**
+ * One square: press squash spring, gold win fill fades in (was a one-frame
+ * background teleport), hint ring pulses, last-move ring fades in.
+ * The mark itself pops via Pop (scale+rotate+fade spring).
+ */
+const TttCell = React.memo(function TttCell({ mark, cell, inLine, hinted, isLast, popKey, disabled, label, onPress }: {
+  mark: Mark; cell: number; inLine: boolean; hinted: boolean; isLast: boolean;
+  popKey: string; disabled: boolean; label: string; onPress: () => void;
+}) {
+  const press = useRef(new Animated.Value(1)).current;
+  const winA = useRef(new Animated.Value(0)).current;
+  const hintA = useRef(new Animated.Value(0)).current;
+  const lastA = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(winA, { toValue: inLine ? 1 : 0, duration: 320, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+  }, [inLine, winA]);
+  useEffect(() => {
+    Animated.timing(lastA, { toValue: isLast && !inLine ? 1 : 0, duration: 220, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
+  }, [isLast, inLine, lastA]);
+  useEffect(() => {
+    if (!hinted) { hintA.setValue(0); return; }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(hintA, { toValue: 1, duration: 420, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+      Animated.timing(hintA, { toValue: 0.25, duration: 420, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => loop.stop();
+  }, [hinted, hintA]);
+  const ring = { position: 'absolute' as const, left: 0, top: 0, right: 0, bottom: 0, borderRadius: 21 };
+  return (
+    <Pressable
+      accessibilityRole="button" accessibilityLabel={label}
+      onPress={onPress} disabled={disabled}
+      onPressIn={() => Animated.spring(press, { toValue: 0.93, useNativeDriver: true, speed: 42, bounciness: 7 }).start()}
+      onPressOut={() => Animated.spring(press, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 11 }).start()}
+    >
+      <Animated.View
+        style={[styles.tttCell, {
+          width: cell, height: cell, backgroundColor: V.cell, borderColor: V.boardEdge, borderWidth: 2,
+          transform: [{ scale: press }],
+        }]}
+      >
+        <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.26)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.18)']}
+          locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+        <GlassShine radius={21} />
+        <Animated.View pointerEvents="none" style={[ring, { backgroundColor: V.gold, opacity: winA }]} />
+        <Animated.View pointerEvents="none" style={[ring, { borderWidth: 2, borderColor: 'rgba(255,255,255,0.65)', opacity: lastA }]} />
+        <Animated.View pointerEvents="none" style={[ring, { borderWidth: 3.5, borderColor: V.teal, opacity: hintA }]} />
+        {mark !== '' ? (
+          <Pop popKey={popKey}>
+            <Text style={[styles.tttMark, { fontSize: cell * 0.56, color: inLine ? V.ink : mark === 'X' ? V.teal : P1 }]}>
+              {mark}
+            </Text>
+          </Pop>
+        ) : null}
+      </Animated.View>
+    </Pressable>
+  );
+});
+
 export function TicTacToeGame() {
-  const { tier, award } = useLevel('tictac');
+  const { tier, award, advance } = useLevel('tictac');
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const avail = useAvail(426); // +LevelBar row
@@ -1458,6 +1865,11 @@ export function TicTacToeGame() {
         setDuoTally((t) => { const s = saneTally(t); return w.mark === 'X' ? { ...s, w: s.w + 1 } : { ...s, l: s.l + 1 }; });
       } else {
         setTally((t) => { const s = saneTally(t); return w.mark === 'X' ? { ...s, w: s.w + 1 } : { ...s, l: s.l + 1 }; });
+      }
+      // Stars over the winning line (skipped when the AI wins solo — the
+      // error smoke covers that); confetti still comes from the win sound.
+      if (isDuo || w.mark === 'X') {
+        burst('stars', { count: 24, power: 1, colors: [V.gold, w.mark === 'X' ? V.teal : P1, V.cream] });
       }
       playGameSound('tictac', isDuo || w.mark === 'X' ? 'win' : 'error');
       // Once per round (finishIfOver only runs on the deciding move and
@@ -1565,7 +1977,7 @@ export function TicTacToeGame() {
     ? duo ? `Player ${win.mark === 'X' ? '1 (X)' : '2 (O)'} wins!` : win.mark === 'X' ? 'You win this round!' : 'AI wins this round'
     : full ? "It's a draw"
     : duo ? `Player ${turn === 'X' ? '1' : '2'}'s turn (${turn})`
-    : aiTurn ? 'AI is thinking…'
+    : aiTurn ? 'AI is thinking...'
     : board.every((v) => v === '') ? 'Your move — you open (X)' : 'Your move — you are X';
   const turnColor = win ? V.gold : (duo ? turn : aiTurn ? 'O' : 'X') === 'X' ? V.teal : P1;
 
@@ -1574,15 +1986,15 @@ export function TicTacToeGame() {
       <LevelBar gameId="tictac" />
       {duo ? (
         <Row>
-          <Pill label="P1 (X)" value={duoT.w} />
-          <Pill label="DRAWS" value={duoT.d} />
-          <Pill label="P2 (O)" value={duoT.l} />
+          <AnimatedPill label="P1 (X)" value={duoT.w} />
+          <AnimatedPill label="DRAWS" value={duoT.d} />
+          <AnimatedPill label="P2 (O)" value={duoT.l} />
         </Row>
       ) : (
         <Row>
-          <Pill label="WINS" value={soloTally.w} />
-          <Pill label="DRAWS" value={soloTally.d} />
-          <Pill label="LOSSES" value={soloTally.l} />
+          <AnimatedPill label="WINS" value={soloTally.w} />
+          <AnimatedPill label="DRAWS" value={soloTally.d} />
+          <AnimatedPill label="LOSSES" value={soloTally.l} />
         </Row>
       )}
       <ModeToggle mode={mode} soloLabel="Vs AI" onChange={changeMode} />
@@ -1594,46 +2006,32 @@ export function TicTacToeGame() {
         />
       ) : null}
 
-      <View style={[styles.tttGrid, { width: cell * 3 + 16 }]}>
-        {board.map((mark, i) => {
-          const inLine = win !== null && win.line.includes(i);
-          return (
-            <Pressable
-              key={i}
-              accessibilityRole="button"
-              accessibilityLabel={`Square ${i + 1}${mark ? `, ${mark}` : ', empty'}`}
-              onPress={() => play(i)}
-              disabled={mark !== '' || aiTurn || roundOver}
-            >
-              <View
-                style={[
-                  styles.tttCell,
-                  {
-                    width: cell, height: cell,
-                    backgroundColor: inLine ? V.gold : V.cell,
-                    borderColor: inLine ? '#FFE9A8' : i === hint ? V.teal : i === lastMove ? 'rgba(255,255,255,0.65)' : V.boardEdge,
-                    borderWidth: i === hint && !inLine ? 3.5 : 2,
-                  },
-                ]}
-              >
-                {mark !== '' ? (
-                  <Pop popKey={`${roundRef.current}-${i}-${mark}`}>
-                    <Text style={[styles.tttMark, { fontSize: cell * 0.56, color: inLine ? V.ink : mark === 'X' ? V.teal : P1 }]}>
-                      {mark}
-                    </Text>
-                  </Pop>
-                ) : null}
-              </View>
-            </Pressable>
-          );
-        })}
+      <View style={[styles.tttGrid, { width: cell * 3 + 16, borderRadius: 20, overflow: 'hidden' }]}>
+        <BoardTexture radius={20} />
+        {board.map((mark, i) => (
+          <TttCell
+            key={i}
+            mark={mark}
+            cell={cell}
+            inLine={win !== null && win.line.includes(i)}
+            hinted={i === hint}
+            isLast={i === lastMove}
+            popKey={`${roundRef.current}-${i}-${mark}`}
+            disabled={mark !== '' || aiTurn || roundOver}
+            label={`Square ${i + 1}${mark ? `, ${mark}` : ', empty'}`}
+            onPress={() => play(i)}
+          />
+        ))}
       </View>
 
       <TurnBar color={turnColor} text={status} />
       <Row>
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHint(tttHintMove(board))} /> : null}
         <Btn label="Undo" small disabled={aiTurn || roundOver || history.length === 0} onPress={undo} />
-        <Btn label="New Round" small gold onPress={() => newRound(mode)} />
+        {win && (duo || win.mark === 'X') ? (
+          <Btn label="Next Level" gold onPress={async () => { await advance(); newRound(mode); }} />
+        ) : null}
+        <Btn label="New Round" small gold={!(win && (duo || win.mark === 'X'))} onPress={() => newRound(mode)} />
         <Btn
           label="Reset Tally"
           small
@@ -1847,36 +2245,65 @@ function c4HintMove(b: Disc[]): number {
 
 const discColor = (d: Disc) => (d === 1 ? V.gold : V.red);
 
-function DiscView({ disc, isLast, row, cell, highlighted, ghost, ghostColor }: {
-  disc: Disc; isLast: boolean; row: number; cell: number;
+/**
+ * Disc drop with gravity: accelerate in (ease-in quad, duration grows with
+ * fall distance), one small rebound, spring settle. The old
+ * Easing.out(bounce) decelerated from the top and stutter-bounced, which
+ * read as jumpy. Only the disc that was just dropped animates
+ * (animateDrop, set at drop time) — undo no longer replays the previous
+ * disc's fall. Ghost preview fades/scales in; winning discs pulse eased.
+ */
+const DiscView = React.memo(function DiscView({ disc, animateDrop, row, cell, highlighted, ghost, ghostColor }: {
+  disc: Disc; animateDrop: boolean; row: number; cell: number;
   highlighted: boolean; ghost?: boolean; ghostColor?: string;
 }) {
   const discPx = cell - 7;
-  const ty = useRef(new Animated.Value(isLast ? -(row + 1) * cell : 0)).current;
+  const ty = useRef(new Animated.Value(animateDrop ? -(row + 1) * cell : 0)).current;
   const pulse = useRef(new Animated.Value(1)).current;
+  const ghostA = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (isLast) {
-      ty.setValue(-(row + 1) * cell);
+    if (!animateDrop) return;
+    ty.setValue(-(row + 1) * cell);
+    const anim = Animated.sequence([
       Animated.timing(ty, {
-        toValue: 0, duration: 300 + row * 45,
-        easing: Easing.out(Easing.bounce), useNativeDriver: true,
-      }).start();
-    }
-  }, [isLast, row, cell, ty]);
+        toValue: 0, duration: 130 + row * 48,
+        easing: Easing.in(Easing.quad), useNativeDriver: true, // gravity: speeds up as it falls
+      }),
+      Animated.timing(ty, {
+        toValue: -cell * 0.09, duration: 75,
+        easing: Easing.out(Easing.quad), useNativeDriver: true, // one small rebound
+      }),
+      Animated.spring(ty, { toValue: 0, useNativeDriver: true, speed: 30, bounciness: 8 }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [animateDrop, row, cell, ty]);
   useEffect(() => {
-    if (!highlighted) { pulse.setValue(1); return; }
+    if (!highlighted) {
+      Animated.spring(pulse, { toValue: 1, useNativeDriver: true, speed: 26, bounciness: 8 }).start();
+      return;
+    }
     const loop = Animated.loop(Animated.sequence([
-      Animated.timing(pulse, { toValue: 1.13, duration: 380, useNativeDriver: true }),
-      Animated.timing(pulse, { toValue: 1, duration: 380, useNativeDriver: true }),
+      Animated.timing(pulse, { toValue: 1.13, duration: 380, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+      Animated.timing(pulse, { toValue: 1, duration: 380, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
     ]));
     loop.start();
     return () => loop.stop();
   }, [highlighted, pulse]);
+  useEffect(() => {
+    if (ghost) Animated.spring(ghostA, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start();
+    else ghostA.setValue(0);
+  }, [ghost, ghostA]);
   return (
     <View style={[styles.c4Slot, { width: cell, height: cell }]}>
       <View style={[styles.c4Hole, { width: discPx, height: discPx, borderRadius: discPx / 2 }]} />
       {disc === 0 && ghost ? (
-        <View style={[styles.c4Disc, { position: 'absolute', width: discPx, height: discPx, borderRadius: discPx / 2, backgroundColor: ghostColor ?? V.gold, opacity: 0.38 }]} />
+        <Animated.View style={[styles.c4Disc, {
+          position: 'absolute', width: discPx, height: discPx, borderRadius: discPx / 2,
+          backgroundColor: ghostColor ?? V.gold,
+          opacity: ghostA.interpolate({ inputRange: [0, 1], outputRange: [0, 0.38] }),
+          transform: [{ scale: ghostA.interpolate({ inputRange: [0, 1], outputRange: [0.65, 1] }) }],
+        }]} />
       ) : null}
       {disc !== 0 ? (
         <Animated.View
@@ -1891,15 +2318,41 @@ function DiscView({ disc, isLast, row, cell, highlighted, ghost, ghostColor }: {
             },
           ]}
         >
+          <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.42)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.2)']}
+            locations={[0, 0.45, 1]} start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
+            style={[styles.fill, { borderRadius: discPx / 2 }]} />
           <View style={styles.c4DiscCore} />
         </Animated.View>
       ) : null}
     </View>
   );
+});
+
+/** Column arrow: springs bigger on hover, pulses on hint (was size teleport 11<->15). */
+function C4Arrow({ active, pulse, fullCol, color }: { active: boolean; pulse: boolean; fullCol: boolean; color: string }) {
+  const a = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (pulse && !fullCol) {
+      const loop = Animated.loop(Animated.sequence([
+        Animated.timing(a, { toValue: 1.45, duration: 400, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+        Animated.timing(a, { toValue: 1.15, duration: 400, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+      ]));
+      loop.start();
+      return () => loop.stop();
+    }
+    Animated.spring(a, { toValue: active && !fullCol ? 1.35 : 1, useNativeDriver: true, speed: 32, bounciness: 11 }).start();
+  }, [active, pulse, fullCol, a]);
+  return (
+    <View style={{ height: 18, alignItems: 'center', justifyContent: 'center', opacity: fullCol ? 0.25 : 1 }}>
+      <Animated.View style={{ transform: [{ scale: a }] }}>
+        <TriMark dir="down" size={11} color={active && !fullCol ? color : V.muted} />
+      </Animated.View>
+    </View>
+  );
 }
 
 export function Connect4Game() {
-  const { tier, award } = useLevel('connect4');
+  const { tier, award, advance } = useLevel('connect4');
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const avail = useAvail(426); // +LevelBar row
@@ -1917,6 +2370,7 @@ export function Connect4Game() {
   const [aiTurn, setAiTurn] = useState(false);
   const [turn, setTurn] = useState<1 | 2>(1);
   const [lastMove, setLastMove] = useState(-1);
+  const [dropIdx, setDropIdx] = useState(-1); // disc allowed to play its fall (undo clears it)
   const [hintCol, setHintCol] = useState(-1);
   const [hoverCol, setHoverCol] = useState(-1);
   const [history, setHistory] = useState<{ board: Disc[]; lastMove: number; turn: 1 | 2 }[]>([]);
@@ -1948,8 +2402,10 @@ export function Connect4Game() {
       else setTally((t) => { const s = saneTally(t); return { ...s, [k]: s[k] + 1 }; });
     };
     // Once per round (deciding drop only; undo blocked afterwards).
-    if (c4WinLine(b, 1)) { bump('w'); playGameSound('connect4', 'win'); award(isDuo ? 10 : 20); return true; }
-    if (c4WinLine(b, 2)) { bump('l'); playGameSound('connect4', isDuo ? 'win' : 'error'); award(isDuo ? 10 : 2); return true; }
+    // Stars over the winning four (not when the AI wins solo — error smoke
+    // covers that); confetti still comes from the win sound.
+    if (c4WinLine(b, 1)) { bump('w'); burst('stars', { count: 24, power: 1, colors: [V.gold, V.orange, V.cream] }); playGameSound('connect4', 'win'); award(isDuo ? 10 : 20); return true; }
+    if (c4WinLine(b, 2)) { bump('l'); if (isDuo) burst('stars', { count: 24, power: 1, colors: [V.red, V.gold, V.cream] }); playGameSound('connect4', isDuo ? 'win' : 'error'); award(isDuo ? 10 : 2); return true; }
     if (b.every((v) => v !== 0)) { bump('d'); playGameSound('connect4', 'success'); award(isDuo ? 5 : 8); return true; }
     return false;
   }, [setTally, setDuoTally, award]);
@@ -1971,6 +2427,7 @@ export function Connect4Game() {
       after[c4Idx(ar, aiCol)] = 2;
       setBoard(after);
       setLastMove(c4Idx(ar, aiCol));
+      setDropIdx(c4Idx(ar, aiCol));
       if (!finishIfOver(after)) playGameSound('connect4', 'drop');
     }, 430);
   }, [finishIfOver]);
@@ -1988,6 +2445,7 @@ export function Connect4Game() {
     next[c4Idx(r, col)] = who;
     setBoard(next);
     setLastMove(c4Idx(r, col));
+    setDropIdx(c4Idx(r, col));
     if (finishIfOver(next)) { lockRef.current = false; return; }
     playGameSound('connect4', 'drop');
     if (duo) {
@@ -2004,6 +2462,7 @@ export function Connect4Game() {
     const prev = history[history.length - 1];
     setBoard(prev.board);
     setLastMove(prev.lastMove);
+    setDropIdx(-1);
     setTurn(prev.turn);
     setHistory(history.slice(0, -1));
     setHintCol(-1);
@@ -2020,6 +2479,7 @@ export function Connect4Game() {
     setHoverCol(-1);
     setHistory([]);
     setLastMove(-1);
+    setDropIdx(-1);
     lockRef.current = false;
     const starter = nextStarterRef.current;
     nextStarterRef.current = starter === 1 ? 2 : 1;
@@ -2046,7 +2506,7 @@ export function Connect4Game() {
     : p2Line ? duo ? 'Player 2 connects four!' : 'AI connects four'
     : full ? "Board full — it's a draw"
     : duo ? `Player ${turn}'s turn — tap a column`
-    : aiTurn ? 'AI is dropping…' : 'Tap a column to drop';
+    : aiTurn ? 'AI is dropping...' : 'Tap a column to drop';
   const turnColor = winLine ? V.gold : discColor(duo ? turn : aiTurn ? 2 : 1);
 
   return (
@@ -2054,15 +2514,15 @@ export function Connect4Game() {
       <LevelBar gameId="connect4" />
       {duo ? (
         <Row>
-          <Pill label="P1 WINS" value={duoT.w} />
-          <Pill label="DRAWS" value={duoT.d} />
-          <Pill label="P2 WINS" value={duoT.l} />
+          <AnimatedPill label="P1 WINS" value={duoT.w} />
+          <AnimatedPill label="DRAWS" value={duoT.d} />
+          <AnimatedPill label="P2 WINS" value={duoT.l} />
         </Row>
       ) : (
         <Row>
-          <Pill label="WINS" value={soloTally.w} />
-          <Pill label="DRAWS" value={soloTally.d} />
-          <Pill label="LOSSES" value={soloTally.l} />
+          <AnimatedPill label="WINS" value={soloTally.w} />
+          <AnimatedPill label="DRAWS" value={soloTally.d} />
+          <AnimatedPill label="LOSSES" value={soloTally.l} />
         </Row>
       )}
       <ModeToggle mode={mode} soloLabel="Vs AI" onChange={changeMode} />
@@ -2075,6 +2535,8 @@ export function Connect4Game() {
       ) : null}
 
       <View style={[styles.board, styles.c4Board]}>
+        <BoardTexture radius={25} />
+        <BoardSheen />
         {Array.from({ length: C4_COLS }, (_v, col) => {
           const fullCol = c4DropRow(board, col) < 0;
           return (
@@ -2088,24 +2550,21 @@ export function Connect4Game() {
               disabled={aiTurn || roundOver}
             >
               <View>
-                <Text
-                  style={[
-                    styles.c4Arrow,
-                    (col === hoverCol || col === hintCol) && !fullCol && { color: turnColor, fontSize: 16 },
-                    fullCol && { opacity: 0.25 },
-                  ]}
-                >
-                  ▼
-                </Text>
+                <C4Arrow
+                  active={col === hoverCol || col === hintCol}
+                  pulse={col === hintCol}
+                  fullCol={fullCol}
+                  color={turnColor}
+                />
                 {Array.from({ length: C4_ROWS }, (_w, row) => {
                   const i = c4Idx(row, col);
                   return (
                     <DiscView
-                      key={`${i}-${moveNo === 0 ? 0 : board[i] !== 0 && i === lastMove ? moveNo : 0}`}
+                      key={`${i}-${board[i] !== 0 && i === dropIdx ? moveNo : 0}`}
                       disc={board[i]}
                       row={row}
                       cell={cell}
-                      isLast={i === lastMove}
+                      animateDrop={i === dropIdx}
                       highlighted={winLine !== null && winLine.includes(i)}
                       ghost={!aiTurn && !roundOver && col === hoverCol && row === c4DropRow(board, col)}
                       ghostColor={discColor(duo ? turn : 1)}
@@ -2122,7 +2581,10 @@ export function Connect4Game() {
       <Row>
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHintCol(c4HintMove(board))} /> : null}
         <Btn label="Undo" small disabled={aiTurn || roundOver || history.length === 0} onPress={undo} />
-        <Btn label="New Round" small gold onPress={() => newRound(mode)} />
+        {winLine && (duo || p1Line) ? (
+          <Btn label="Next Level" gold onPress={async () => { await advance(); newRound(mode); }} />
+        ) : null}
+        <Btn label="New Round" small gold={!(winLine && (duo || p1Line))} onPress={() => newRound(mode)} />
         <Btn
           label="Reset Tally"
           small
@@ -2143,16 +2605,18 @@ export function Connect4Game() {
 
 const styles = StyleSheet.create({
   wrap: { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 9, paddingVertical: 4 },
+  fill: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 },
   board: {
-    backgroundColor: V.board, borderWidth: 2, borderColor: V.boardEdge,
-    borderRadius: 20, padding: 8, alignItems: 'center', justifyContent: 'center', ...shadow,
+    backgroundColor: V.board, borderWidth: 2.5, borderColor: V.boardEdge,
+    borderTopColor: 'rgba(170,240,255,0.85)', borderBottomWidth: 5, borderBottomColor: 'rgba(2,26,38,0.75)',
+    borderRadius: 25, padding: 8, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow,
   },
   overlay: { position: 'absolute', left: 0, right: 0, bottom: 12, alignItems: 'center', zIndex: 6 },
 
   turnBar: {
     flexDirection: 'row', alignItems: 'center', gap: 9,
-    backgroundColor: V.board, borderWidth: 2, borderRadius: 999,
-    paddingVertical: 8, paddingHorizontal: 16, ...shadow,
+    backgroundColor: V.board, borderWidth: 2, borderBottomWidth: 4, borderRadius: 999,
+    paddingVertical: 8, paddingHorizontal: 16, overflow: 'hidden', ...shadow,
   },
   turnDot: { width: 13, height: 13, borderRadius: 7, borderWidth: 2, borderColor: 'rgba(255,255,255,0.75)' },
   turnText: { fontFamily: FONT, color: V.cream, fontSize: 16 },
@@ -2160,10 +2624,10 @@ const styles = StyleSheet.create({
   pad: { alignItems: 'center', gap: 6 },
   padRow: { flexDirection: 'row', gap: 6 },
   padBtn: {
-    backgroundColor: V.purple, borderWidth: 2, borderColor: '#C4B0FF', borderRadius: 14,
-    alignItems: 'center', justifyContent: 'center', ...shadow,
+    backgroundColor: V.purple, borderWidth: 2, borderColor: '#E2D6FF', borderTopColor: 'rgba(255,255,255,0.85)',
+    borderBottomWidth: 4, borderBottomColor: '#4A2E8F', borderRadius: 17,
+    alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow,
   },
-  padGlyph: { fontFamily: FONT, color: '#FFFFFF', fontSize: 19 },
 
   snakeFood: {
     backgroundColor: V.red, borderWidth: 2, borderColor: '#FFB3A7',
@@ -2174,22 +2638,19 @@ const styles = StyleSheet.create({
   snakeEyes: { flexDirection: 'row', gap: 5 },
   snakeEyesCol: { flexDirection: 'column', gap: 5 },
 
-  tile2048: { borderRadius: 14, alignItems: 'center', justifyContent: 'center', ...shadow },
+  tile2048: { borderRadius: 17, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },
   tile2048Text: { fontFamily: FONT2 },
 
   memGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
-  memCard: { borderRadius: 16, alignItems: 'center', justifyContent: 'center', ...shadow },
-  memGlyph: { fontFamily: FONT2 },
-  memBack: { fontFamily: FONT2, color: V.gold },
+  memCard: { borderRadius: 19, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },
 
   tttGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
-  tttCell: { borderRadius: 18, alignItems: 'center', justifyContent: 'center', ...shadow },
+  tttCell: { borderRadius: 21, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },
   tttMark: { fontFamily: FONT2 },
 
   c4Board: { flexDirection: 'row', paddingHorizontal: 8, paddingVertical: 6 },
-  c4Arrow: { fontFamily: FONT, color: V.muted, fontSize: 13, textAlign: 'center', height: 18 },
   c4Slot: { alignItems: 'center', justifyContent: 'center' },
-  c4Hole: { position: 'absolute', backgroundColor: 'rgba(0,0,0,0.38)', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.14)' },
+  c4Hole: { position: 'absolute', backgroundColor: 'rgba(0,0,0,0.4)', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.16)', borderBottomColor: 'rgba(255,255,255,0.3)' },
   c4Disc: { alignItems: 'center', justifyContent: 'center' },
   c4DiscCore: {
     width: '46%', height: '46%', borderRadius: 999,

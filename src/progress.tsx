@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2 } from './theme';
 import { playSound } from './ui';
 import { showInterstitialAdAsync } from './ads';
+import { mascotReact, rewardReveal } from './juice';
 
 /**
  * Level progression: every game has its own persistent level.
@@ -34,9 +35,27 @@ function emit(id: string) { listeners[id]?.forEach((fn) => fn({ ...cache[id] }))
 const xpListeners = new Set<(gameId: string, amount: number) => void>();
 export const onXP = (fn: (gameId: string, amount: number) => void) => { xpListeners.add(fn); return () => { xpListeners.delete(fn); }; };
 
+const recentAwardLevelUp: Record<string, number> = {};
+const advanceInFlight: Record<string, Promise<number> | undefined> = {};
+const lastAdvanceAt: Record<string, number> = {};
+
+/* Daily-surprise double-XP boost: one game per day earns 2x XP. */
+export async function setXpBoost(gameId: string) {
+  try { await AsyncStorage.setItem('ac-boost', JSON.stringify({ day: new Date().toDateString(), gameId })); } catch {}
+}
+export async function xpBoostGame(): Promise<string | null> {
+  try {
+    const v = await AsyncStorage.getItem('ac-boost');
+    if (!v) return null;
+    const b = JSON.parse(v);
+    return b.day === new Date().toDateString() ? b.gameId : null;
+  } catch { return null; }
+}
+
 /** Award XP; returns levels gained. Persists immediately. */
 export async function awardXP(id: string, amount: number): Promise<number> {
   if (amount <= 0) return 0;
+  if ((await xpBoostGame()) === id) amount *= 2;
   const s = await loadLevel(id);
   let gained = 0;
   s.xp += Math.round(amount);
@@ -45,13 +64,59 @@ export async function awardXP(id: string, amount: number): Promise<number> {
   try { await AsyncStorage.setItem(key(id), JSON.stringify(s)); } catch {}
   emit(id); xpListeners.forEach((f) => { try { f(id, Math.round(amount)); } catch {} });
   if (gained > 0) {
-    playSound('win'); try { require('expo-haptics').notificationAsync(require('expo-haptics').NotificationFeedbackType.Success); } catch {}
+    // Remember this level-up so an advance() on the following "Next Level"
+    // tap tops up to exactly one level total instead of adding a second.
+    recentAwardLevelUp[id] = Date.now();
+    playSound('win'); rewardReveal(3); mascotReact('cheer', 'Level up!');
+    try { require('expo-haptics').notificationAsync(require('expo-haptics').NotificationFeedbackType.Success); } catch {}
     // Next-level interstitial, delayed so it never interrupts the level-up
     // celebration. Remote switch + Remove Ads + shared cap still apply;
     // no-fill simply shows nothing.
     setTimeout(() => { void showInterstitialAdAsync('interstitialNextLevel'); }, 1200);
   }
   return gained;
+}
+
+/**
+ * Advance exactly one level (Next Level button): level += 1, XP reset to 0
+ * (the rest of the current threshold is consumed), persisted, listeners
+ * updated, win sound + haptic, interstitialNextLevel after a short delay
+ * (remote switch / Remove Ads / shared cap still apply). Returns new level.
+ *
+ * No double-count with awardXP: if a win award already crossed the
+ * threshold within the last 60s, this advance() is that same level-up — it
+ * does not add another level (overflow XP is kept, no second celebration
+ * or ad; awardXP already did both). If the award did not cross, advance()
+ * tops up the remaining XP and adds the one level. So games may safely do
+ * award(winXP) on completion then advance() on Next, in either order:
+ * award-after-advance simply fills the new level's bar. Do NOT award a
+ * full threshold of XP *and* expect advance() to add a further level.
+ * Advance emits no XP, so it never inflates the daily-challenge XP goal.
+ * Rapid double-taps within 800ms return the same level, advancing once.
+ */
+export function advanceLevel(id: string): Promise<number> {
+  if (advanceInFlight[id]) return advanceInFlight[id]!;
+  const run = (async () => {
+    const s = await loadLevel(id);
+    const now = Date.now();
+    if (now - (lastAdvanceAt[id] || 0) < 800) return s.level;
+    lastAdvanceAt[id] = now;
+    if (recentAwardLevelUp[id] && now - recentAwardLevelUp[id] < 60000) {
+      delete recentAwardLevelUp[id];
+      return s.level; // awardXP already advanced + celebrated + queued the ad
+    }
+    s.level += 1; s.xp = 0;
+    cache[id] = s;
+    try { await AsyncStorage.setItem(key(id), JSON.stringify(s)); } catch {}
+    emit(id);
+    playSound('win'); rewardReveal(3); mascotReact('cheer', 'Level up!');
+    try { require('expo-haptics').notificationAsync(require('expo-haptics').NotificationFeedbackType.Success); } catch {}
+    setTimeout(() => { void showInterstitialAdAsync('interstitialNextLevel'); }, 900);
+    return s.level;
+  })();
+  advanceInFlight[id] = run;
+  run.finally(() => { if (advanceInFlight[id] === run) delete advanceInFlight[id]; });
+  return run;
 }
 
 export function useLevel(gameId: string) {
@@ -67,12 +132,19 @@ export function useLevel(gameId: string) {
   const award = useCallback((amount: number) => {
     awardXP(gameId, amount).then((g) => { if (g > 0) setLeveledUp((n) => n + g); });
   }, [gameId]);
+  /** Next Level: advance exactly one level; resolves to the new level. */
+  const advance = useCallback(async (): Promise<number> => {
+    const before = (await peekLevel(gameId)).level;
+    const level = await advanceLevel(gameId);
+    if (level > before) setLeveledUp((n) => n + (level - before));
+    return level;
+  }, [gameId]);
   const need = xpNeed(state.level);
   return {
     level: state.level, xp: state.xp, need,
     progress: Math.min(1, state.xp / need),
     tier: tierForLevel(state.level),
-    award, leveledUp,
+    award, advance, leveledUp,
   };
 }
 
@@ -80,19 +152,27 @@ export function useLevel(gameId: string) {
 export function LevelBar({ gameId }: { gameId: string }) {
   const { level, xp, need, progress, leveledUp } = useLevel(gameId);
   const pop = useRef(new Animated.Value(1)).current;
-  const first = useRef(true);
+  const fillA = useRef(new Animated.Value(0)).current;
   useEffect(() => {
-    if (first.current) { first.current = false; return; }
+    Animated.spring(fillA, { toValue: progress, useNativeDriver: true, speed: 14, bounciness: 8 }).start();
+  }, [progress]);
+  const prevLevel = useRef<number | null>(null);
+  const mountedAt = useRef(Date.now());
+  useEffect(() => {
+    // Pop on a real level increase (award or advance from any component),
+    // not on the initial async load of the saved level.
+    const prev = prevLevel.current; prevLevel.current = level;
+    if (prev === null || level <= prev || Date.now() - mountedAt.current < 600) return;
     pop.setValue(1.25);
     Animated.spring(pop, { toValue: 1, useNativeDriver: true, speed: 16, bounciness: 12 }).start();
-  }, [leveledUp]);
+  }, [level, leveledUp]);
   return (
     <View style={styles.bar}>
       <Animated.View style={[styles.badge, { transform: [{ scale: pop }] }]}>
         <Text style={styles.badgeText}>LEVEL {level}</Text>
       </Animated.View>
       <View style={styles.track}>
-        <View style={[styles.fill, { width: `${Math.round(progress * 100)}%` }]} />
+        <Animated.View style={[styles.fill, { width: '100%', transform: [{ scaleX: fillA }], transformOrigin: 'left' as any }]} />
       </View>
       <Text style={styles.xp}>{xp}/{need} XP</Text>
     </View>

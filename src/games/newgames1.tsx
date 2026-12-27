@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanResponder, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { Animated, Easing, PanResponder, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2 } from '../theme';
 import { Banner, Btn, Pill, Row, playGameSound } from '../ui';
-import { LevelBar, useLevel, useMotivation } from '../progress';
+import { setTension } from '../juice';
+import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
+import { Icon, Mark, TriMark, type MarkKind } from '../icons';
+import { BoardTexture, GlassShine, burst } from '../fx';
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                      */
@@ -36,6 +39,12 @@ function shuffled<T>(arr: T[]): T[] {
   return a;
 }
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+/** Gradient that can take Animated opacity/transform (native driver). */
+const AnimatedLinearGradient = Animated.createAnimatedComponent(LinearGradient);
+/** 0->1 with a gentle overshoot, for pop-in scaling. */
+const easeOutBack = (t: number) => { const u = clamp(t, 0, 1) - 1; return 1 + 2.2 * u * u * u + 1.2 * u * u; };
+const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 
 /* ---- shared illustrated-art helpers (visual only) ---- */
 
@@ -92,19 +101,19 @@ const msgText = { fontFamily: FONT, color: C.cream, fontSize: 15, textAlign: 'ce
 
 const NUT_CAP = 4; // nuts per bolt
 /** Faceted enamel-over-metal palette: deep / body / light / rim per colour. */
-const NUT_COLORS = [
-  { deep: '#8F1D12', dark: '#D63A2A', body: '#FF5A4E', light: '#FF9A8A', edge: '#FFC4B8', glyph: '●' },
-  { deep: '#8A4A00', dark: '#E07B0C', body: '#FF9F2E', light: '#FFC46B', edge: '#FFDFA8', glyph: '▲' },
-  { deep: '#8A6D00', dark: '#E0B400', body: '#FFD93C', light: '#FFEC8A', edge: '#FFF3B0', glyph: '★' },
-  { deep: '#0B5C33', dark: '#1DA85E', body: '#3DDC84', light: '#8BF0B4', edge: '#BFF7D4', glyph: '■' },
-  { deep: '#065E6E', dark: '#0EA5C4', body: '#22D3EE', light: '#7DEAF7', edge: '#BDF3FB', glyph: '◆' },
-  { deep: '#1E3A8A', dark: '#335FE0', body: '#4D7CFE', light: '#93B4FF', edge: '#C4D6FF', glyph: '♥' },
-  { deep: '#47168F', dark: '#7A3BE0', body: '#9B5CFF', light: '#C29AFF', edge: '#DEC9FF', glyph: '✚' },
-  { deep: '#8F1450', dark: '#E03A8C', body: '#FF5CAA', light: '#FF9CCB', edge: '#FFCFE4', glyph: '☾' },
-  { deep: '#3F6212', dark: '#65A30D', body: '#A3E635', light: '#D9F99D', edge: '#ECFCCB', glyph: '✦' },
-  { deep: '#701A75', dark: '#C026D3', body: '#E879F9', light: '#F5D0FE', edge: '#FAE8FF', glyph: '♣' },
-  { deep: '#334155', dark: '#64748B', body: '#94A3B8', light: '#CBD5E1', edge: '#E2E8F0', glyph: '♠' },
-  { deep: '#5C3317', dark: '#96502A', body: '#C2703D', light: '#E8A87C', edge: '#F5D3B3', glyph: '✕' },
+const NUT_COLORS: { deep: string; dark: string; body: string; light: string; edge: string; mark: MarkKind }[] = [
+  { deep: '#8F1D12', dark: '#D63A2A', body: '#FF5A4E', light: '#FF9A8A', edge: '#FFC4B8', mark: 'dot' },
+  { deep: '#8A4A00', dark: '#E07B0C', body: '#FF9F2E', light: '#FFC46B', edge: '#FFDFA8', mark: 'tri' },
+  { deep: '#8A6D00', dark: '#E0B400', body: '#FFD93C', light: '#FFEC8A', edge: '#FFF3B0', mark: 'star' },
+  { deep: '#0B5C33', dark: '#1DA85E', body: '#3DDC84', light: '#8BF0B4', edge: '#BFF7D4', mark: 'square' },
+  { deep: '#065E6E', dark: '#0EA5C4', body: '#22D3EE', light: '#7DEAF7', edge: '#BDF3FB', mark: 'diamond' },
+  { deep: '#1E3A8A', dark: '#335FE0', body: '#4D7CFE', light: '#93B4FF', edge: '#C4D6FF', mark: 'heart' },
+  { deep: '#47168F', dark: '#7A3BE0', body: '#9B5CFF', light: '#C29AFF', edge: '#DEC9FF', mark: 'cross' },
+  { deep: '#8F1450', dark: '#E03A8C', body: '#FF5CAA', light: '#FF9CCB', edge: '#FFCFE4', mark: 'moon' },
+  { deep: '#3F6212', dark: '#65A30D', body: '#A3E635', light: '#D9F99D', edge: '#ECFCCB', mark: 'sparkle' },
+  { deep: '#701A75', dark: '#C026D3', body: '#E879F9', light: '#F5D0FE', edge: '#FAE8FF', mark: 'club' },
+  { deep: '#334155', dark: '#64748B', body: '#94A3B8', light: '#CBD5E1', edge: '#E2E8F0', mark: 'spade' },
+  { deep: '#5C3317', dark: '#96502A', body: '#C2703D', light: '#E8A87C', edge: '#F5D3B3', mark: 'x' },
 ];
 
 /**
@@ -191,8 +200,63 @@ function hasUsefulMove(pegs: number[][]): boolean {
   return false;
 }
 
+/** One slim enamel nut: rounded pill body, thin facet seams, small
+ *  threaded centre hole carrying the colour mark. Deliberately much
+ *  lighter than the old chunky hex block. */
+function NutPiece({ color, w, h }: { color: number; w: number; h: number }) {
+  const def = NUT_COLORS[color];
+  const bodyH = Math.max(14, h - 5);
+  const hole = clamp(bodyH * 0.58, 11, 20);
+  return (
+    <View style={{ width: w, height: bodyH }}>
+      <LinearGradient
+        colors={[def.dark, def.light, def.body, def.body, def.dark]}
+        locations={[0, 0.28, 0.52, 0.8, 1]}
+        start={{ x: 0, y: 0 }} end={{ x: 1, y: 0.4 }}
+        style={{
+          position: 'absolute', left: 0, right: 0, top: 0, bottom: 0,
+          borderRadius: bodyH / 2, overflow: 'hidden',
+          borderWidth: 1.2, borderColor: def.deep,
+          borderTopColor: def.edge, borderBottomColor: def.deep,
+        }}
+      >
+        <View style={{ position: 'absolute', left: '22%', top: 0, bottom: 0, width: 1.2, backgroundColor: 'rgba(0,0,0,0.16)' }} />
+        <View style={{ position: 'absolute', right: '22%', top: 0, bottom: 0, width: 1.2, backgroundColor: 'rgba(0,0,0,0.18)' }} />
+        <View style={{
+          position: 'absolute', left: '12%', top: 1.5, width: '36%', height: '32%',
+          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-6deg' }],
+        }} />
+        <LinearGradient
+          colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.26)']}
+          style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '45%' }}
+        />
+      </LinearGradient>
+      <View style={{
+        position: 'absolute', left: w / 2 - hole / 2, top: bodyH / 2 - hole / 2,
+        width: hole, height: hole, borderRadius: 999,
+        backgroundColor: def.deep, borderWidth: 1.2, borderColor: 'rgba(0,0,0,0.4)',
+        alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+      }}>
+        <View style={{
+          position: 'absolute', left: '10%', top: '5%', width: '48%', height: '32%',
+          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.35)',
+        }} />
+        <Mark kind={def.mark} size={Math.max(6, hole * 0.54)} color="#FFF9E6" bg={def.deep} />
+      </View>
+    </View>
+  );
+}
+
+type BoltFlight = {
+  from: number; to: number; color: number; count: number;
+  fromLen: number; toLen: number; startOverride: { x: number; y: number } | null;
+  /** Lift index of the lowest flying nut, so a tap-flight starts exactly
+   *  where the lifted nuts are drawn (no snap down to the rod). */
+  liftBase: number;
+};
+
 export function BoltSortGame() {
-  const { tier, award } = useLevel('boltsort');
+  const { tier, award, advance } = useLevel('boltsort');
   const { noteSolve, celebrate, splash } = useMotivation();
   const avail = useAvail(366);
 
@@ -204,17 +268,59 @@ export function BoltSortGame() {
   const [moves, setMoves] = useState(0);
   const [history, setHistory] = useState<number[][][]>([]);
   const [won, setWon] = useState(false);
-  const [msg, setMsg] = useState('Tap a bolt, then tap where its top nuts should go.');
+  const [msg, setMsg] = useState('Tap or drag a bolt’s top nuts onto a matching colour.');
+  const [flight, setFlight] = useState<BoltFlight | null>(null);
+  // Which bolt's group is in the finger (or gliding back after a missed
+  // drop). Position/tilt live in Animated values, never in state, so a
+  // drag doesn't re-render the whole board on every touch sample.
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
   const awardedColors = useRef<Set<number>>(new Set());
   const winAwarded = useRef(false);
+  const advancingRef = useRef(false);
+  const boardRef = useRef<View>(null);
+  const boardPageRef = useRef({ x: 0, y: 0 });
+  const grantRef = useRef<{ idx: number; x0: number; y0: number; moved: boolean } | null>(null);
+  /* Animation values (all native-driver transform/opacity): one lift
+   * value per bolt so deselect/switch animates down instead of
+   * teleporting, one flight progress, and the drag position/tilt. */
+  const liftAnims = useRef<Animated.Value[]>(Array.from({ length: 14 }, () => new Animated.Value(0))).current;
+  const flightAnim = useRef(new Animated.Value(0)).current;
+  const flightAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const dragTilt = useRef(new Animated.Value(0)).current;
+  const dragScale = useRef(new Animated.Value(1)).current;
+  const dragSpread = useRef(new Animated.Value(0.82)).current; // stack spacing, ->1 on glide-back
+  // Smoothed drag mirror (what is on screen) + raw finger target; a rAF
+  // low-pass filter eases mirror -> target, killing touch-sample jitter.
+  const dragMirror = useRef({ x: 0, y: 0, tilt: 0 });
+  const dragTarget = useRef({ x: 0, y: 0, vx: 0, lastX: 0, lastT: 0 });
+  const dragRafRef = useRef(0);
+  const dragReturnRef = useRef<Animated.CompositeAnimation | null>(null);
+  const pegsRef = useRef(pegs);
+  pegsRef.current = pegs;
+  const movesRef = useRef(0);
+  movesRef.current = moves;
+  const flightRef = useRef(false);
+
+  const stopDragLoop = useCallback(() => {
+    if (dragRafRef.current) cancelAnimationFrame(dragRafRef.current);
+    dragRafRef.current = 0;
+  }, []);
 
   const newPuzzle = useCallback((t: number) => {
+    flightAnimRef.current?.stop(); // finished=false, so no commit fires
+    dragReturnRef.current?.stop();
+    stopDragLoop();
+    flightRef.current = false;
+    advancingRef.current = false;
+    liftAnims.forEach((a) => a.setValue(0));
     const p = genBoltPuzzle(boltColorsForTier(t));
     setPuzzleTier(t);
     setInitial(p); setPegs(p); setSel(null); setMoves(0); setHistory([]);
-    setWon(false); setMsg('Tap a bolt, then tap where its top nuts should go.');
+    setWon(false); setFlight(null); setDragFrom(null);
+    setMsg('Tap or drag a bolt’s top nuts onto a matching colour.');
     awardedColors.current = new Set(); winAwarded.current = false;
-  }, []);
+  }, [liftAnims, stopDragLoop]);
 
   // Level may load async after mount: if the player hasn't touched the
   // board yet and the real tier differs, deal a correctly-sized puzzle.
@@ -222,13 +328,41 @@ export function BoltSortGame() {
     if (tier !== puzzleTier && moves === 0 && history.length === 0 && !won) newPuzzle(tier);
   }, [tier, puzzleTier, moves, history.length, won, newPuzzle]);
 
+  useEffect(() => () => {
+    flightAnimRef.current?.stop();
+    dragReturnRef.current?.stop();
+    stopDragLoop();
+  }, [stopDragLoop]);
+
+  // Selected bolt's top group rises off the rod; every other bolt eases
+  // back down, so deselecting/switching never teleports the nuts.
+  useEffect(() => {
+    liftAnims.forEach((a, i) => {
+      Animated.timing(a, {
+        toValue: sel === i ? 1 : 0, duration: sel === i ? 230 : 200,
+        easing: Easing.out(Easing.cubic), useNativeDriver: true,
+      }).start();
+    });
+  }, [sel, liftAnims]);
+
+  /** Solved -> Next Level: advance the persistent level, then deal a
+   *  fresh puzzle at the new level's tier (more colours over time). */
+  const nextLevel = useCallback(async () => {
+    if (advancingRef.current || flightRef.current) return;
+    advancingRef.current = true;
+    playGameSound('boltsort', 'flip');
+    const level = await advance();
+    newPuzzle(Math.min(9, Math.floor((level - 1) / 3)));
+  }, [advance, newPuzzle]);
+
   const restart = () => {
+    if (flightRef.current) return;
     setPegs(initial); setSel(null); setMoves(0); setHistory([]); setWon(false);
     setMsg('Fresh start — same puzzle. You have got this!');
   };
 
   const undo = () => {
-    if (!history.length) return;
+    if (flightRef.current || !history.length) return;
     setPegs(history[history.length - 1]);
     setHistory(history.slice(0, -1));
     setMoves((m) => Math.max(0, m - 1));
@@ -236,34 +370,41 @@ export function BoltSortGame() {
     setMsg('Undone. Try another route.');
   };
 
-  const tapPeg = (i: number) => {
-    if (won) return;
-    if (sel === null) {
-      if (!pegs[i].length) { playGameSound('boltsort', 'error'); setMsg('That bolt is empty — pick one with nuts.'); return; }
-      if (isCompletePeg(pegs[i])) { playGameSound('boltsort', 'success'); setMsg('That bolt is finished and locked in.'); return; }
-      setSel(i); playGameSound('boltsort', 'tap');
-      return;
-    }
-    if (sel === i) { setSel(null); playGameSound('boltsort', 'tap'); return; }
-    const src = pegs[sel]; const dst = pegs[i];
-    const g = topGroup(src);
-    const space = NUT_CAP - dst.length;
-    const legal = space > 0 && (dst.length === 0 || dst[dst.length - 1] === g.color);
-    if (!legal) {
-      playGameSound('boltsort', 'error');
-      if (dst.length && !isCompletePeg(dst)) { setSel(i); setMsg('Nuts only stack on the same colour — switched bolts.'); }
-      else setMsg(space <= 0 ? 'That bolt is full.' : 'Nuts only stack on the same colour or a spare bolt.');
-      return;
-    }
-    const k = Math.min(g.count, space);
-    const next = pegs.map((p) => [...p]);
-    const nuts = next[sel].splice(next[sel].length - k, k);
-    next[i].push(...nuts);
-    const newMoves = moves + 1;
-    setHistory([...history, pegs]);
-    setPegs(next); setSel(null); setMoves(newMoves);
+  /* ---- geometry (shared by rendering, flight and drag) ---- */
+  const perRow = Math.ceil(pegs.length / 2);
+  const rows = [pegs.slice(0, perRow), pegs.slice(perRow)];
+  const rowGap = perRow >= 6 ? 6 : 9;
+  const nutW = clamp(Math.floor((avail.w - 16 - (perRow - 1) * rowGap) / perRow) - 8, 24, perRow <= 3 ? 72 : 58);
+  const nutH = clamp(Math.min(Math.floor((avail.h - 118) / (2 * NUT_CAP)), Math.floor(nutW * 0.6)), 20, 33);
+  const bayW = nutW + 8;
+  const bayH = nutH * NUT_CAP + 30; // headroom for the lift-off
+  const rowH = bayH + 4 + 18;
+  const pegCenter = useCallback((idx: number, posFromBottom: number) => {
+    const row = Math.floor(idx / perRow);
+    const col = idx % perRow;
+    const rowCount = row === 0 ? perRow : pegsRef.current.length - perRow;
+    const rowW = rowCount * bayW + (rowCount - 1) * rowGap;
+    // Coordinates are relative to the inner board view (inside the
+    // gradient's 8px padding), where the flight/drag overlays live.
+    const startX = (avail.w - 16 - rowW) / 2;
+    return {
+      x: startX + col * (bayW + rowGap) + bayW / 2,
+      y: row * (rowH + 8) + bayH - 8 - nutH * (posFromBottom + 0.5),
+    };
+  }, [perRow, bayW, rowGap, avail.w, rowH, bayH, nutH]);
 
-    const completedNow = isCompletePeg(next[i]) && !isCompletePeg(dst);
+  const commitMove = useCallback((f: BoltFlight) => {
+    const cur = pegsRef.current;
+    const next = cur.map((p) => [...p]);
+    const nuts = next[f.from].splice(next[f.from].length - f.count, f.count);
+    next[f.to].push(...nuts);
+    setHistory((h) => [...h, cur]);
+    setPegs(next);
+    setSel(null);
+    setFlight(null);
+    flightRef.current = false;
+    const newMoves = movesRef.current + 1;
+    setMoves(newMoves);
     if (isSolved(next)) {
       setWon(true);
       playGameSound('boltsort', 'win');
@@ -273,98 +414,273 @@ export function BoltSortGame() {
         const par = colors * 8;
         award(20 + colors * 6 + clamp(par - newMoves, 0, 20));
       }
-      setMsg(`Sorted in ${newMoves} moves! Tap New for the next puzzle.`);
-    } else if (completedNow) {
+      setMsg(`Sorted in ${newMoves} moves! Next Level for a harder board.`);
+    } else if (isCompletePeg(next[f.to])) {
+      // Coloured sparkle at the finished bolt, fired BEFORE the success
+      // sound so the central generic sparkle is throttled away — one
+      // burst, in the sorted colour, not a duplicate.
+      const def = NUT_COLORS[f.color];
+      const c = pegCenter(f.to, NUT_CAP - 1);
+      const bp = boardPageRef.current;
+      const bx = bp.x ? bp.x + c.x : (avail.width - avail.w) / 2 + 8 + c.x;
+      const by = bp.y ? bp.y + c.y : avail.height * 0.42;
+      burst('sparkle', {
+        x: clamp(bx / avail.width, 0.05, 0.95), y: clamp(by / avail.height, 0.05, 0.95),
+        colors: [def.body, def.light, '#FFF9E6'], count: 22, power: 0.8,
+      });
       playGameSound('boltsort', 'success');
       noteSolve();
-      if (!awardedColors.current.has(g.color)) { awardedColors.current.add(g.color); award(4); }
+      if (!awardedColors.current.has(f.color)) { awardedColors.current.add(f.color); award(4); }
       setMsg('One bolt finished! Keep going.');
     } else {
       playGameSound('boltsort', 'drop');
       setMsg(hasUsefulMove(next) ? '' : 'No useful moves left — Undo or Restart!');
     }
+  }, [award, celebrate, colors, noteSolve, pegCenter, avail.width, avail.height, avail.w]);
+
+  /** Validate, then fly the top group along one continuous eased arc
+   *  to the destination (native-driver progress; the board state only
+   *  commits when the nuts land). Returns whether the move was legal. */
+  const attemptMove = useCallback((
+    from: number, to: number, startOverride: { x: number; y: number } | null, viaDrag: boolean,
+  ): boolean => {
+    const cur = pegsRef.current;
+    const src = cur[from]; const dst = cur[to];
+    const g = topGroup(src);
+    const space = NUT_CAP - dst.length;
+    const legal = space > 0 && (dst.length === 0 || dst[dst.length - 1] === g.color);
+    if (!legal) {
+      playGameSound('boltsort', 'error');
+      if (!viaDrag && dst.length && !isCompletePeg(dst)) {
+        setSel(to); setMsg('Nuts only stack on the same colour — switched bolts.');
+      } else {
+        setSel(from);
+        setMsg(space <= 0 ? 'That bolt is full.' : 'Nuts only stack on the same colour or a spare bolt.');
+      }
+      return false;
+    }
+    const count = Math.min(g.count, space);
+    const f: BoltFlight = {
+      from, to, color: g.color, count,
+      fromLen: src.length, toLen: dst.length, startOverride,
+      liftBase: g.count - count,
+    };
+    flightRef.current = true;
+    dragReturnRef.current?.stop();
+    stopDragLoop();
+    setSel(null);
+    setDragFrom(null);
+    setFlight(f);
+    playGameSound('boltsort', 'move');
+    const a = pegCenter(from, src.length - 1);
+    const b = pegCenter(to, dst.length);
+    const dist = Math.hypot(b.x - a.x, b.y - a.y);
+    const duration = clamp(500 + dist * 0.45, 520, 740);
+    flightAnim.setValue(0);
+    const anim = Animated.timing(flightAnim, {
+      toValue: 1, duration, easing: Easing.linear, useNativeDriver: true,
+    });
+    flightAnimRef.current = anim;
+    anim.start(({ finished }) => { if (finished) commitMove(f); });
+    return true;
+  }, [commitMove, pegCenter, flightAnim, stopDragLoop]);
+
+  /** Glide a missed/illegal drop back onto its (still lifted) bolt
+   *  instead of snapping the nuts home. */
+  const returnDrag = useCallback((idx: number) => {
+    stopDragLoop();
+    const peg = pegsRef.current[idx];
+    const g = topGroup(peg);
+    const c = pegCenter(idx, Math.max(0, peg.length - g.count));
+    const anim = Animated.parallel([
+      Animated.timing(dragPos, {
+        toValue: { x: c.x, y: c.y - 15 }, duration: 270,
+        easing: Easing.out(Easing.cubic), useNativeDriver: true,
+      }),
+      Animated.timing(dragTilt, { toValue: 0, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+      Animated.timing(dragScale, { toValue: 1.07, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+      Animated.timing(dragSpread, { toValue: 1, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+    ]);
+    dragReturnRef.current = anim;
+    anim.start(({ finished }) => { if (finished) setDragFrom(null); });
+  }, [dragPos, dragScale, dragSpread, dragTilt, pegCenter, stopDragLoop]);
+
+  const cancelDragReturn = useCallback(() => {
+    if (dragReturnRef.current) {
+      dragReturnRef.current.stop();
+      dragReturnRef.current = null;
+      setDragFrom(null);
+    }
+  }, []);
+
+  const tapPeg = (i: number) => {
+    if (won || flightRef.current) return;
+    cancelDragReturn();
+    if (sel === null) {
+      if (!pegs[i].length) { playGameSound('boltsort', 'error'); setMsg('That bolt is empty — pick one with nuts.'); return; }
+      if (isCompletePeg(pegs[i])) { playGameSound('boltsort', 'success'); setMsg('That bolt is finished and locked in.'); return; }
+      setSel(i); playGameSound('boltsort', 'tap');
+      return;
+    }
+    if (sel === i) { setSel(null); playGameSound('boltsort', 'tap'); return; }
+    attemptMove(sel, i, null, false);
   };
 
+  /* Drag smoothing loop: exponential low-pass from the finger target to
+   * the on-screen mirror, frame-rate independent (tau ~38ms), so the
+   * group glides at display rate between coarse touch samples. Tilt
+   * follows smoothed horizontal velocity and relaxes when held still. */
+  const startDragLoop = useCallback(() => {
+    if (dragRafRef.current) return;
+    let last = 0;
+    const step = (now: number) => {
+      const dt = last ? clamp(now - last, 1, 50) : 16.7;
+      last = now;
+      const k = 1 - Math.exp(-dt / 38);
+      const m = dragMirror.current; const t = dragTarget.current;
+      m.x += (t.x - m.x) * k;
+      m.y += (t.y - m.y) * k;
+      t.vx *= Math.exp(-dt / 90);
+      const tiltTarget = clamp(t.vx * 0.016, -16, 16);
+      m.tilt += (tiltTarget - m.tilt) * (1 - Math.exp(-dt / 70));
+      dragPos.setValue({ x: m.x, y: m.y });
+      dragTilt.setValue(m.tilt);
+      dragRafRef.current = requestAnimationFrame(step);
+    };
+    dragRafRef.current = requestAnimationFrame(step);
+  }, [dragPos, dragTilt]);
+
+  /* Drag: press a bolt, slide the lifted group, release over a bolt.
+   * A plain tap (no slide) falls through to tapPeg. */
+  const pegResponder = (idx: number) => ({
+    onStartShouldSetResponder: () => !flightRef.current && !won,
+    onResponderGrant: (e: any) => {
+      cancelDragReturn();
+      grantRef.current = { idx, x0: e.nativeEvent.pageX, y0: e.nativeEvent.pageY, moved: false };
+      boardRef.current?.measure((_x, _y, _w, _h, px, py) => { boardPageRef.current = { x: px, y: py }; });
+    },
+    onResponderMove: (e: any) => {
+      const g = grantRef.current;
+      if (!g || g.idx !== idx) return;
+      const dx = e.nativeEvent.pageX - g.x0;
+      const dy = e.nativeEvent.pageY - g.y0;
+      if (!g.moved && Math.hypot(dx, dy) < 14) return;
+      const peg = pegsRef.current[idx];
+      if (!peg.length || isCompletePeg(peg)) return;
+      if (sel !== null && sel !== idx) return; // a tap-selection is active elsewhere
+      const x = e.nativeEvent.pageX - boardPageRef.current.x;
+      const y = e.nativeEvent.pageY - boardPageRef.current.y - nutH * 0.9;
+      const now = Date.now();
+      if (!g.moved) {
+        g.moved = true;
+        if (sel !== idx) setSel(idx);
+        // Start exactly under the finger: no fly-in from a stale spot.
+        dragMirror.current = { x, y, tilt: 0 };
+        dragTarget.current = { x, y, vx: 0, lastX: x, lastT: now };
+        dragPos.setValue({ x, y });
+        dragTilt.setValue(0);
+        dragSpread.setValue(0.82);
+        dragScale.setValue(1.02);
+        Animated.spring(dragScale, { toValue: 1.09, speed: 22, bounciness: 5, useNativeDriver: true }).start();
+        setDragFrom(idx);
+        startDragLoop();
+        return;
+      }
+      const t = dragTarget.current;
+      const dt = Math.max(1, now - t.lastT);
+      const instVx = ((x - t.lastX) / dt) * 1000;
+      t.vx = t.vx * 0.65 + instVx * 0.35;
+      t.x = x; t.y = y; t.lastX = x; t.lastT = now;
+    },
+    onResponderRelease: (e: any) => {
+      const g = grantRef.current;
+      grantRef.current = null;
+      if (!g || !g.moved) { tapPeg(idx); return; }
+      const dropX = e.nativeEvent.pageX - boardPageRef.current.x;
+      const dropY = e.nativeEvent.pageY - boardPageRef.current.y;
+      let best = -1; let bestDist = Infinity;
+      pegsRef.current.forEach((_, j) => {
+        const c = pegCenter(j, 1.5);
+        const d = Math.hypot(c.x - dropX, (c.y - dropY) * 0.7);
+        if (d < bestDist) { bestDist = d; best = j; }
+      });
+      // Fly from where the nuts are drawn, not the raw finger point.
+      const start = { x: dragMirror.current.x, y: dragMirror.current.y };
+      if (best >= 0 && best !== idx && bestDist < bayW * 1.15
+        && attemptMove(idx, best, start, true)) {
+        return; // legal: flight owns the nuts now
+      }
+      if (best === idx || bestDist >= bayW * 1.15) setSel(idx); // stay lifted
+      returnDrag(idx); // missed or illegal: glide home, still selected
+    },
+    onResponderTerminate: () => {
+      const g = grantRef.current;
+      grantRef.current = null;
+      if (g?.moved) returnDrag(idx);
+    },
+  });
+
   const sortedCount = pegs.filter(isCompletePeg).length;
-  const perRow = Math.ceil(pegs.length / 2);
-  const rows = [pegs.slice(0, perRow), pegs.slice(perRow)];
-  // Exact fit: bay = nutW + 10, rows sit inside 8px board padding, so
-  // perRow bays + gaps never exceed the board even at 7 per row (14 bolts).
-  const rowGap = perRow >= 6 ? 6 : 8;
-  const nutW = clamp(Math.floor((avail.w - 16 - (perRow - 1) * rowGap) / perRow) - 10, 26, perRow <= 3 ? 88 : 66);
-  // board container = 8*nutH + 92 (peg chrome, base plates, padding);
-  // also cap nut height near nut width so hex caps stay proportional
-  // when many bolts make nuts narrow.
-  const nutH = clamp(Math.min(Math.floor((avail.h - 92) / (2 * NUT_CAP)), Math.floor(nutW * 1.05)), 22, 42);
+  useEffect(() => { setTension(colors>1 && sortedCount===colors-1 ? 0.75 : 0); return () => setTension(0); }, [sortedCount, colors]);
 
   const renderPeg = (peg: number[], idx: number) => {
     const complete = isCompletePeg(peg);
     const selected = sel === idx;
     const g = topGroup(peg);
-    const slots = Array.from({ length: NUT_CAP }, (_, s) => peg[NUT_CAP - 1 - s]); // top slot first
-    const bayW = nutW + 10;
-    const bayH = nutH * NUT_CAP + 10;
-    const rodH = nutH * NUT_CAP - 2;
-    const threads = Math.max(4, Math.floor(rodH / 7));
+    const flyingFrom = flight && flight.from === idx ? flight.count : 0;
+    const draggingFrom = dragFrom === idx ? g.count : 0;
+    const liftAnim = liftAnims[idx] ?? liftAnims[0];
+    const hiddenTop = Math.max(flyingFrom, draggingFrom);
+    const slots = Array.from({ length: NUT_CAP }, (_, s) => peg[NUT_CAP - 1 - s]);
+    const rodH = nutH * NUT_CAP + 16;
     return (
-      <Pressable key={idx} onPress={() => tapPeg(idx)} style={{ width: bayW, alignItems: 'center' }}>
-        <LinearGradient
-          colors={complete
-            ? ['#8A6A10', '#5C4A08', '#3A2E05']
-            : selected
-              ? ['#14586B', '#0C4254', '#072F3B']
-              : ['#0A3D4B', '#072E3A', '#05222B']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.25, y: 1 }}
-          style={{
-            width: bayW, height: bayH, alignItems: 'center', justifyContent: 'flex-end',
-            borderRadius: 14, borderWidth: 2,
-            borderColor: complete ? C.gold : selected ? '#FFE082' : 'rgba(255,224,130,0.28)',
-            borderTopColor: complete || selected ? '#FFF3B0' : 'rgba(255,255,255,0.35)',
-            paddingBottom: 6,
-            shadowColor: selected || complete ? C.gold : '#000',
-            shadowOpacity: selected ? 0.75 : complete ? 0.55 : 0.35,
-            shadowRadius: selected ? 12 : 6,
-            shadowOffset: { width: 0, height: selected ? 0 : 3 }, elevation: selected ? 9 : 4,
-          }}
-        >
-          {/* recessed-bay shading + selected light beam (clipped) */}
-          <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 12, overflow: 'hidden' }}>
-            <LinearGradient
-              colors={['rgba(0,0,0,0.42)', 'rgba(0,0,0,0)', 'rgba(255,255,255,0.07)']}
-              locations={[0, 0.3, 1]}
-              style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}
-            />
-            {selected && (
-              <LinearGradient
-                colors={['rgba(255,224,130,0.5)', 'rgba(255,201,60,0.16)', 'rgba(255,201,60,0.02)']}
-                style={{ position: 'absolute', left: bayW * 0.14, right: bayW * 0.14, top: 0, bottom: 0 }}
-              />
-            )}
-            <View style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 3, backgroundColor: 'rgba(0,0,0,0.35)' }} />
-            <View style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 3, backgroundColor: 'rgba(255,255,255,0.10)' }} />
-          </View>
-
-          {/* threaded steel bolt: shaft, diagonal thread ridges, tip, washer */}
+      <View
+        key={idx}
+        accessibilityRole="button"
+        accessibilityLabel={`Bolt ${idx + 1}, ${peg.length} of ${NUT_CAP} nuts`}
+        style={{ width: bayW, alignItems: 'center' }}
+        {...pegResponder(idx)}
+      >
+        <View style={{
+          width: bayW, height: bayH, alignItems: 'center', justifyContent: 'flex-end',
+          borderRadius: 19, paddingBottom: 8,
+          backgroundColor: complete
+            ? 'rgba(255,201,60,0.13)'
+            : selected ? 'rgba(255,224,130,0.14)' : 'rgba(255,255,255,0.035)',
+          borderWidth: 1.5,
+          borderColor: complete ? 'rgba(255,201,60,0.8)' : selected ? '#FFE082' : 'rgba(255,255,255,0.09)',
+          shadowColor: selected || complete ? C.gold : '#000',
+          shadowOpacity: selected ? 0.55 : complete ? 0.4 : 0,
+          shadowRadius: selected ? 10 : 6,
+          shadowOffset: { width: 0, height: 0 }, elevation: selected ? 6 : 0,
+        }}>
+          <AnimatedLinearGradient
+            pointerEvents="none"
+            colors={['rgba(255,224,130,0.4)', 'rgba(255,201,60,0.05)']}
+            style={{
+              position: 'absolute', left: bayW * 0.2, right: bayW * 0.2,
+              top: 0, bottom: 0, borderRadius: 16, opacity: liftAnim,
+            }}
+          />
+          {/* slim threaded rod */}
           <View pointerEvents="none" style={{
-            position: 'absolute', bottom: 5, left: (bayW - 11) / 2, width: 11, height: rodH, zIndex: 1,
+            position: 'absolute', bottom: 6, left: (bayW - 6) / 2, width: 6, height: rodH, zIndex: 1,
           }}>
             <LinearGradient
-              colors={['#47626B', '#9FBEC7', '#F4FBFC', '#B9D2D9', '#3D565F']}
-              locations={[0, 0.3, 0.48, 0.72, 1]}
+              colors={['#47626B', '#C9DEE4', '#F4FBFC', '#8FB3BC', '#3D565F']}
+              locations={[0, 0.32, 0.5, 0.74, 1]}
               start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
-              style={{ position: 'absolute', left: 0, right: 0, top: 4, bottom: 0, borderRadius: 5 }}
+              style={{ position: 'absolute', left: 0, right: 0, top: 3, bottom: 0, borderRadius: 3 }}
             />
-            {Array.from({ length: threads }, (_, t) => (
+            {Array.from({ length: Math.floor(rodH / 8) }, (_, t) => (
               <View key={t} style={{
-                position: 'absolute', left: -1.5, top: 7 + t * 7, width: 14, height: 2.4, borderRadius: 2,
-                backgroundColor: 'rgba(38,66,74,0.55)', transform: [{ rotate: '-16deg' }],
+                position: 'absolute', left: -1, top: 6 + t * 8, width: 8, height: 1.6, borderRadius: 1,
+                backgroundColor: 'rgba(38,66,74,0.5)', transform: [{ rotate: '-18deg' }],
               }} />
             ))}
-            {/* chamfered tip */}
             <View style={{
-              position: 'absolute', top: -1, left: 1.5, width: 8, height: 8, borderRadius: 2,
-              backgroundColor: '#DCEBEE', borderWidth: 1, borderColor: '#7FA3AD',
-              transform: [{ rotate: '45deg' }],
+              position: 'absolute', top: 0, left: 0.5, width: 5, height: 5, borderRadius: 999,
+              backgroundColor: '#EAF4F6', borderWidth: 1, borderColor: '#7FA3AD',
             }} />
           </View>
           <LinearGradient
@@ -372,159 +688,191 @@ export function BoltSortGame() {
             colors={['#E8F4F6', '#8FB3BC', '#4E6A72']}
             start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }}
             style={{
-              position: 'absolute', bottom: 2, left: bayW / 2 - nutW * 0.34, width: nutW * 0.68, height: 9,
-              borderRadius: 999, borderWidth: 1, borderColor: 'rgba(6,50,58,0.5)', zIndex: 1,
+              position: 'absolute', bottom: 3, left: bayW / 2 - nutW * 0.27, width: nutW * 0.54, height: 7,
+              borderRadius: 999, borderWidth: 1, borderColor: 'rgba(6,50,58,0.45)', zIndex: 1,
             }}
           />
-
           {slots.map((color, s) => {
             const posFromBottom = NUT_CAP - 1 - s;
-            if (color === undefined) {
-              // ghost outline on the next landing slot only
-              const isNext = posFromBottom === peg.length && !complete;
+            if (color === undefined || posFromBottom >= peg.length - hiddenTop) {
+              const isNext = color === undefined && posFromBottom === peg.length && !complete;
               return (
                 <View key={s} style={{ height: nutH, width: nutW, alignItems: 'center', justifyContent: 'center', zIndex: 2 }}>
                   {isNext && (
                     <View style={{
-                      width: nutW * 0.82, height: nutH - 9, borderRadius: 7,
-                      borderWidth: 1.6, borderStyle: 'dashed',
-                      borderColor: selected ? 'rgba(255,224,130,0.0)' : 'rgba(255,255,255,0.34)',
-                      backgroundColor: 'rgba(255,255,255,0.05)',
-                      alignItems: 'center', justifyContent: 'center',
-                    }}>
-                      <View style={{ width: 5, height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.35)' }} />
-                    </View>
+                      width: nutW * 0.8, height: nutH - 8, borderRadius: 999,
+                      borderWidth: 1.4, borderStyle: 'dashed',
+                      borderColor: 'rgba(255,255,255,0.32)',
+                      backgroundColor: 'rgba(255,255,255,0.04)',
+                    }} />
                   )}
                 </View>
               );
             }
-            const lifted = selected && posFromBottom >= peg.length - g.count;
-            const def = NUT_COLORS[color];
-            const nutBodyH = nutH - 3;
-            const cap = nutBodyH; // hexagon point caps (rotated squares)
-            const hole = clamp(nutH - 9, 14, 25);
+            // Top group always carries the bolt's lift transform (value
+            // is 0 unless selected), so select/deselect/switch all ease.
+            const inTopGroup = posFromBottom >= peg.length - g.count;
+            const liftIndex = posFromBottom - (peg.length - g.count);
             return (
-              <View key={s} style={{
-                width: nutW, height: nutBodyH, marginTop: 3, zIndex: lifted ? 4 : 2,
-                transform: [{ translateY: lifted ? -9 : 0 }, { scale: lifted ? 1.06 : 1 }],
-                shadowColor: lifted ? C.gold : '#000',
-                shadowOpacity: lifted ? 0.85 : 0.42,
-                shadowRadius: lifted ? 10 : 4,
-                shadowOffset: { width: 0, height: lifted ? 5 : 3 }, elevation: lifted ? 10 : 5,
+              <Animated.View key={s} style={{
+                height: nutH, width: nutW, alignItems: 'center', justifyContent: 'center',
+                zIndex: inTopGroup && selected ? 4 : 2,
+                transform: inTopGroup ? [
+                  { translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [0, -(15 + liftIndex * 2)] }) },
+                  { scale: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.07] }) },
+                ] : [{ translateY: 0 }, { scale: 1 }],
+                shadowColor: inTopGroup && selected ? C.gold : '#000',
+                shadowOpacity: inTopGroup && selected ? 0.65 : 0.35,
+                shadowRadius: inTopGroup && selected ? 10 : 3,
+                shadowOffset: { width: 0, height: inTopGroup && selected ? 7 : 2 },
+                elevation: inTopGroup && selected ? 8 : 3,
               }}>
-                {/* hexagon point caps */}
-                <View style={{
-                  position: 'absolute', left: 0, top: 0, width: cap, height: cap, borderRadius: 3,
-                  backgroundColor: def.dark, borderWidth: 1.4,
-                  borderTopColor: def.edge, borderLeftColor: def.deep,
-                  borderRightColor: def.deep, borderBottomColor: def.deep,
-                  transform: [{ rotate: '45deg' }],
-                }} />
-                <View style={{
-                  position: 'absolute', right: 0, top: 0, width: cap, height: cap, borderRadius: 3,
-                  backgroundColor: def.deep, borderWidth: 1.4,
-                  borderTopColor: def.dark, borderRightColor: '#1A1A1A',
-                  borderLeftColor: def.deep, borderBottomColor: '#1A1A1A',
-                  transform: [{ rotate: '45deg' }],
-                }} />
-                {/* faceted enamel body */}
-                <LinearGradient
-                  colors={[def.dark, def.light, def.body, def.body, def.dark]}
-                  locations={[0, 0.26, 0.5, 0.78, 1]}
-                  start={{ x: 0, y: 0 }} end={{ x: 1, y: 0.35 }}
-                  style={{
-                    position: 'absolute', left: cap / 2 - 1, right: cap / 2 - 1, top: 0, bottom: 0,
-                    borderTopWidth: 2, borderTopColor: def.edge,
-                    borderBottomWidth: 3, borderBottomColor: def.deep,
-                    overflow: 'hidden',
-                  }}
-                >
-                  {/* facet seams */}
-                  <View style={{ position: 'absolute', left: '20%', top: 0, bottom: 0, width: 1.6, backgroundColor: 'rgba(0,0,0,0.20)' }} />
-                  <View style={{ position: 'absolute', left: '20%', top: 0, bottom: 0, width: 1, marginLeft: 1.6, backgroundColor: 'rgba(255,255,255,0.35)' }} />
-                  <View style={{ position: 'absolute', right: '20%', top: 0, bottom: 0, width: 1.6, backgroundColor: 'rgba(0,0,0,0.24)' }} />
-                  {/* glossy top sheen + bottom shade */}
-                  <View style={{
-                    position: 'absolute', left: '10%', top: 2, width: '38%', height: '30%', borderRadius: 999,
-                    backgroundColor: 'rgba(255,255,255,0.5)', transform: [{ rotate: '-7deg' }],
-                  }} />
-                  <LinearGradient
-                    colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.30)']}
-                    style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '42%' }}
-                  />
-                </LinearGradient>
-                {/* threaded centre hole with the colour glyph */}
-                <View style={{
-                  position: 'absolute', left: nutW / 2 - hole / 2, top: nutBodyH / 2 - hole / 2,
-                  width: hole, height: hole, borderRadius: 999,
-                  alignItems: 'center', justifyContent: 'center',
-                  shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 2,
-                  shadowOffset: { width: 0, height: 1 }, elevation: 3,
-                }}>
-                  <LinearGradient
-                    colors={['#F4FBFC', '#9FBEC7', '#47626B']}
-                    start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }}
-                    style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 999 }}
-                  />
-                  <View style={{
-                    width: hole * 0.74, height: hole * 0.74, borderRadius: 999,
-                    backgroundColor: def.deep, borderWidth: 1.4, borderColor: 'rgba(0,0,0,0.45)',
-                    alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-                  }}>
-                    <View style={{
-                      position: 'absolute', left: '8%', top: '4%', width: '52%', height: '34%',
-                      borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.35)',
-                    }} />
-                    <Text style={{
-                      fontFamily: FONT, fontSize: Math.max(8, hole * 0.44), color: '#FFF9E6',
-                      textShadowColor: 'rgba(0,0,0,0.6)', textShadowRadius: 2,
-                      textShadowOffset: { width: 0, height: 1 },
-                    }}>{def.glyph}</Text>
-                  </View>
-                </View>
-                {lifted && <Sparkle size={13} style={{ position: 'absolute', right: -3, top: -6 }} />}
-                {complete && s === 0 && <Sparkle size={15} style={{ position: 'absolute', right: -4, top: -8 }} />}
-                {complete && s === 0 && <Sparkle size={10} color="#FFFFFF" style={{ position: 'absolute', left: -3, top: 2 }} />}
-              </View>
+                <NutPiece color={color} w={nutW} h={nutH} />
+                {complete && s === 0 && <Sparkle size={14} style={{ position: 'absolute', right: -3, top: -7 }} />}
+                {inTopGroup && liftIndex === g.count - 1 && (
+                  <Animated.View pointerEvents="none" style={{ position: 'absolute', right: -2, top: -6, opacity: liftAnim }}>
+                    <Sparkle size={12} />
+                  </Animated.View>
+                )}
+              </Animated.View>
             );
           })}
-
-          {selected && (
-            <Text style={{
-              position: 'absolute', top: 1, fontFamily: FONT, fontSize: 13, color: C.gold, zIndex: 5,
-              textShadowColor: 'rgba(0,0,0,0.7)', textShadowRadius: 3, textShadowOffset: { width: 0, height: 1 },
-            }}>▼</Text>
-          )}
-        </LinearGradient>
-
-        {/* riveted base plate */}
-        <LinearGradient
-          colors={complete ? ['#FFE9A8', '#FFC93C', '#D99A06'] : ['#155E6E', '#0A4250', '#062A33']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.3, y: 1 }}
-          style={{
-            marginTop: 4, width: nutW + 6, height: 20, borderRadius: 8,
-            alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-            borderWidth: 1.5, borderColor: complete ? '#FFF3B0' : 'rgba(255,224,130,0.4)',
-            borderBottomColor: complete ? '#8A6A10' : 'rgba(0,0,0,0.55)',
-            shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 4,
-            shadowOffset: { width: 0, height: 2 }, elevation: 4,
-          }}
-        >
-          <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: 6, backgroundColor: 'rgba(255,255,255,0.22)' }} />
-          {nutW >= 38 && <Screw size={6} style={{ position: 'absolute', left: 3, top: 6 }} />}
-          {nutW >= 38 && <Screw size={6} style={{ position: 'absolute', right: 3, top: 6 }} />}
-          <Text numberOfLines={1} style={{
-            fontFamily: FONT, fontSize: nutW < 36 ? 9 : nutW < 48 ? 10.5 : 11.5,
-            letterSpacing: nutW < 40 ? 0 : 0.8,
-            color: complete ? C.ink : C.muted,
-            textShadowColor: complete ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.6)',
-            textShadowRadius: 1, textShadowOffset: { width: 0, height: 1 },
+          <Animated.View pointerEvents="none" style={{
+            position: 'absolute', top: 2, zIndex: 5,
+            opacity: dragFrom === idx ? 0 : liftAnim,
+            transform: [{ translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [-5, 0] }) }],
           }}>
-            {complete ? '✓ DONE' : peg.length === 0 ? 'SPARE' : `${peg.length}/${NUT_CAP}`}
+            <TriMark dir="down" size={13} color={C.gold} />
+          </Animated.View>
+        </View>
+        {/* slim base label */}
+        <View style={{
+          marginTop: 4, width: nutW + 2, height: 18, borderRadius: 999,
+          alignItems: 'center', justifyContent: 'center',
+          backgroundColor: complete ? C.gold : 'rgba(255,255,255,0.08)',
+          borderWidth: 1, borderColor: complete ? '#FFF3B0' : 'rgba(255,255,255,0.14)',
+        }}>
+          <Text numberOfLines={1} style={{
+            fontFamily: FONT, fontSize: nutW < 36 ? 8.5 : 10, letterSpacing: nutW < 40 ? 0 : 0.6,
+            color: complete ? C.ink : C.muted,
+          }}>
+            {complete ? 'DONE' : peg.length === 0 ? 'SPARE' : `${peg.length}/${NUT_CAP}`}
           </Text>
-        </LinearGradient>
-      </Pressable>
+        </View>
+      </View>
     );
+  };
+
+  /* Flying group: one continuous eased arc per nut (no piecewise
+   * lift/arc/drop joins where velocity used to hit zero and hitch, no
+   * 360-degree flip). The path is sampled into interpolation keyframes
+   * once; flightAnim then runs it on the native driver at display
+   * rate with zero React re-renders. Bottom nut leads by a small stagger;
+   * stack spacing eases from the drag spread to the rod spacing, and
+   * the landing squash peaks just before touchdown and is back to
+   * neutral exactly at commit, so the landed nuts don't pop. */
+  const renderFlight = () => {
+    if (!flight) return null;
+    const SAMPLES = 28;
+    return Array.from({ length: flight.count }, (_, i) => {
+      const srcPos = flight.fromLen - flight.count + i;
+      const dstPos = flight.toLen + i;
+      const start = flight.startOverride
+        ? { x: flight.startOverride.x, y: flight.startOverride.y - (flight.count - 1 - i) * nutH * 0.82 }
+        : (() => {
+            const c = pegCenter(flight.from, srcPos);
+            return { x: c.x, y: c.y - (15 + (flight.liftBase + i) * 2) };
+          })();
+      const dest = pegCenter(flight.to, dstPos);
+      const clearY = Math.min(
+        pegCenter(flight.from, NUT_CAP - 1).y, pegCenter(flight.to, NUT_CAP - 1).y,
+      ) - nutH * 1.15;
+      const arcH = clamp((start.y + dest.y) / 2 - clearY, 42, 170);
+      const dirSign = dest.x >= start.x ? 1 : -1;
+      const srcBaseY = pegCenter(flight.from, 0).y + nutH * 0.55;
+      const dstBaseY = pegCenter(flight.to, 0).y + nutH * 0.55;
+      const input: number[] = [];
+      const xs: number[] = []; const ys: number[] = [];
+      const rots: string[] = []; const sxs: number[] = []; const sys: number[] = [];
+      const shXs: number[] = []; const shYs: number[] = [];
+      const shOp: number[] = []; const shScale: number[] = [];
+      for (let k = 0; k <= SAMPLES; k++) {
+        const t = k / SAMPLES;
+        // Bottom nut leads; every nut reaches ti=1 exactly at t=1.
+        const ti = clamp(t * (1 + (flight.count - 1) * 0.055) - i * 0.055, 0, 1);
+        const e = easeInOutCubic(ti);
+        const air = Math.pow(Math.sin(Math.PI * ti), 1.5); // zero slope at both ends
+        const x = start.x + (dest.x - start.x) * e;
+        const y = start.y + (dest.y - start.y) * e - arcH * air;
+        const squash = ti > 0.9 ? Math.sin(((ti - 0.9) / 0.1) * Math.PI) : 0;
+        const liftScale = (flight.startOverride ? 1.09 : 1.07) + (1 - (flight.startOverride ? 1.09 : 1.07)) * e;
+        input.push(t);
+        xs.push(x - nutW / 2); ys.push(y - nutH / 2);
+        rots.push(`${dirSign * 13 * Math.sin(Math.PI * ti)}deg`);
+        sxs.push((liftScale + air * 0.07) * (1 + squash * 0.09));
+        sys.push((liftScale + air * 0.07) * (1 - squash * 0.13));
+        shXs.push(x - nutW * 0.36);
+        shYs.push(srcBaseY + (dstBaseY - srcBaseY) * e);
+        shOp.push(0.3 - air * 0.16);
+        shScale.push(1 - air * 0.3);
+      }
+      const interp = (outputRange: number[]) => flightAnim.interpolate({ inputRange: input, outputRange });
+      return (
+        <React.Fragment key={i}>
+          <Animated.View pointerEvents="none" style={{
+            position: 'absolute', left: 0, top: 0,
+            width: nutW * 0.72, height: 8, borderRadius: 999, zIndex: 18,
+            backgroundColor: '#000', opacity: interp(shOp),
+            transform: [
+              { translateX: interp(shXs) }, { translateY: interp(shYs) },
+              { scaleX: interp(shScale) },
+            ],
+          }} />
+          <Animated.View pointerEvents="none" style={{
+            position: 'absolute', left: 0, top: 0,
+            width: nutW, height: nutH, alignItems: 'center', justifyContent: 'center', zIndex: 20 + i,
+            transform: [
+              { translateX: interp(xs) }, { translateY: interp(ys) },
+              { rotate: flightAnim.interpolate({ inputRange: input, outputRange: rots }) },
+              { scaleX: interp(sxs) }, { scaleY: interp(sys) },
+            ],
+            shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 9,
+            shadowOffset: { width: 0, height: 9 }, elevation: 10,
+          }}>
+            <NutPiece color={flight.color} w={nutW} h={nutH} />
+          </Animated.View>
+        </React.Fragment>
+      );
+    });
+  };
+
+  const renderDrag = () => {
+    if (dragFrom === null) return null;
+    const peg = pegs[dragFrom];
+    if (!peg) return null;
+    const g = topGroup(peg);
+    const count = Math.min(g.count, NUT_CAP);
+    return Array.from({ length: count }, (_, i) => (
+      <Animated.View key={i} pointerEvents="none" style={{
+        position: 'absolute', left: 0, top: 0,
+        width: nutW, height: nutH, alignItems: 'center', justifyContent: 'center', zIndex: 22 + i,
+        transform: [
+          { translateX: Animated.add(dragPos.x, -nutW / 2) },
+          {
+            translateY: Animated.add(
+              Animated.add(dragPos.y, -nutH / 2),
+              Animated.multiply(dragSpread, -(count - 1 - i) * nutH),
+            ),
+          },
+          { rotate: dragTilt.interpolate({ inputRange: [-16, 16], outputRange: ['-16deg', '16deg'] }) },
+          { scale: dragScale },
+        ],
+        shadowColor: '#000', shadowOpacity: 0.55, shadowRadius: 10,
+        shadowOffset: { width: 0, height: 12 }, elevation: 12,
+      }}>
+        <NutPiece color={g.color} w={nutW} h={nutH} />
+      </Animated.View>
+    ));
   };
 
   return (
@@ -536,51 +884,50 @@ export function BoltSortGame() {
         <Pill label="COLOURS" value={colors} />
       </Row>
       <LinearGradient
-        colors={['#11707F', '#0A4A57', '#06323A']}
+        colors={['#0E5A6B', '#083C49', '#052A33']}
         start={{ x: 0, y: 0 }} end={{ x: 0.85, y: 1 }}
         style={{
-          width: avail.w, borderWidth: 2, borderColor: 'rgba(255,224,130,0.55)',
-          borderTopColor: 'rgba(255,243,176,0.9)', borderBottomColor: 'rgba(0,0,0,0.6)',
-          borderRadius: 22, padding: 8, overflow: 'hidden',
-          shadowColor: '#000', shadowOpacity: 0.45, shadowRadius: 12,
+          width: avail.w, borderWidth: 1.5, borderColor: 'rgba(255,224,130,0.4)',
+          borderTopColor: 'rgba(255,243,176,0.65)', borderBottomColor: 'rgba(0,0,0,0.5)',
+          borderRadius: 26, padding: 8, overflow: 'hidden',
+          shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 12,
           shadowOffset: { width: 0, height: 6 }, elevation: 8,
         }}
       >
-        {/* pegboard texture + sheen, behind the bays */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: 6, right: 6, top: 6, bottom: 6,
-          flexDirection: 'row', flexWrap: 'wrap', gap: 17, opacity: 0.5,
-        }}>
-          {Array.from({ length: 96 }, (_, i) => (
-            <View key={i} style={{
-              width: 5, height: 5, borderRadius: 999,
-              backgroundColor: 'rgba(0,0,0,0.22)',
-              borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.20)',
-            }} />
-          ))}
-        </View>
-        <Sheen opacity={0.13} />
-        <Screw size={8} style={{ position: 'absolute', left: 5, top: 5 }} />
-        <Screw size={8} style={{ position: 'absolute', right: 5, top: 5 }} />
-        <Screw size={8} style={{ position: 'absolute', left: 5, bottom: 5 }} />
-        <Screw size={8} style={{ position: 'absolute', right: 5, bottom: 5 }} />
-        <View style={{ gap: 8 }}>
-          {rows.map((row, r) => (
-            <View key={r} style={{ flexDirection: 'row', justifyContent: 'center', gap: rowGap }}>
-              {row.map((peg, j) => renderPeg(peg, r * perRow + j))}
-            </View>
-          ))}
+        <View
+          ref={boardRef} collapsable={false}
+          onLayout={() => boardRef.current?.measureInWindow((x, y) => { boardPageRef.current = { x, y }; })}
+        >
+          <BoardTexture radius={18} />
+          <Sheen opacity={0.1} />
+          <View style={{ gap: 8 }}>
+            {rows.map((row, r) => (
+              <View key={r} style={{ flexDirection: 'row', justifyContent: 'center', gap: rowGap }}>
+                {row.map((peg, j) => renderPeg(peg, r * perRow + j))}
+              </View>
+            ))}
+          </View>
+          {renderFlight()}
+          {renderDrag()}
+          <GlassShine radius={18} />
         </View>
       </LinearGradient>
       <View style={msgSlot}>
-        {won ? <Banner text={`★ Sorted in ${moves} moves!`} /> : msg ? <Text style={msgText}>{msg}</Text> : null}
+        {won ? <Banner text={`Sorted in ${moves} moves!`} /> : msg ? <Text style={msgText}>{msg}</Text> : null}
       </View>
       <Row>
-        <Btn small label="↩ Undo" onPress={undo} disabled={!history.length} />
+        <Btn small label="Undo" onPress={undo} disabled={!history.length} />
         <Btn small label="Restart" onPress={restart} />
-        <Btn small gold label="New puzzle" onPress={() => newPuzzle(tier)} />
+        {won ? (
+          <>
+            <Btn small label="New" onPress={() => newPuzzle(tier)} />
+            <Btn small gold label="Next Level" onPress={nextLevel} />
+          </>
+        ) : (
+          <Btn small gold label="New puzzle" onPress={() => newPuzzle(tier)} />
+        )}
       </Row>
-      <Text style={hintText}>Top nuts move together onto matching colours.</Text>
+      <Text style={hintText}>{'Top nuts lift together — tap a destination or drag them there.'}</Text>
       {splash}
     </View>
   );
@@ -1075,8 +1422,168 @@ async function loadHintTokens(): Promise<number> {
   } catch { return 0; }
 }
 
+/* ---- Pet Queens mark animations (native driver, transform/opacity) ----
+ * Marks used to pop in/out instantly and the conflict ring appeared
+ * with no motion. Now: pets drop in with a spring settle, X notes pop
+ * with a twist, a pet that starts clashing shakes once and its ring
+ * pulses while the clash lasts, removed pets shrink/fade out as a
+ * ghost, and on a win the queens bounce in a row stagger. */
+
+function QueensXMark({ cell }: { cell: number }) {
+  const enter = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(enter, { toValue: 1, speed: 26, bounciness: 9, useNativeDriver: true }).start();
+  }, [enter]);
+  return (
+    <Animated.View style={{
+      width: cell * 0.58, height: cell * 0.58, borderRadius: 999,
+      backgroundColor: 'rgba(255,252,245,0.38)', borderWidth: 1.4,
+      borderColor: 'rgba(74,46,63,0.20)',
+      alignItems: 'center', justifyContent: 'center',
+      shadowColor: '#4A2E3F', shadowOpacity: 0.25, shadowRadius: 3,
+      shadowOffset: { width: 0, height: 2 }, elevation: 2,
+      opacity: enter.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0, 1, 1] }),
+      transform: [
+        { scale: enter.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }) },
+        { rotate: enter.interpolate({ inputRange: [0, 1], outputRange: ['-28deg', '0deg'] }) },
+      ],
+    }}>
+      {[45, -45].map((deg) => (
+        <View key={deg} style={{
+          position: 'absolute', width: cell * 0.4, height: Math.max(3.5, cell * 0.095),
+          borderRadius: 999, backgroundColor: 'rgba(74,46,63,0.72)',
+          borderTopWidth: 1.2, borderTopColor: 'rgba(255,255,255,0.55)',
+          transform: [{ rotate: `${deg}deg` }],
+        }} />
+      ))}
+      <View style={{ width: cell * 0.09, height: cell * 0.09, borderRadius: 999, backgroundColor: 'rgba(255,252,245,0.9)' }} />
+    </Animated.View>
+  );
+}
+
+function QueensPetMark({ cell, reg, bad, hinted, won, row }: {
+  cell: number; reg: number; bad: boolean; hinted: boolean; won: boolean; row: number;
+}) {
+  const enter = useRef(new Animated.Value(0)).current;
+  const shake = useRef(new Animated.Value(0)).current;
+  const pulse = useRef(new Animated.Value(0)).current;
+  const bounce = useRef(new Animated.Value(0)).current;
+  const wasBad = useRef(false);
+
+  useEffect(() => {
+    Animated.spring(enter, { toValue: 1, speed: 20, bounciness: 8, useNativeDriver: true }).start();
+  }, [enter]);
+
+  // Shake once when a clash starts (including placing into a clash);
+  // the ring then pulses for as long as the clash lasts.
+  useEffect(() => {
+    if (bad && !wasBad.current) {
+      shake.setValue(0);
+      Animated.sequence([
+        Animated.delay(90),
+        Animated.timing(shake, { toValue: -1, duration: 42, useNativeDriver: true }),
+        Animated.timing(shake, { toValue: 1, duration: 62, useNativeDriver: true }),
+        Animated.timing(shake, { toValue: -0.55, duration: 52, useNativeDriver: true }),
+        Animated.timing(shake, { toValue: 0, duration: 58, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      ]).start();
+    }
+    wasBad.current = bad;
+    if (!bad) { pulse.setValue(0); return; }
+    const loop = Animated.loop(Animated.sequence([
+      Animated.timing(pulse, { toValue: 1, duration: 460, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.timing(pulse, { toValue: 0, duration: 460, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+    ]));
+    loop.start();
+    return () => loop.stop();
+  }, [bad, pulse, shake]);
+
+  useEffect(() => {
+    if (!won) { bounce.setValue(0); return; }
+    const anim = Animated.sequence([
+      Animated.delay(row * 70),
+      Animated.timing(bounce, { toValue: 1, duration: 190, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+      Animated.timing(bounce, { toValue: 0, duration: 260, easing: Easing.bounce, useNativeDriver: true }),
+    ]);
+    anim.start();
+    return () => anim.stop();
+  }, [won, row, bounce]);
+
+  const ringScale = pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.09] });
+  const ringOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.75, 1] });
+  return (
+    <Animated.View style={{
+      width: cell * 0.92, height: cell * 0.92,
+      opacity: enter.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }),
+      transform: [
+        { translateX: shake.interpolate({ inputRange: [-1, 1], outputRange: [-cell * 0.07, cell * 0.07] }) },
+        {
+          translateY: Animated.add(
+            enter.interpolate({ inputRange: [0, 1], outputRange: [-cell * 0.38, 0] }),
+            bounce.interpolate({ inputRange: [0, 1], outputRange: [0, -cell * 0.2] }),
+          ),
+        },
+        { scale: enter.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1] }) },
+      ],
+    }}>
+      {(bad || hinted) && (
+        <Animated.View style={{
+          position: 'absolute', left: -2, right: -2, top: -2, bottom: -2, borderRadius: 999,
+          borderWidth: 3, borderColor: bad ? C.red : C.gold,
+          backgroundColor: bad ? 'rgba(255,80,70,0.14)' : 'rgba(255,201,60,0.16)',
+          shadowColor: bad ? C.red : C.gold, shadowOpacity: 0.8, shadowRadius: 7,
+          shadowOffset: { width: 0, height: 0 }, elevation: 5,
+          opacity: bad ? ringOpacity : 1,
+          transform: [{ scale: bad ? ringScale : 1 }],
+        }} />
+      )}
+      <PetFace size={cell * 0.92} tinted={bad} variant={reg} />
+      {bad && (
+        <Animated.View style={{
+          position: 'absolute', right: -1, top: -1, width: Math.max(13, cell * 0.3), height: Math.max(13, cell * 0.3),
+          borderRadius: 999, backgroundColor: C.red, borderWidth: 1.6, borderColor: '#FFFFFF',
+          alignItems: 'center', justifyContent: 'center',
+          transform: [{ scale: ringScale }],
+        }}>
+          <Text style={{ fontFamily: FONT, fontSize: Math.max(9, cell * 0.2), color: '#FFFFFF' }}>!</Text>
+        </Animated.View>
+      )}
+      {hinted && !bad && (
+        <Sparkle size={cell * 0.3} style={{ position: 'absolute', left: -2, top: -2 }} />
+      )}
+      {won && <Sparkle size={cell * 0.34} color="#FFFFFF" style={{ position: 'absolute', right: 0, bottom: cell * 0.08 }} />}
+    </Animated.View>
+  );
+}
+
+/** A just-removed pet shrinking/fading out over its cell. */
+function QueensGhost({ cell, reg, onDone }: { cell: number; reg: number; onDone: () => void }) {
+  const exit = useRef(new Animated.Value(0)).current;
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  useEffect(() => {
+    const anim = Animated.timing(exit, {
+      toValue: 1, duration: 210, easing: Easing.in(Easing.quad), useNativeDriver: true,
+    });
+    anim.start(({ finished }) => { if (finished) doneRef.current(); });
+    return () => anim.stop();
+  }, [exit]);
+  return (
+    <Animated.View pointerEvents="none" style={{
+      position: 'absolute', left: cell * 0.04, top: cell * 0.04,
+      width: cell * 0.92, height: cell * 0.92,
+      opacity: exit.interpolate({ inputRange: [0, 1], outputRange: [0.95, 0] }),
+      transform: [
+        { translateY: exit.interpolate({ inputRange: [0, 1], outputRange: [0, cell * 0.16] }) },
+        { scale: exit.interpolate({ inputRange: [0, 1], outputRange: [1, 0.55] }) },
+      ],
+    }}>
+      <PetFace size={cell * 0.92} variant={reg} />
+    </Animated.View>
+  );
+}
+
 export function PetQueensGame() {
-  const { tier, award } = useLevel('petqueens');
+  const { tier, award, advance } = useLevel('petqueens');
   const { celebrate, splash } = useMotivation();
   const avail = useAvail(376);
 
@@ -1087,11 +1594,16 @@ export function PetQueensGame() {
   const [hintsUsed, setHintsUsed] = useState(0);
   const [mistakes, setMistakes] = useState(0);
   const [won, setWon] = useState(false);
-  const [msg, setMsg] = useState('Tap a square: ✕ note → pet → clear.');
+  const [msg, setMsg] = useState('Tap a square: X note, then pet, then clear.');
   const winAwarded = useRef(false);
+  const advancingRef = useRef(false);
   const touched = useRef(false);
   const [hintTokens, setHintTokens] = useState(0);
+  const [ghosts, setGhosts] = useState<{ cell: number; key: number }[]>([]);
+  const ghostKey = useRef(0);
   const hintBusyRef = useRef(false);
+  const boardFrameRef = useRef<View>(null);
+  const boardOriginRef = useRef({ x: 0, y: 0 });
 
   useEffect(() => {
     let alive = true;
@@ -1101,6 +1613,7 @@ export function PetQueensGame() {
 
   const n = puzzle.n;
   const petCount = cells.filter((v) => v === 2).length;
+  useEffect(() => { setTension(petCount===n-1 ? 0.75 : 0); return () => setTension(0); }, [petCount, n]);
   const conflicts = useMemo(() => queensConflicts(n, puzzle.regions, cells), [n, puzzle, cells]);
   const hintsLeft = Math.max(0, QUEENS_FREE_HINTS - hintsUsed);
 
@@ -1108,10 +1621,23 @@ export function PetQueensGame() {
     const p = genQueensPuzzle(queensSizeForTier(t));
     setPuzzle(p); setPuzzleTier(t);
     setCells(new Array(p.n * p.n).fill(0));
+    setGhosts([]);
     setHinted(new Set()); setHintsUsed(0); setMistakes(0); setWon(false);
-    setMsg('Tap a square: ✕ note → pet → clear.');
-    winAwarded.current = false; touched.current = false;
+    setMsg('Tap a square: X note, then pet, then clear.');
+    winAwarded.current = false; touched.current = false; advancingRef.current = false;
   }, []);
+
+  /** Solved -> Next Level: advance the persistent level, then deal a
+   *  fresh puzzle at the new level's tier (bigger board over time).
+   *  The win award may already have levelled up; advance() then tops up
+   *  to exactly one level total instead of adding a second. */
+  const nextLevel = useCallback(async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    playGameSound('petqueens', 'flip');
+    const level = await advance();
+    newPuzzle(tierForLevel(level));
+  }, [advance, newPuzzle]);
 
   useEffect(() => {
     if (tier !== puzzleTier && !touched.current && !won) newPuzzle(tier);
@@ -1141,14 +1667,45 @@ export function PetQueensGame() {
     return false;
   }, [n, puzzle, award, hintsUsed, mistakes]);
 
+  /** Tiny positioned burst at a cell. Fired before the success sound so
+   *  the central generic sparkle is throttled away (no duplicate); a
+   *  conflicting queen gets smoke instead — there is no error sound on
+   *  placement, only 'success', so this also stops a clash sparkling. */
+  const petFx = (i: number, kind: 'sparkle' | 'smoke') => {
+    const r = Math.floor(i / n); const c = i % n;
+    const approx = Math.min(avail.w, avail.h) - 8;
+    const o = boardOriginRef.current;
+    const left = o.x ? o.x : (avail.width - approx) / 2;
+    const top = o.y ? o.y : avail.height * 0.44 - approx / 2;
+    const palette = REGION_COLORS[puzzle.regions[i] % REGION_COLORS.length];
+    burst(kind, {
+      x: clamp((left + ((c + 0.5) / n) * approx) / avail.width, 0.05, 0.95),
+      y: clamp((top + ((r + 0.5) / n) * approx) / avail.height, 0.05, 0.95),
+      colors: kind === 'sparkle' ? [palette[1], palette[0], '#FFF9E6'] : undefined,
+      count: 10, power: 0.5,
+    });
+  };
+
   const tapCell = (i: number) => {
     if (won) return;
     touched.current = true;
     const next = [...cells];
     next[i] = (next[i] + 1) % 3; // empty -> X -> pet -> empty
+    if (cells[i] === 2 && next[i] === 0) {
+      const key = ++ghostKey.current;
+      setGhosts((g) => [...g.filter((x) => x.cell !== i), { cell: i, key }]);
+    }
     setCells(next);
-    playGameSound('petqueens', next[i] === 2 ? 'success' : 'tap');
-    if (next[i] === 2) checkWin(next, false);
+    if (next[i] === 2) {
+      const bad = queensConflicts(n, puzzle.regions, next);
+      const winning = next.filter((v) => v === 2).length === n && bad.size === 0;
+      // Winning placement is covered by the central win confetti.
+      if (!winning) petFx(i, bad.has(i) ? 'smoke' : 'sparkle');
+      playGameSound('petqueens', 'success');
+      checkWin(next, false);
+    } else {
+      playGameSound('petqueens', 'tap');
+    }
   };
 
   const hint = async () => {
@@ -1184,12 +1741,15 @@ export function PetQueensGame() {
     setHinted(new Set(hinted).add(cell));
     setHintsUsed(hintsUsed + 1);
     touched.current = true;
+    if (!(next.filter((v) => v === 2).length === n
+      && queensConflicts(n, puzzle.regions, next).size === 0)) petFx(cell, 'sparkle');
     playGameSound('petqueens', 'success');
     setMsg(`A queen belongs in row ${Math.floor(cell / n) + 1}.`);
     checkWin(next, false);
   };
 
   const clear = () => {
+    setGhosts(cells.flatMap((v, i) => (v === 2 ? [{ cell: i, key: ++ghostKey.current }] : [])));
     setCells(new Array(n * n).fill(0));
     setHinted(new Set()); setWon(false);
     setMsg('Board cleared. Fresh eyes!');
@@ -1210,24 +1770,29 @@ export function PetQueensGame() {
       <Row>
         <Pill label="PETS" value={`${petCount}/${n}`} />
         <Pill label="HINTS" value={hintsLeft} />
-        <Pill label="CHECKS ✕" value={mistakes} />
+        <Pill label="CHECKS" value={mistakes} />
       </Row>
       <LinearGradient
         colors={['#FFE9A8', '#D99A06', '#0A4A57', '#06323A']}
         locations={[0, 0.35, 0.75, 1]}
         start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
         style={{
-          width: board + 8, height: board + 8, padding: 4, borderRadius: 18,
+          width: board + 8, height: board + 8, padding: 4, borderRadius: 23,
           borderWidth: 2, borderColor: 'rgba(255,243,176,0.85)', borderBottomColor: 'rgba(0,0,0,0.6)',
           shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 14,
           shadowOffset: { width: 0, height: 7 }, elevation: 9,
         }}
       >
-        <View style={{
-          width: board, height: board, flexDirection: 'row', flexWrap: 'wrap',
-          borderRadius: 12, overflow: 'hidden', borderWidth: 2, borderColor: '#4A2E3F',
-          backgroundColor: '#4A2E3F',
-        }}>
+        <View
+          ref={boardFrameRef}
+          onLayout={() => boardFrameRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; })}
+          style={{
+            width: board, height: board, flexDirection: 'row', flexWrap: 'wrap',
+            borderRadius: 17, overflow: 'hidden', borderWidth: 2, borderColor: '#4A2E3F',
+            backgroundColor: '#4A2E3F',
+          }}
+        >
+          <BoardTexture radius={17} />
           {cells.map((v, i) => {
             const r = Math.floor(i / n); const c = i % n;
             const reg = puzzle.regions[i];
@@ -1301,56 +1866,23 @@ export function PetQueensGame() {
                   }} />
                 </LinearGradient>
 
-                {v === 1 && (
-                  <View style={{
-                    width: cell * 0.58, height: cell * 0.58, borderRadius: 999,
-                    backgroundColor: 'rgba(255,252,245,0.38)', borderWidth: 1.4,
-                    borderColor: 'rgba(74,46,63,0.20)',
-                    alignItems: 'center', justifyContent: 'center',
-                    shadowColor: '#4A2E3F', shadowOpacity: 0.25, shadowRadius: 3,
-                    shadowOffset: { width: 0, height: 2 }, elevation: 2,
-                  }}>
-                    {[45, -45].map((deg) => (
-                      <View key={deg} style={{
-                        position: 'absolute', width: cell * 0.4, height: Math.max(3.5, cell * 0.095),
-                        borderRadius: 999, backgroundColor: 'rgba(74,46,63,0.72)',
-                        borderTopWidth: 1.2, borderTopColor: 'rgba(255,255,255,0.55)',
-                        transform: [{ rotate: `${deg}deg` }],
-                      }} />
-                    ))}
-                    <View style={{ width: cell * 0.09, height: cell * 0.09, borderRadius: 999, backgroundColor: 'rgba(255,252,245,0.9)' }} />
-                  </View>
-                )}
+                {v === 1 && <QueensXMark cell={cell} />}
                 {v === 2 && (
-                  <View style={{ width: cell * 0.92, height: cell * 0.92 }}>
-                    {(bad || hinted.has(i)) && (
-                      <View style={{
-                        position: 'absolute', left: -2, right: -2, top: -2, bottom: -2, borderRadius: 999,
-                        borderWidth: 3, borderColor: bad ? C.red : C.gold,
-                        backgroundColor: bad ? 'rgba(255,80,70,0.14)' : 'rgba(255,201,60,0.16)',
-                        shadowColor: bad ? C.red : C.gold, shadowOpacity: 0.8, shadowRadius: 7,
-                        shadowOffset: { width: 0, height: 0 }, elevation: 5,
-                      }} />
-                    )}
-                    <PetFace size={cell * 0.92} tinted={bad} variant={reg} />
-                    {bad && (
-                      <View style={{
-                        position: 'absolute', right: -1, top: -1, width: Math.max(13, cell * 0.3), height: Math.max(13, cell * 0.3),
-                        borderRadius: 999, backgroundColor: C.red, borderWidth: 1.6, borderColor: '#FFFFFF',
-                        alignItems: 'center', justifyContent: 'center',
-                      }}>
-                        <Text style={{ fontFamily: FONT, fontSize: Math.max(9, cell * 0.2), color: '#FFFFFF' }}>!</Text>
-                      </View>
-                    )}
-                    {hinted.has(i) && !bad && (
-                      <Sparkle size={cell * 0.3} style={{ position: 'absolute', left: -2, top: -2 }} />
-                    )}
-                    {won && <Sparkle size={cell * 0.34} color="#FFFFFF" style={{ position: 'absolute', right: 0, bottom: cell * 0.08 }} />}
-                  </View>
+                  <QueensPetMark
+                    cell={cell} reg={reg} bad={bad}
+                    hinted={hinted.has(i)} won={won} row={r}
+                  />
                 )}
+                {ghosts.filter((g) => g.cell === i).map((g) => (
+                  <QueensGhost
+                    key={g.key} cell={cell} reg={reg}
+                    onDone={() => setGhosts((all) => all.filter((x) => x.key !== g.key))}
+                  />
+                ))}
               </Pressable>
             );
           })}
+          <GlassShine radius={17} />
         </View>
         {/* corner gems on the frame */}
         {[
@@ -1369,14 +1901,21 @@ export function PetQueensGame() {
         ))}
       </LinearGradient>
       <View style={msgSlot}>
-        {won ? <Banner text="★ Purrfect — all queens placed!" /> : <Text style={msgText}>{msg}</Text>}
+        {won ? <Banner text="Purrfect — all queens placed!" /> : <Text style={msgText}>{msg}</Text>}
       </View>
-      <Row>
-        <Btn small label={hintsLeft > 0 ? `Hint (${hintsLeft})` : `Hint·${hintTokens}`} onPress={hint} disabled={won} />
-        <Btn small gold label="Check" onPress={() => checkWin(cells, true)} disabled={won} />
-        <Btn small label="Clear" onPress={clear} />
-        <Btn small label="New" onPress={() => newPuzzle(tier)} />
-      </Row>
+      {won ? (
+        <Row>
+          <Btn gold label="Next Level" onPress={nextLevel} />
+          <Btn small label="New" onPress={() => newPuzzle(tier)} />
+        </Row>
+      ) : (
+        <Row>
+          <Btn small label={hintsLeft > 0 ? `Hint (${hintsLeft})` : `Hint·${hintTokens}`} onPress={hint} />
+          <Btn small gold label="Check" onPress={() => checkWin(cells, true)} />
+          <Btn small label="Clear" onPress={clear} />
+          <Btn small label="New" onPress={() => newPuzzle(tier)} />
+        </Row>
+      )}
       <Text style={hintText}>One pet per row, column & colour — never touching.</Text>
       {splash}
     </View>
@@ -1386,20 +1925,22 @@ export function PetQueensGame() {
 /* ================================================================== */
 /* 3. ARENA SNAKE — smooth arena snake vs AI rivals                    */
 /*                                                                     */
-/* Sim lives entirely in refs, stepped from requestAnimationFrame;   */
-/* React state is only a throttled (~30fps) frame counter + status,  */
-/* so rendering never drives the simulation. Segments/orbs are       */
-/* absolutely-positioned Views, culled to the camera viewport.        */
+/* Sim lives entirely in refs: fixed 120Hz timestep accumulated from */
+/* rAF timestamps (display rate never changes game speed), render     */
+/* interpolates prev->curr points + camera at display rate (<=60fps). */
+/* Touch uses pageX/pageY minus the measured board origin — never     */
+/* locationX/Y, which are relative to the deepest touched child      */
+/* (segment/orb) and made steering jump wildly on device (build 5).   */
 /* ================================================================== */
 
 type Pt = { x: number; y: number };
-type Orb = { x: number; y: number; r: number; value: number; color: string; light?: string };
+type Orb = { x: number; y: number; r: number; value: number; color: string; light?: string; born?: number };
 type ArenaSnake = {
   id: number; name: string; color: string; stripe: string;
   light: string; dark: string; belly: string;
   pts: Pt[]; angle: number; targetAngle: number;
   length: number; alive: boolean; respawnAt: number;
-  thinkAt: number; wander: number; boostUntil: number;
+  thinkAt: number; wander: number; boostUntil: number; bornAt: number;
 };
 
 const ARENA_R = 700;          // circular arena radius (world units)
@@ -1462,7 +2003,7 @@ function makeSnake(id: number, def: { name: string; color: string; stripe: strin
     id, name: def.name, color: def.color, stripe: def.stripe,
     light: def.light, dark: def.dark, belly: def.belly, pts,
     angle, targetAngle: angle, length, alive: true, respawnAt: 0,
-    thinkAt: Math.random() * 0.2, wander: angle, boostUntil: 0,
+    thinkAt: Math.random() * 0.2, wander: angle, boostUntil: 0, bornAt: -10,
   };
 }
 
@@ -1488,8 +2029,38 @@ function makeWorld(tier: number): ArenaWorld {
   return { time: 0, snakes, orbs, kills: 0, dropTimer: 0, milestone: 0 };
 }
 
+// arena-logic:start
+/**
+ * Pure steering/interpolation logic (extracted & unit-tested by
+ * tools/test_snake_logic.js — keep this block free of RN imports).
+ * joySteer: relative joystick vector -> heading. 10pt dead zone so a
+ * resting thumb doesn't spin the snake; pushing past 54pt also boosts,
+ * so boost works one-handed without a second finger on the button.
+ */
+export function joySteer(dx: number, dy: number): { angle: number; mag: number; boost: boolean } | null {
+  const mag = Math.hypot(dx, dy);
+  if (mag < 10) return null;
+  return { angle: Math.atan2(dy, dx), mag, boost: mag > 54 };
+}
+/** Shortest-path angle lerp (render interpolation of headings). */
+export function lerpAngle(a: number, b: number, t: number): number {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * Math.max(0, Math.min(1, t));
+}
+/** Render points between previous and current sim points. */
+export function interpArenaPts(prev: Pt[], curr: Pt[], alpha: number): Pt[] {
+  const a = Math.max(0, Math.min(1, alpha));
+  return curr.map((c, i) => {
+    const q = prev[Math.min(i, prev.length - 1)] ?? c;
+    return { x: q.x + (c.x - q.x) * a, y: q.y + (c.y - q.y) * a };
+  });
+}
+// arena-logic:end
+
 export function ArenaSnakeGame() {
-  const { tier, award } = useLevel('arenasnake');
+  const { tier, award, advance } = useLevel('arenasnake');
   const { noteSolve, splash } = useMotivation();
   const avail = useAvail(368);
   const board = Math.floor(avail.square);
@@ -1499,14 +2070,40 @@ export function ArenaSnakeGame() {
   const worldTierRef = useRef(tier);
   const tierRef = useRef(tier);
   tierRef.current = tier;
-  const [status, setStatus] = useState<'ready' | 'playing' | 'paused' | 'over'>('ready');
+  const [status, setStatus] = useState<'ready' | 'playing' | 'paused' | 'over' | 'won'>('ready');
   const statusRef = useRef(status);
   const [, setFrame] = useState(0);
   const [msg, setMsg] = useState('Drag to steer. Eat orbs, grow long, and don’t hit a rival!');
   const [best, setBest] = useState(0);
   const [boosting, setBoosting] = useState(false);
   const boostRef = useRef(false);
-  const joyRef = useRef<{ sx: number; sy: number; cx: number; cy: number } | null>(null);
+  const btnBoostRef = useRef(false); // BOOST button held
+  const joyBoostRef = useRef(false); // joystick pushed past boost radius
+  const syncBoost = useCallback(() => {
+    const on = btnBoostRef.current || joyBoostRef.current;
+    boostRef.current = on;
+    setBoosting((b) => (b === on ? b : on));
+  }, []);
+  const joyRef = useRef<{ id: string; sx: number; sy: number; cx: number; cy: number } | null>(null);
+  // Measured page-space board origin; touch = pageX/pageY - origin.
+  const boardViewRef = useRef<View>(null);
+  const boardOriginRef = useRef({ x: 0, y: 0 });
+  const measureBoard = useCallback(() => {
+    boardViewRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; });
+  }, []);
+  // Render interpolation: points/headings before this frame's sim steps.
+  const prevPtsRef = useRef<Record<number, Pt[]>>({});
+  const prevAngleRef = useRef<Record<number, number>>({});
+  const alphaRef = useRef(1);
+  // Smoothed camera (lerps toward the interpolated head; null = snap)
+  // and smoothed joystick knob, so neither tracks raw per-frame jitter.
+  const camRef = useRef<Pt | null>(null);
+  const knobRef = useRef<Pt | null>(null);
+  const renderBufRef = useRef<Record<number, Pt[]>>({});
+  // Level goal: reach this length to clear the level. Locked at reset.
+  const [goal, setGoal] = useState(() => 50 + tier * 3);
+  const goalRef = useRef(goal);
+  const goalClearedRef = useRef(false);
   const awardRef = useRef(award);
   awardRef.current = award;
   const deathAwarded = useRef(false);
@@ -1516,13 +2113,20 @@ export function ArenaSnakeGame() {
 
   const setStatusBoth = (s: typeof status) => { statusRef.current = s; setStatus(s); };
 
-  const reset = useCallback((play: boolean) => {
-    worldRef.current = makeWorld(tierRef.current);
-    worldTierRef.current = tierRef.current;
+  const reset = useCallback((play: boolean, tierOverride?: number) => {
+    const t = tierOverride ?? tierRef.current;
+    worldRef.current = makeWorld(t);
+    worldTierRef.current = t;
     deathAwarded.current = false;
+    goalClearedRef.current = false;
+    goalRef.current = 50 + t * 3;
+    setGoal(goalRef.current);
+    btnBoostRef.current = false; joyBoostRef.current = false;
     boostRef.current = false; setBoosting(false);
     joyRef.current = null;
-    setMsg('Drag to steer. Eat orbs, grow long, and don’t hit a rival!');
+    prevPtsRef.current = {}; prevAngleRef.current = {}; alphaRef.current = 1;
+    camRef.current = null; knobRef.current = null; renderBufRef.current = {};
+    setMsg(`Drag to steer · reach length ${goalRef.current} to clear the level!`);
     setStatusBoth(play ? 'playing' : 'ready');
     setFrame((f) => f + 1);
   }, []);
@@ -1535,15 +2139,37 @@ export function ArenaSnakeGame() {
 
   /* ---------------- simulation ---------------- */
 
+  /** Positioned burst at a world point (camera-relative). Fired before
+   *  the eat/success sound so the central generic burst is throttled
+   *  away — one small burst at the action, not a duplicate. burst()
+   *  itself throttles small kinds to ~1/650ms, so the sim can call this
+   *  on every eat without flooding the render loop. */
+  const arenaFx = useCallback((
+    p: Pt, kind: 'stars' | 'sparkle', colors: string[], count: number, power: number,
+  ) => {
+    const cam = camRef.current ?? p;
+    const b = boardRef.current;
+    const o = boardOriginRef.current;
+    const sc = b / VIEW_W;
+    const px = (o.x || (avail.width - b) / 2) + b / 2 + (p.x - cam.x) * sc;
+    const py = (o.y || avail.height * 0.44 - b / 2) + b / 2 + (p.y - cam.y) * sc;
+    burst(kind, {
+      x: clamp(px / avail.width, 0.04, 0.96), y: clamp(py / avail.height, 0.04, 0.96),
+      colors, count, power,
+    });
+  }, [avail.width, avail.height]);
+
   const killSnake = useCallback((w: ArenaWorld, s: ArenaSnake, killer: ArenaSnake | null) => {
     if (!s.alive) return;
     s.alive = false;
     // Body becomes a trail of rich orbs for whoever is nearby.
     for (let i = 0; i < s.pts.length; i += 2) {
-      w.orbs.push({ x: s.pts[i].x, y: s.pts[i].y, r: 7, value: 1.5, color: s.color, light: s.light });
+      w.orbs.push({ x: s.pts[i].x, y: s.pts[i].y, r: 7, value: 1.5, color: s.color, light: s.light, born: w.time });
     }
     if (w.orbs.length > 240) w.orbs.splice(0, w.orbs.length - 240);
     if (s.id === 0) {
+      btnBoostRef.current = false; joyBoostRef.current = false; boostRef.current = false; setBoosting(false);
+      joyRef.current = null; alphaRef.current = 1;
       const score = Math.floor(Math.max(0, s.length - 16) * 12) + w.kills * 60;
       setBest((b) => Math.max(b, score));
       if (!deathAwarded.current) {
@@ -1558,12 +2184,13 @@ export function ArenaSnakeGame() {
       if (killer && killer.id === 0) {
         w.kills++;
         awardRef.current(4);
+        arenaFx(s.pts[0], 'sparkle', [s.color, s.light, '#FFF9E6'], 20, 0.9);
         playGameSound('arenasnake', 'success');
         noteSolve();
-        setMsg(`★ ${s.name} crashed into you! Scoop up the orbs!`);
+        setMsg(`${s.name} crashed into you! Scoop up the orbs!`);
       }
     }
-  }, [noteSolve]);
+  }, [noteSolve, arenaFx]);
 
   const aiThink = useCallback((w: ArenaWorld, s: ArenaSnake) => {
     const head = s.pts[0];
@@ -1624,6 +2251,7 @@ export function ArenaSnakeGame() {
           const head = { x: Math.cos(a) * (ARENA_R - 190), y: Math.sin(a) * (ARENA_R - 190) };
           const fresh = makeSnake(s.id, s, head, a + Math.PI / 2, arenaAiRespawnLength(t));
           Object.assign(s, fresh);
+          s.bornAt = w.time; // visual scale-in; collision radius unchanged
         }
         continue;
       }
@@ -1641,13 +2269,13 @@ export function ArenaSnakeGame() {
           if (w.dropTimer <= 0) {
             w.dropTimer = 0.38;
             const tail = s.pts[s.pts.length - 1];
-            w.orbs.push({ x: tail.x, y: tail.y, r: 5.5, value: 0.8, color: PLAYER_DEF.color, light: PLAYER_DEF.light });
+            w.orbs.push({ x: tail.x, y: tail.y, r: 5.5, value: 0.8, color: PLAYER_DEF.color, light: PLAYER_DEF.light, born: w.time });
           }
         }
       }
       // Player 138+6/tier u/s; rivals get +2/tier on top (138 -> 210).
       const speed = (baseSpeed + (isPlayer ? 0 : t * 2)) * (boostingNow ? 1.72 : 1);
-      s.angle = angleTurn(s.angle, s.targetAngle, (isPlayer ? 4.4 : 3.5 + t * 0.06) * dt);
+      s.angle = angleTurn(s.angle, s.targetAngle, (isPlayer ? 5.6 : 3.5 + t * 0.06) * dt);
       const head = s.pts[0];
       head.x += Math.cos(s.angle) * speed * dt;
       head.y += Math.sin(s.angle) * speed * dt;
@@ -1678,18 +2306,33 @@ export function ArenaSnakeGame() {
           if (o.value < 1.2) { // ordinary orbs respawn; death/boost orbs are one-offs
             const p = randomArenaPoint(40);
             const [color, light] = pick(ORB_COLORS);
-            w.orbs.push({ ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light });
+            w.orbs.push({ ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light, born: w.time });
           }
           if (s.id === 0) {
+            const mile = Math.floor(s.length / 30);
+            if (mile > w.milestone) {
+              // Grew big: bigger gold/teal sparkle. Delayed past the
+              // 650ms small-burst throttle so a just-fired eat burst
+              // can't swallow it; head stays near board centre.
+              w.milestone = mile;
+              noteSolve();
+              setMsg(`Length ${Math.floor(s.length)}! The rivals are getting nervous...`);
+              setTimeout(() => {
+                if (statusRef.current === 'playing') {
+                  burst('sparkle', {
+                    x: 0.5, y: 0.44, colors: ['#FFC93C', '#4FF0DC', '#FFF9E6'],
+                    count: 24, power: 1,
+                  });
+                }
+              }, 700);
+            } else {
+              // Small stars in the orb's colour at the head (burst()
+              // throttles, so orb clusters don't flood the screen).
+              arenaFx(head, 'stars', [o.color, o.light ?? o.color], 10, 0.55);
+            }
             if (w.time - lastEatSound.current > 0.09) { // orb clusters shouldn't machine-gun the sound
               lastEatSound.current = w.time;
               playGameSound('arenasnake', 'eat');
-            }
-            const mile = Math.floor(s.length / 30);
-            if (mile > w.milestone) {
-              w.milestone = mile;
-              noteSolve();
-              setMsg(`Length ${Math.floor(s.length)}! The rivals are getting nervous…`);
             }
           }
         }
@@ -1723,24 +2366,105 @@ export function ArenaSnakeGame() {
         if (hit) { killSnake(w, s, o); break; }
       }
     }
-  }, [aiThink, killSnake, noteSolve]);
+
+    // Level goal reached: clear the level (Next Level / Keep Playing).
+    const player = w.snakes[0];
+    if (player.alive && !goalClearedRef.current && player.length >= goalRef.current) {
+      goalClearedRef.current = true;
+      btnBoostRef.current = false; joyBoostRef.current = false; boostRef.current = false; setBoosting(false);
+      joyRef.current = null; alphaRef.current = 1;
+      awardRef.current(25);
+      playGameSound('arenasnake', 'win');
+      noteSolve();
+      setMsg(`Length ${Math.floor(player.length)} — level cleared!`);
+      setStatusBoth('won');
+    }
+  }, [aiThink, killSnake, noteSolve, arenaFx]);
 
   useEffect(() => {
     if (status !== 'playing') return;
     let raf = 0;
     let last = 0;
     let lastRender = 0;
+    let acc = 0; // ms toward the next fixed sim step
+    const STEP_MS = 1000 / 120;
     const loop = (now: number) => {
       if (statusRef.current !== 'playing') return;
-      if (!last) { last = now; lastRender = now; }
-      const dt = Math.min(0.05, (now - last) / 1000);
+      if (!last) { last = now; lastRender = 0; }
+      const frameMs = Math.min(100, Math.max(0, now - last));
+      acc += frameMs; // clamp stalls, no spiral
       last = now;
-      if (dt > 0) step(dt);
-      if (now - lastRender >= 33) { // ~30fps render throttle
+      // Snapshot pre-step points/headings for render interpolation,
+      // into reused buffers (allocating fresh point arrays for every
+      // snake every frame was a GC-pause source of visible hitches).
+      for (const sn of worldRef.current.snakes) {
+        let buf = prevPtsRef.current[sn.id];
+        if (!buf) { buf = []; prevPtsRef.current[sn.id] = buf; }
+        buf.length = sn.pts.length;
+        for (let i = 0; i < sn.pts.length; i++) {
+          if (buf[i]) { buf[i].x = sn.pts[i].x; buf[i].y = sn.pts[i].y; }
+          else buf[i] = { x: sn.pts[i].x, y: sn.pts[i].y };
+        }
+        prevAngleRef.current[sn.id] = sn.angle;
+      }
+      let steps = 0;
+      while (acc >= STEP_MS && steps < 12 && statusRef.current === 'playing') {
+        step(STEP_MS / 1000);
+        acc -= STEP_MS;
+        steps++;
+      }
+      if (steps === 12 && acc >= STEP_MS) acc %= STEP_MS; // drop backlog, keep phase
+      // prev snapshot is `steps` steps behind curr; alpha lands the
+      // render exactly one step behind sim time, continuous across frames.
+      alphaRef.current = statusRef.current !== 'playing' ? 1
+        : steps === 0 ? 1 : ((steps - 1) + acc / STEP_MS) / steps;
+      // Camera smoothing: exponential lerp (tau ~65ms) toward the
+      // interpolated head, frame-rate independent. The world no longer
+      // inherits every head/frame-time jitter 1:1; the player sits a
+      // few px off centre while moving and settles exactly on centre.
+      // Snap on spawn/reset/death (camRef null) or a huge jump.
+      {
+        const wNow = worldRef.current;
+        const head = wNow.snakes[0]?.pts[0];
+        const prevHead = prevPtsRef.current[0]?.[0];
+        if (head) {
+          const a = alphaRef.current;
+          const tx = prevHead ? prevHead.x + (head.x - prevHead.x) * a : head.x;
+          const ty = prevHead ? prevHead.y + (head.y - prevHead.y) * a : head.y;
+          const cam = camRef.current;
+          if (!cam || Math.hypot(tx - cam.x, ty - cam.y) > 200) {
+            camRef.current = { x: tx, y: ty };
+          } else if (statusRef.current === 'playing') {
+            const k = 1 - Math.exp(-Math.max(1, frameMs) / 65);
+            cam.x += (tx - cam.x) * k;
+            cam.y += (ty - cam.y) * k;
+          }
+        }
+      }
+      // Joystick knob smoothing (tau ~40ms) toward the clamped finger
+      // offset, so the knob glides between touch samples.
+      {
+        const joy = joyRef.current;
+        if (joy) {
+          const dx = joy.cx - joy.sx; const dy = joy.cy - joy.sy;
+          const d = Math.hypot(dx, dy);
+          const cl = d > 34 ? 34 / d : 1;
+          const tx = joy.sx + dx * cl; const ty = joy.sy + dy * cl;
+          const knob = knobRef.current;
+          if (!knob) knobRef.current = { x: tx, y: ty };
+          else {
+            const k = 1 - Math.exp(-Math.max(1, frameMs) / 40);
+            knob.x += (tx - knob.x) * k;
+            knob.y += (ty - knob.y) * k;
+          }
+        } else knobRef.current = null;
+      }
+      if (now - lastRender >= 15) { // display-rate render, capped ~60fps
         lastRender = now;
         setFrame((f) => f + 1);
       }
       if (statusRef.current === 'playing') raf = requestAnimationFrame(loop);
+      else setFrame((f) => f + 1); // final frame (death/win) exactly on sim state
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
@@ -1748,42 +2472,85 @@ export function ArenaSnakeGame() {
 
   /* ---------------- input: drag joystick / tap to steer ---------------- */
 
-  const steerTo = useCallback((x: number, y: number) => {
-    const player = worldRef.current.snakes[0];
-    const c = boardRef.current / 2;
-    const dx = x - c; const dy = y - c;
-    if (Math.hypot(dx, dy) < 16) return;
-    player.targetAngle = Math.atan2(dy, dx);
-  }, []);
-
+  // Capture-phase responder (only while playing, so overlay buttons stay
+  // tappable): the board claims the touch before children/ancestors can
+  // steal it, and refuses termination. All coords are pageX/pageY minus
+  // the measured board origin. Steering is the relative vector from
+  // where the thumb landed (virtual joystick), so it works anywhere on
+  // the board and never depends on which segment/orb is under the finger.
   const pan = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => statusRef.current === 'playing',
+    onStartShouldSetPanResponderCapture: () => statusRef.current === 'playing',
     onMoveShouldSetPanResponder: () => statusRef.current === 'playing',
+    onMoveShouldSetPanResponderCapture: () => statusRef.current === 'playing',
+    onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: (e) => {
-      const { locationX, locationY } = e.nativeEvent;
-      joyRef.current = { sx: locationX, sy: locationY, cx: locationX, cy: locationY };
-      steerTo(locationX, locationY); // a plain tap steers toward the tap
+      measureBoard();
+      const o = boardOriginRef.current;
+      const x = e.nativeEvent.pageX - o.x;
+      const y = e.nativeEvent.pageY - o.y;
+      joyRef.current = { id: e.nativeEvent.identifier, sx: x, sy: y, cx: x, cy: y };
+      knobRef.current = { x, y }; // knob starts centred, then glides out
+      // A plain tap steers toward the tap (head is screen-centre).
+      const c = boardRef.current / 2;
+      if (Math.hypot(x - c, y - c) >= 24) {
+        worldRef.current.snakes[0].targetAngle = Math.atan2(y - c, x - c);
+      }
       setFrame((f) => f + 1);
     },
     onPanResponderMove: (e) => {
-      const { locationX, locationY } = e.nativeEvent;
       const joy = joyRef.current;
-      if (!joy) return;
-      joy.cx = locationX; joy.cy = locationY;
-      const dx = locationX - joy.sx; const dy = locationY - joy.sy;
-      if (Math.hypot(dx, dy) > 14) {
-        worldRef.current.snakes[0].targetAngle = Math.atan2(dy, dx);
+      if (!joy || e.nativeEvent.identifier !== joy.id) return;
+      const o = boardOriginRef.current;
+      joy.cx = e.nativeEvent.pageX - o.x;
+      joy.cy = e.nativeEvent.pageY - o.y;
+      const v = joySteer(joy.cx - joy.sx, joy.cy - joy.sy);
+      if (v) {
+        worldRef.current.snakes[0].targetAngle = v.angle;
+        if (joyBoostRef.current !== v.boost) { joyBoostRef.current = v.boost; syncBoost(); }
       }
     },
-    onPanResponderRelease: () => { joyRef.current = null; setFrame((f) => f + 1); },
-    onPanResponderTerminate: () => { joyRef.current = null; },
-  }), [steerTo]);
+    onPanResponderRelease: (e) => {
+      if (joyRef.current && e.nativeEvent.identifier !== joyRef.current.id) return;
+      joyRef.current = null; knobRef.current = null;
+      joyBoostRef.current = false; syncBoost();
+      setFrame((f) => f + 1);
+    },
+    onPanResponderTerminate: () => {
+      joyRef.current = null; knobRef.current = null;
+      joyBoostRef.current = false; syncBoost();
+    },
+  }), [measureBoard, syncBoost]);
+
+  const nextLevel = async () => {
+    const lvl = await advance(); // exactly one level (deduped vs win XP)
+    reset(true, tierForLevel(lvl));
+  };
+  const keepPlaying = () => setStatusBoth('playing'); // goal cleared; endless now
 
   /* ---------------- render ---------------- */
 
   const w = worldRef.current;
   const player = w.snakes[0];
-  const cam = player.pts[0] ?? { x: 0, y: 0 };
+  const alpha = alphaRef.current;
+  // Interpolated render points in reused buffers (same math as
+  // interpArenaPts, without per-frame array/point allocation).
+  const renderPts: Record<number, Pt[]> = {};
+  for (const sn of w.snakes) {
+    const prev = prevPtsRef.current[sn.id];
+    if (!prev || alpha >= 1) { renderPts[sn.id] = sn.pts; continue; }
+    let buf = renderBufRef.current[sn.id];
+    if (!buf) { buf = []; renderBufRef.current[sn.id] = buf; }
+    buf.length = sn.pts.length;
+    for (let i = 0; i < sn.pts.length; i++) {
+      const c = sn.pts[i];
+      const q = prev[Math.min(i, prev.length - 1)] ?? c;
+      if (buf[i]) { buf[i].x = q.x + (c.x - q.x) * alpha; buf[i].y = q.y + (c.y - q.y) * alpha; }
+      else buf[i] = { x: q.x + (c.x - q.x) * alpha, y: q.y + (c.y - q.y) * alpha };
+    }
+    renderPts[sn.id] = buf;
+  }
+  const cam = camRef.current ?? renderPts[0]?.[0] ?? player.pts[0] ?? { x: 0, y: 0 };
   const score = Math.floor(Math.max(0, player.length - 16) * 12) + w.kills * 60;
   const toX = (x: number) => (x - cam.x) * scale + board / 2;
   const toY = (y: number) => (y - cam.y) * scale + board / 2;
@@ -1840,26 +2607,23 @@ export function ArenaSnakeGame() {
   const playerBoosting = player.alive && boostRef.current && player.length > 15;
 
   const joy = joyRef.current;
-  const joyKnob = joy ? (() => {
-    const dx = joy.cx - joy.sx; const dy = joy.cy - joy.sy;
-    const d = Math.hypot(dx, dy);
-    const cl = d > 34 ? 34 / d : 1;
-    return { x: joy.sx + dx * cl, y: joy.sy + dy * cl };
-  })() : null;
+  const joyKnob = joy ? (knobRef.current ?? { x: joy.sx, y: joy.sy }) : null;
 
   return (
     <View style={wrap}>
       <LevelBar gameId="arenasnake" />
       <Row>
         <Pill label="SCORE" value={score} />
-        <Pill label="LENGTH" value={Math.floor(player.length)} />
+        <Pill label="LENGTH" value={`${Math.floor(player.length)}/${goal}`} />
         <Pill label="K.O.s" value={w.kills} />
       </Row>
 
       <View
+        ref={boardViewRef}
+        onLayout={measureBoard}
         {...pan.panHandlers}
         style={{
-          width: board, height: board, borderRadius: 22, overflow: 'hidden',
+          width: board, height: board, borderRadius: 27, overflow: 'hidden',
           backgroundColor: '#041E26', borderWidth: 2, borderColor: 'rgba(255,224,130,0.6)',
           borderTopColor: 'rgba(255,243,176,0.9)', borderBottomColor: 'rgba(0,0,0,0.65)',
           shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 14,
@@ -1924,10 +2688,7 @@ export function ArenaSnakeGame() {
               borderWidth: 1.6, borderColor: 'rgba(255,255,255,0.3)',
               alignItems: 'center', justifyContent: 'center',
             }}>
-              <Text style={{
-                fontFamily: FONT, fontSize: Math.max(18, 44 * scale), color: 'rgba(255,224,130,0.8)',
-                textShadowColor: 'rgba(0,0,0,0.45)', textShadowRadius: 4, textShadowOffset: { width: 0, height: 2 },
-              }}>★</Text>
+              <Icon name="star" size={Math.max(26, 58 * scale)} color="rgba(255,224,130,0.8)" />
             </View>
           </View>
         )}
@@ -1939,10 +2700,17 @@ export function ArenaSnakeGame() {
         {w.orbs.filter((o) => inView(o.x, o.y)).map((o, i) => {
           const d = Math.max(6, o.r * 2 * scale);
           const big = o.value > 1.2;
+          // New orbs (death trail, boost drops, respawns) pop in with
+          // an overshoot instead of appearing at full size.
+          const pop = o.born === undefined ? 1 : easeOutBack((w.time - o.born) / 0.22);
           return (
             <View key={i} pointerEvents="none" style={{
-              position: 'absolute', left: toX(o.x) - d, top: toY(o.y) - d, width: d * 2, height: d * 2,
+              position: 'absolute', left: 0, top: 0, width: d * 2, height: d * 2,
               alignItems: 'center', justifyContent: 'center',
+              transform: [
+                { translateX: toX(o.x) - d }, { translateY: toY(o.y) - d },
+                { scale: Math.max(0.01, pop) },
+              ],
             }}>
               <View style={{
                 position: 'absolute', width: d * (big ? 2.1 : 1.8), height: d * (big ? 2.1 : 1.8),
@@ -1963,10 +2731,6 @@ export function ArenaSnakeGame() {
                   position: 'absolute', left: '16%', top: '10%', width: '40%', height: '30%',
                   borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.95)', transform: [{ rotate: '-18deg' }],
                 }} />
-                <View style={{
-                  position: 'absolute', left: 0, right: 0, bottom: 0, height: '38%',
-                  backgroundColor: 'rgba(0,0,0,0.18)',
-                }} />
               </LinearGradient>
               {big && <Sparkle size={d * 0.85} color="#FFFFFF" style={{ position: 'absolute', right: d * 0.28, top: d * 0.24 }} />}
             </View>
@@ -1974,14 +2738,15 @@ export function ArenaSnakeGame() {
         })}
 
         {/* boost trail particles behind the player */}
-        {playerBoosting && player.pts.filter((_, i) => i >= 2 && i % 3 === 2 && i < 26).map((p, k) => {
+        {playerBoosting && (renderPts[0] ?? player.pts).filter((_, i) => i >= 2 && i % 3 === 2 && i < 26).map((p, k) => {
           const wob = Math.sin(w.time * 22 + k * 1.7) * 9;
           const px = toX(p.x) + Math.cos(player.angle + Math.PI / 2) * wob;
           const py = toY(p.y) + Math.sin(player.angle + Math.PI / 2) * wob;
           const d = Math.max(3, 11 - k * 1.1);
           return (
             <View key={k} pointerEvents="none" style={{
-              position: 'absolute', left: px - d / 2, top: py - d / 2, width: d, height: d,
+              position: 'absolute', left: 0, top: 0, width: d, height: d,
+              transform: [{ translateX: px - d / 2 }, { translateY: py - d / 2 }],
               borderRadius: 999, backgroundColor: k % 2 === 0 ? C.gold : PLAYER_DEF.stripe,
               opacity: 0.85 - k * 0.09,
               shadowColor: C.gold, shadowOpacity: 0.9, shadowRadius: 7,
@@ -1992,58 +2757,58 @@ export function ArenaSnakeGame() {
 
         {/* snakes, tail first so heads draw on top */}
         {w.snakes.filter((s) => s.alive).map((s) => {
-          const baseR = snakeRadius(s) * scale;
+          const pts = renderPts[s.id] ?? s.pts;
+          const rAngle = lerpAngle(prevAngleRef.current[s.id] ?? s.angle, s.angle, alpha);
+          const spawnScale = s.id === 0 ? 1 : Math.max(0.05, easeOutBack((w.time - s.bornAt) / 0.3));
+          const baseR = snakeRadius(s) * scale * spawnScale;
           const segs: React.ReactNode[] = [];
           // soft ground shadow under the body
-          for (let i = s.pts.length - 1; i >= 1; i -= 3) {
-            const p = s.pts[i];
+          for (let i = pts.length - 1; i >= 1; i -= 3) {
+            const p = pts[i];
             if (!inView(p.x, p.y)) continue;
-            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, s.pts.length));
+            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
             const d = baseR * 2 * taper;
             segs.push(
               <View key={`sh${i}`} pointerEvents="none" style={{
-                position: 'absolute', left: toX(p.x) - d / 2, top: toY(p.y) - d / 2 + baseR * 0.55,
+                position: 'absolute', left: 0, top: 0,
                 width: d, height: d * 0.82, borderRadius: 999, backgroundColor: 'rgba(3,22,28,0.30)',
+                transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 + baseR * 0.55 }],
               }} />,
             );
           }
-          for (let i = s.pts.length - 1; i >= 1; i--) {
-            const p = s.pts[i];
+          for (let i = pts.length - 1; i >= 1; i--) {
+            const p = pts[i];
             if (!inView(p.x, p.y)) continue;
-            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, s.pts.length));
+            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
             const d = baseR * 2 * taper;
             const fill = i % 4 === 0 ? s.stripe : i % 4 === 2 ? s.belly : s.color;
             segs.push(
               <View key={i} pointerEvents="none" style={{
-                position: 'absolute', left: toX(p.x) - d / 2, top: toY(p.y) - d / 2,
+                position: 'absolute', left: 0, top: 0,
+                transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 }],
                 width: d, height: d, borderRadius: 999, backgroundColor: fill,
                 borderWidth: 1, borderColor: s.dark,
                 borderTopWidth: Math.max(2, d * 0.16), borderTopColor: s.light,
                 borderBottomWidth: Math.max(2.4, d * 0.2), borderBottomColor: s.dark,
                 overflow: 'hidden',
               }}>
-                {i % 3 === 0 && (
+                {i % 4 === 0 && (
                   <View style={{
                     position: 'absolute', left: '14%', top: '8%', width: '42%', height: '28%',
                     borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-16deg' }],
                   }} />
                 )}
-                {i % 4 === 0 && (
-                  <View style={{
-                    position: 'absolute', left: '38%', top: '34%', width: '24%', height: '24%',
-                    borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.4)', transform: [{ rotate: '45deg' }],
-                  }} />
-                )}
               </View>,
             );
           }
-          const head = s.pts[0];
+          const head = pts[0];
           const hd = baseR * 2.2;
           const hx = toX(head.x); const hy = toY(head.y);
-          const fwd = { x: Math.cos(s.angle), y: Math.sin(s.angle) };
+          const fwd = { x: Math.cos(rAngle), y: Math.sin(rAngle) };
           const side = { x: -fwd.y, y: fwd.x };
-          const deg = (s.angle * 180) / Math.PI;
-          const tongueOut = Math.floor(w.time * 1.6 + s.id * 1.3) % 3 === 0;
+          const deg = (rAngle * 180) / Math.PI;
+          const tonguePhase = (w.time * 1.6 + s.id * 1.3) % 3;
+          const tongueScale = tonguePhase < 1 ? Math.sin(Math.PI * tonguePhase) : 0;
           const eye = (sign: number) => {
             const ex = hx + (fwd.x * 0.34 + side.x * 0.44 * sign) * hd * 0.5;
             const ey = hy + (fwd.y * 0.34 + side.y * 0.44 * sign) * hd * 0.5;
@@ -2094,11 +2859,12 @@ export function ArenaSnakeGame() {
                 }} />
               )}
               {/* forked tongue */}
-              {tongueOut && (
+              {tongueScale > 0.02 && (
                 <View pointerEvents="none" style={{
                   position: 'absolute',
                   left: hx + fwd.x * hd * 0.62 - hd * 0.3, top: hy + fwd.y * hd * 0.62 - 2,
-                  width: hd * 0.6, height: 4, transform: [{ rotate: `${deg}deg` }],
+                  width: hd * 0.6, height: 4,
+                  transform: [{ rotate: `${deg}deg` }, { scaleX: tongueScale }],
                 }}>
                   <View style={{ position: 'absolute', left: 0, top: 1, width: '68%', height: 2.6, borderRadius: 999, backgroundColor: '#FF4D6D' }} />
                   <View style={{ position: 'absolute', right: 0, top: -2.5, width: '36%', height: 2.2, borderRadius: 999, backgroundColor: '#FF4D6D', transform: [{ rotate: '-24deg' }] }} />
@@ -2149,13 +2915,13 @@ export function ArenaSnakeGame() {
               {eye(1)}{eye(-1)}
               {/* crest: gold star for the player, coat dots for rivals */}
               {s.id === 0 ? (
-                <Text style={{
+                <View pointerEvents="none" style={{
                   position: 'absolute',
-                  left: hx - fwd.x * hd * 0.42 - 11, top: hy - fwd.y * hd * 0.42 - 13,
-                  width: 22, textAlign: 'center', fontFamily: FONT, fontSize: 19, color: C.gold,
-                  textShadowColor: 'rgba(138,106,16,0.9)', textShadowRadius: 4,
-                  textShadowOffset: { width: 0, height: 1 },
-                }}>★</Text>
+                  left: hx - fwd.x * hd * 0.42 - 11, top: hy - fwd.y * hd * 0.42 - 11,
+                  width: 22, height: 22, alignItems: 'center', justifyContent: 'center',
+                }}>
+                  <Icon name="star" size={20} color={C.gold} />
+                </View>
               ) : [-1, 0, 1].map((k) => {
                 const cx = hx - fwd.x * hd * 0.4 + side.x * k * hd * 0.24;
                 const cy = hy - fwd.y * hd * 0.4 + side.y * k * hd * 0.24;
@@ -2236,15 +3002,16 @@ export function ArenaSnakeGame() {
             position: 'absolute', left: 13, top: 13, width: 28, height: 28, borderRadius: 999,
             borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)',
           }} />
-          <Text style={{
-            position: 'absolute', left: 0, right: 0, top: 20, textAlign: 'center',
-            fontFamily: FONT, fontSize: 11, color: 'rgba(255,224,130,0.75)',
-          }}>★</Text>
+          <View pointerEvents="none" style={{
+            position: 'absolute', left: 0, right: 0, top: 21, alignItems: 'center',
+          }}>
+            <Icon name="star" size={13} color="rgba(255,224,130,0.75)" />
+          </View>
           {w.snakes.filter((s) => s.alive).map((s) => (
             <View key={s.id} style={{
               position: 'absolute',
-              left: 29 + (s.pts[0].x / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
-              top: 29 + (s.pts[0].y / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
+              left: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).x / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
+              top: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).y / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
               width: s.id === 0 ? 9 : 6, height: s.id === 0 ? 9 : 6, borderRadius: 999,
               backgroundColor: s.id === 0 ? '#FFFFFF' : s.color,
               borderWidth: s.id === 0 ? 2 : 1, borderColor: s.id === 0 ? PLAYER_DEF.color : 'rgba(0,0,0,0.4)',
@@ -2269,7 +3036,7 @@ export function ArenaSnakeGame() {
               start={{ x: 0, y: 0 }} end={{ x: 0.85, y: 1 }}
               style={{
                 alignSelf: 'stretch', alignItems: 'center', gap: 13,
-                paddingVertical: 20, paddingHorizontal: 18, borderRadius: 22,
+                paddingVertical: 20, paddingHorizontal: 18, borderRadius: 27,
                 borderWidth: 2, borderColor: 'rgba(255,224,130,0.65)',
                 borderTopColor: 'rgba(255,243,176,0.95)', borderBottomColor: 'rgba(0,0,0,0.6)',
                 overflow: 'hidden',
@@ -2280,32 +3047,37 @@ export function ArenaSnakeGame() {
               <Sheen opacity={0.14} />
               <Sparkle size={17} style={{ position: 'absolute', left: 14, top: 12 }} />
               <Sparkle size={12} color="#FFFFFF" style={{ position: 'absolute', right: 16, top: 18 }} />
-              <Banner text={status === 'ready' ? '★ Arena Snake' : status === 'paused' ? 'Paused' : `Score ${score}`} />
+              <Banner text={status === 'ready' ? 'Arena Snake' : status === 'paused' ? 'Paused' : status === 'won' ? 'Level cleared!' : `Score ${score}`} />
               <Text style={{ fontFamily: FONT, color: C.cream, fontSize: 14, textAlign: 'center', paddingHorizontal: 8 }}>
                 {status === 'ready'
-                  ? `${w.snakes.length - 1} rival snakes are in the arena. Out-grow them all!`
+                  ? `${w.snakes.length - 1} rival snakes are in the arena. Reach length ${goal} to clear the level!`
                   : status === 'paused' ? 'Take a breather.' : msg}
               </Text>
-              {status === 'paused'
-                ? <Btn gold label="▶ Resume" onPress={() => setStatusBoth('playing')} />
-                : <Btn gold label={status === 'ready' ? '▶ Play' : '↻ Play again'} onPress={() => reset(true)} />}
+              {status === 'won' ? (
+                <>
+                  <Btn gold label="Next Level" onPress={nextLevel} />
+                  <Btn small label="Keep Playing" onPress={keepPlaying} />
+                </>
+              ) : status === 'paused'
+                ? <Btn gold label="Resume" onPress={() => setStatusBoth('playing')} />
+                : <Btn gold label={status === 'ready' ? 'Play' : 'Play again'} onPress={() => reset(true)} />}
             </LinearGradient>
           </LinearGradient>
         )}
       </View>
 
       <View style={msgSlot}>
-        {status === 'playing' || status === 'ready'
+        {status === 'playing' || status === 'ready' || status === 'won'
           ? <Text style={msgText}>{msg}</Text>
           : <Text style={msgText}>{status === 'paused' ? 'Paused' : `Best this session: ${Math.max(best, score)}`}</Text>}
       </View>
 
       <Row>
         <Pressable
-          onPressIn={() => { boostRef.current = true; setBoosting(true); }}
-          onPressOut={() => { boostRef.current = false; setBoosting(false); }}
+          onPressIn={() => { btnBoostRef.current = true; syncBoost(); }}
+          onPressOut={() => { btnBoostRef.current = false; syncBoost(); }}
           style={{
-            borderRadius: 16, overflow: 'hidden', borderWidth: 2,
+            borderRadius: 19, overflow: 'hidden', borderWidth: 2,
             borderColor: boosting ? '#FFF3B0' : 'rgba(255,224,130,0.5)',
             borderBottomColor: boosting ? '#8A6A10' : 'rgba(0,0,0,0.55)',
             shadowColor: boosting ? C.gold : '#000',
@@ -2319,19 +3091,23 @@ export function ArenaSnakeGame() {
             style={{ paddingVertical: 12, paddingHorizontal: 22 }}
           >
             <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '42%', backgroundColor: 'rgba(255,255,255,0.28)' }} />
-            <Text style={{
-              fontFamily: FONT, fontSize: 16, letterSpacing: 0.6,
-              color: boosting ? C.ink : C.cream,
-              textShadowColor: boosting ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.5)',
-              textShadowRadius: 2, textShadowOffset: { width: 0, height: 1 },
-            }}>≫ BOOST</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+              <TriMark dir="right" size={11} color={boosting ? C.ink : C.cream} />
+              <TriMark dir="right" size={11} color={boosting ? C.ink : C.cream} />
+              <Text style={{
+                fontFamily: FONT, fontSize: 16, letterSpacing: 0.6, marginLeft: 5,
+                color: boosting ? C.ink : C.cream,
+                textShadowColor: boosting ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.5)',
+                textShadowRadius: 2, textShadowOffset: { width: 0, height: 1 },
+              }}>BOOST</Text>
+            </View>
           </LinearGradient>
         </Pressable>
         {status === 'playing'
-          ? <Btn label="Pause" onPress={() => { boostRef.current = false; setBoosting(false); setStatusBoth('paused'); }} />
-          : <Btn label="↻ Restart" onPress={() => reset(true)} />}
+          ? <Btn label="Pause" onPress={() => { btnBoostRef.current = false; joyBoostRef.current = false; syncBoost(); joyRef.current = null; alphaRef.current = 1; setStatusBoth('paused'); }} />
+          : <Btn label="Restart" onPress={() => reset(true)} />}
       </Row>
-      <Text style={hintText}>Drag anywhere to steer · hold BOOST to speed up (costs length) · make rivals crash into you!</Text>
+      <Text style={hintText}>Drag anywhere to steer · push far or hold BOOST to speed up (costs length) · make rivals crash into you!</Text>
       {splash}
     </View>
   );

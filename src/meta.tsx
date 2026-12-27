@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2 } from './theme';
 import { loadJSON, saveJSON } from './ui';
 import { onXP, peekLevel } from './progress';
+import type { IconName } from './icons';
 
 /* Daily challenge: one featured game per day (deterministic), earn 40 XP
    in it today to complete. Completion builds daily streak. */
@@ -60,19 +61,19 @@ export const THEMES = [
 ];
 
 /* Achievements — real local badges only, no fake leaderboard. */
-export type Achievement = { id: string; icon: string; name: string; desc: string; test: (s: Stats) => boolean };
+export type Achievement = { id: string; icon: IconName; name: string; desc: string; test: (s: Stats) => boolean };
 export type Stats = { maxLevel: number; totalLevels: number; plays: number; streak: number; dailyDone: number; themes: number; noAds: boolean };
 export const ACHIEVEMENTS: Achievement[] = [
-  { id: 'first', icon: '', name: 'First Play', desc: 'Play any game', test: (s) => s.plays >= 1 },
-  { id: 'level5', icon: '⭐', name: 'Rising Star', desc: 'Reach Level 5 in any game', test: (s) => s.maxLevel >= 5 },
-  { id: 'level10', icon: '', name: 'Arcade Pro', desc: 'Reach Level 10 in any game', test: (s) => s.maxLevel >= 10 },
-  { id: 'level20', icon: '', name: 'Chest Master', desc: 'Reach Level 20 in any game', test: (s) => s.maxLevel >= 20 },
-  { id: 'explorer', icon: '', name: 'Explorer', desc: 'Earn levels in 5 different games', test: (s) => s.totalLevels >= 5 },
-  { id: 'daily1', icon: '', name: 'Daily Player', desc: 'Complete a daily challenge', test: (s) => s.dailyDone >= 1 },
-  { id: 'daily7', icon: '', name: 'On Fire', desc: 'Complete 7 daily challenges', test: (s) => s.dailyDone >= 7 },
-  { id: 'streak3', icon: '', name: 'Regular', desc: '3-day play streak', test: (s) => s.streak >= 3 },
-  { id: 'theme', icon: '', name: 'Stylist', desc: 'Unlock a theme by levelling up', test: (s) => s.themes >= 2 },
-  { id: 'noads', icon: '', name: 'Ad Free', desc: 'Remove Ads', test: (s) => s.noAds },
+  { id: 'first', icon: 'play', name: 'First Play', desc: 'Play any game', test: (s) => s.plays >= 1 },
+  { id: 'level5', icon: 'star', name: 'Rising Star', desc: 'Reach Level 5 in any game', test: (s) => s.maxLevel >= 5 },
+  { id: 'level10', icon: 'medal', name: 'Arcade Pro', desc: 'Reach Level 10 in any game', test: (s) => s.maxLevel >= 10 },
+  { id: 'level20', icon: 'trophy', name: 'Chest Master', desc: 'Reach Level 20 in any game', test: (s) => s.maxLevel >= 20 },
+  { id: 'explorer', icon: 'compass', name: 'Explorer', desc: 'Earn levels in 5 different games', test: (s) => s.totalLevels >= 5 },
+  { id: 'daily1', icon: 'calendar', name: 'Daily Player', desc: 'Complete a daily challenge', test: (s) => s.dailyDone >= 1 },
+  { id: 'daily7', icon: 'flame', name: 'On Fire', desc: 'Complete 7 daily challenges', test: (s) => s.dailyDone >= 7 },
+  { id: 'streak3', icon: 'flame', name: 'Regular', desc: '3-day play streak', test: (s) => s.streak >= 3 },
+  { id: 'theme', icon: 'palette', name: 'Stylist', desc: 'Unlock a theme by levelling up', test: (s) => s.themes >= 2 },
+  { id: 'noads', icon: 'crown', name: 'Ad Free', desc: 'Remove Ads', test: (s) => s.noAds },
 ];
 export async function computeStats(gameIds: string[], plays: number, streak: number, noAds: boolean): Promise<Stats> {
   const levels = await Promise.all(gameIds.map(async (id) => (await peekLevel(id)).level));
