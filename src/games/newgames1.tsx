@@ -279,7 +279,7 @@ export function BoltSortGame() {
   const advancingRef = useRef(false);
   const boardRef = useRef<View>(null);
   const boardPageRef = useRef({ x: 0, y: 0 });
-  const grantRef = useRef<{ idx: number; x0: number; y0: number; moved: boolean } | null>(null);
+  const grantRef = useRef<{ idx: number; x0: number; y0: number; ax: number; ay: number; moved: boolean } | null>(null);
   /* Animation values (all native-driver transform/opacity): one lift
    * value per bolt so deselect/switch animates down instead of
    * teleporting, one flight progress, and the drag position/tilt. */
@@ -357,12 +357,16 @@ export function BoltSortGame() {
 
   const restart = () => {
     if (flightRef.current) return;
+    dragReturnRef.current?.stop(); dragReturnRef.current = null;
+    stopDragLoop(); setDragFrom(null); grantRef.current = null;
     setPegs(initial); setSel(null); setMoves(0); setHistory([]); setWon(false);
     setMsg('Fresh start — same puzzle. You have got this!');
   };
 
   const undo = () => {
     if (flightRef.current || !history.length) return;
+    dragReturnRef.current?.stop(); dragReturnRef.current = null;
+    stopDragLoop(); setDragFrom(null); grantRef.current = null;
     setPegs(history[history.length - 1]);
     setHistory(history.slice(0, -1));
     setMoves((m) => Math.max(0, m - 1));
@@ -556,7 +560,17 @@ export function BoltSortGame() {
     onStartShouldSetResponder: () => !flightRef.current && !won,
     onResponderGrant: (e: any) => {
       cancelDragReturn();
-      grantRef.current = { idx, x0: e.nativeEvent.pageX, y0: e.nativeEvent.pageY, moved: false };
+      // Anchor = lifted bottom-nut centre in board coords. Dragging is
+      // anchor + finger delta, so it stays exact even if the measured
+      // board origin goes stale (e.g. the How banner pushes the board
+      // down without the inner view re-laying-out) — page-minus-origin
+      // used to offset the nuts by the shift.
+      const peg0 = pegsRef.current[idx];
+      const anchor = pegCenter(idx, Math.max(0, peg0.length - topGroup(peg0).count));
+      grantRef.current = {
+        idx, x0: e.nativeEvent.pageX, y0: e.nativeEvent.pageY,
+        ax: anchor.x, ay: anchor.y - 15, moved: false,
+      };
       boardRef.current?.measure((_x, _y, _w, _h, px, py) => { boardPageRef.current = { x: px, y: py }; });
     },
     onResponderMove: (e: any) => {
@@ -568,8 +582,8 @@ export function BoltSortGame() {
       const peg = pegsRef.current[idx];
       if (!peg.length || isCompletePeg(peg)) return;
       if (sel !== null && sel !== idx) return; // a tap-selection is active elsewhere
-      const x = e.nativeEvent.pageX - boardPageRef.current.x;
-      const y = e.nativeEvent.pageY - boardPageRef.current.y - nutH * 0.9;
+      const x = g.ax + dx;
+      const y = g.ay + dy;
       const now = Date.now();
       if (!g.moved) {
         g.moved = true;
@@ -596,8 +610,11 @@ export function BoltSortGame() {
       const g = grantRef.current;
       grantRef.current = null;
       if (!g || !g.moved) { tapPeg(idx); return; }
-      const dropX = e.nativeEvent.pageX - boardPageRef.current.x;
-      const dropY = e.nativeEvent.pageY - boardPageRef.current.y;
+      // Drop point = centre of the drawn group (bottom nut is at the
+      // mirror, the rest stack above it), in board coords.
+      const groupCount = topGroup(pegsRef.current[idx]).count;
+      const dropX = dragMirror.current.x;
+      const dropY = dragMirror.current.y - ((groupCount - 1) * nutH * 0.82) / 2;
       let best = -1; let bestDist = Infinity;
       pegsRef.current.forEach((_, j) => {
         const c = pegCenter(j, 1.5);
@@ -1687,7 +1704,7 @@ export function PetQueensGame() {
   };
 
   const tapCell = (i: number) => {
-    if (won) return;
+    if (won || hintBusyRef.current) return; // hint is placing a pet; don't race it
     touched.current = true;
     const next = [...cells];
     next[i] = (next[i] + 1) % 3; // empty -> X -> pet -> empty
@@ -1710,23 +1727,9 @@ export function PetQueensGame() {
 
   const hint = async () => {
     if (won || hintBusyRef.current) return;
-    if (hintsLeft <= 0) {
-      // Free hints exhausted: spend 1 hint token (fresh read, so a hub
-      // rewarded-ad claim is honoured), else point at the hub.
-      hintBusyRef.current = true;
-      const tokens = await loadHintTokens();
-      setHintTokens(tokens);
-      if (tokens <= 0) {
-        hintBusyRef.current = false;
-        playGameSound('petqueens', 'error');
-        setMsg('No free hints left — get hint tokens in the hub.');
-        return;
-      }
-      await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
-      setHintTokens(tokens - 1);
-      hintBusyRef.current = false;
-    }
-    // Reveal a correct pet, preferring a row that has no pet yet.
+    // Candidates first: spending a token and THEN discovering every
+    // solution pet is already placed (extra wrong pets on board) used
+    // to eat the token for no hint.
     const rowsWithPet = new Set<number>();
     cells.forEach((v, i) => { if (v === 2) rowsWithPet.add(Math.floor(i / n)); });
     const candidates = puzzle.solution
@@ -1734,18 +1737,39 @@ export function PetQueensGame() {
       .filter((i) => cells[i] !== 2)
       .sort((a, b) => Number(rowsWithPet.has(Math.floor(a / n))) - Number(rowsWithPet.has(Math.floor(b / n))));
     if (!candidates.length) { setMsg('All the right pets are already placed!'); return; }
-    const cell = pick(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 2))));
-    const next = [...cells];
-    next[cell] = 2;
-    setCells(next);
-    setHinted(new Set(hinted).add(cell));
-    setHintsUsed(hintsUsed + 1);
-    touched.current = true;
-    if (!(next.filter((v) => v === 2).length === n
-      && queensConflicts(n, puzzle.regions, next).size === 0)) petFx(cell, 'sparkle');
-    playGameSound('petqueens', 'success');
-    setMsg(`A queen belongs in row ${Math.floor(cell / n) + 1}.`);
-    checkWin(next, false);
+    // Busy for the whole hint (free ones too): a fast double-tap used
+    // to place two hints for one count, and taps during the async
+    // token read were overwritten by the stale board copy.
+    hintBusyRef.current = true;
+    try {
+      if (hintsLeft <= 0) {
+        // Free hints exhausted: spend 1 hint token (fresh read, so a hub
+        // rewarded-ad claim is honoured), else point at the hub.
+        const tokens = await loadHintTokens();
+        setHintTokens(tokens);
+        if (tokens <= 0) {
+          playGameSound('petqueens', 'error');
+          setMsg('No free hints left — get hint tokens in the hub.');
+          return;
+        }
+        await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
+        setHintTokens(tokens - 1);
+      }
+      const cell = pick(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 2))));
+      const next = [...cells];
+      next[cell] = 2;
+      setCells(next);
+      setHinted(new Set(hinted).add(cell));
+      setHintsUsed(hintsUsed + 1);
+      touched.current = true;
+      if (!(next.filter((v) => v === 2).length === n
+        && queensConflicts(n, puzzle.regions, next).size === 0)) petFx(cell, 'sparkle');
+      playGameSound('petqueens', 'success');
+      setMsg(`A queen belongs in row ${Math.floor(cell / n) + 1}.`);
+      checkWin(next, false);
+    } finally {
+      hintBusyRef.current = false;
+    }
   };
 
   const clear = () => {
@@ -1931,10 +1955,22 @@ export function PetQueensGame() {
 /* Touch uses pageX/pageY minus the measured board origin — never     */
 /* locationX/Y, which are relative to the deepest touched child      */
 /* (segment/orb) and made steering jump wildly on device (build 5).   */
+/* Build 6 root causes of "not working" on device: (1) the per-frame  */
+/* render tree was hundreds of shadowed/elevated gradient views       */
+/* (every segment/orb) re-laid-out via left/top at 60fps, so frames   */
+/* collapsed and steering felt dead; (2) a >=15ms render gate skipped */
+/* whole 60Hz frames on timestamp jitter (~30fps judder); (3) grid/   */
+/* tick/joystick art lacked pointerEvents="none" and a second finger  */
+/* could hijack/freeze the joystick identifier. Fixes: all art under  */
+/* one pointerEvents="none" layer, plain transform-only segment/orb   */
+/* views with stable orb keys, no per-frame shadows, render gate      */
+/* 11ms, steering from gestureState dx/dy (origin-independent) with   */
+/* the joystick touch looked up by identifier in touches[].           */
 /* ================================================================== */
 
 type Pt = { x: number; y: number };
-type Orb = { x: number; y: number; r: number; value: number; color: string; light?: string; born?: number };
+type Orb = { id: number; x: number; y: number; r: number; value: number; color: string; light?: string; born?: number };
+let orbSeq = 0; // stable React keys: index keys remounted every orb after one was eaten
 type ArenaSnake = {
   id: number; name: string; color: string; stripe: string;
   light: string; dark: string; belly: string;
@@ -2024,7 +2060,7 @@ function makeWorld(tier: number): ArenaWorld {
   const orbs: Orb[] = Array.from({ length: 110 + tier * 4 }, () => {
     const p = randomArenaPoint(40);
     const [color, light] = pick(ORB_COLORS);
-    return { ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light };
+    return { id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light };
   });
   return { time: 0, snakes, orbs, kills: 0, dropTimer: 0, milestone: 0 };
 }
@@ -2058,6 +2094,8 @@ export function interpArenaPts(prev: Pt[], curr: Pt[], alpha: number): Pt[] {
   });
 }
 // arena-logic:end
+
+const MemoLevelBar = React.memo(LevelBar);
 
 export function ArenaSnakeGame() {
   const { tier, award, advance } = useLevel('arenasnake');
@@ -2164,7 +2202,7 @@ export function ArenaSnakeGame() {
     s.alive = false;
     // Body becomes a trail of rich orbs for whoever is nearby.
     for (let i = 0; i < s.pts.length; i += 2) {
-      w.orbs.push({ x: s.pts[i].x, y: s.pts[i].y, r: 7, value: 1.5, color: s.color, light: s.light, born: w.time });
+      w.orbs.push({ id: ++orbSeq, x: s.pts[i].x, y: s.pts[i].y, r: 7, value: 1.5, color: s.color, light: s.light, born: w.time });
     }
     if (w.orbs.length > 240) w.orbs.splice(0, w.orbs.length - 240);
     if (s.id === 0) {
@@ -2269,7 +2307,7 @@ export function ArenaSnakeGame() {
           if (w.dropTimer <= 0) {
             w.dropTimer = 0.38;
             const tail = s.pts[s.pts.length - 1];
-            w.orbs.push({ x: tail.x, y: tail.y, r: 5.5, value: 0.8, color: PLAYER_DEF.color, light: PLAYER_DEF.light, born: w.time });
+            w.orbs.push({ id: ++orbSeq, x: tail.x, y: tail.y, r: 5.5, value: 0.8, color: PLAYER_DEF.color, light: PLAYER_DEF.light, born: w.time });
           }
         }
       }
@@ -2306,7 +2344,7 @@ export function ArenaSnakeGame() {
           if (o.value < 1.2) { // ordinary orbs respawn; death/boost orbs are one-offs
             const p = randomArenaPoint(40);
             const [color, light] = pick(ORB_COLORS);
-            w.orbs.push({ ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light, born: w.time });
+            w.orbs.push({ id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light, born: w.time });
           }
           if (s.id === 0) {
             const mile = Math.floor(s.length / 30);
@@ -2459,7 +2497,7 @@ export function ArenaSnakeGame() {
           }
         } else knobRef.current = null;
       }
-      if (now - lastRender >= 15) { // display-rate render, capped ~60fps
+      if (now - lastRender >= 11) { // ~60fps cap; 15ms skipped whole 60Hz frames on jitter
         lastRender = now;
         setFrame((f) => f + 1);
       }
@@ -2484,12 +2522,16 @@ export function ArenaSnakeGame() {
     onMoveShouldSetPanResponder: () => statusRef.current === 'playing',
     onMoveShouldSetPanResponderCapture: () => statusRef.current === 'playing',
     onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => true,
     onPanResponderGrant: (e) => {
+      // A second finger on the board must not reset the joystick
+      // origin mid-drag (it used to, jerking the heading).
+      if (joyRef.current) return;
       measureBoard();
       const o = boardOriginRef.current;
       const x = e.nativeEvent.pageX - o.x;
       const y = e.nativeEvent.pageY - o.y;
-      joyRef.current = { id: e.nativeEvent.identifier, sx: x, sy: y, cx: x, cy: y };
+      joyRef.current = { id: String(e.nativeEvent.identifier), sx: x, sy: y, cx: x, cy: y };
       knobRef.current = { x, y }; // knob starts centred, then glides out
       // A plain tap steers toward the tap (head is screen-centre).
       const c = boardRef.current / 2;
@@ -2498,20 +2540,50 @@ export function ArenaSnakeGame() {
       }
       setFrame((f) => f + 1);
     },
-    onPanResponderMove: (e) => {
+    onPanResponderMove: (e, g) => {
       const joy = joyRef.current;
-      if (!joy || e.nativeEvent.identifier !== joy.id) return;
-      const o = boardOriginRef.current;
-      joy.cx = e.nativeEvent.pageX - o.x;
-      joy.cy = e.nativeEvent.pageY - o.y;
-      const v = joySteer(joy.cx - joy.sx, joy.cy - joy.sy);
+      if (!joy) return;
+      // Steering vector comes from gestureState dx/dy (cumulative page
+      // delta since grant): exact even if the measured board origin is
+      // stale (layout shifted) and immune to which art is under the
+      // finger. The knob position still uses the joystick touch itself,
+      // looked up by identifier so a second finger can't hijack it
+      // (nativeEvent alone switches to the newest touch and the old
+      // identifier check then froze steering until release).
+      const touch = e.nativeEvent.touches?.find(
+        (t) => String(t.identifier) === joy.id,
+      );
+      if (touch) {
+        const o = boardOriginRef.current;
+        joy.cx = touch.pageX - o.x;
+        joy.cy = touch.pageY - o.y;
+      } else {
+        joy.cx = joy.sx + g.dx;
+        joy.cy = joy.sy + g.dy;
+      }
+      const v = joySteer(g.dx, g.dy);
       if (v) {
         worldRef.current.snakes[0].targetAngle = v.angle;
         if (joyBoostRef.current !== v.boost) { joyBoostRef.current = v.boost; syncBoost(); }
+      } else if (joyBoostRef.current) {
+        joyBoostRef.current = false; syncBoost();
       }
     },
-    onPanResponderRelease: (e) => {
-      if (joyRef.current && e.nativeEvent.identifier !== joyRef.current.id) return;
+    // One finger lifted while another remains: if it was the joystick
+    // finger, end steering cleanly instead of freezing on a stale boost.
+    onPanResponderEnd: (e) => {
+      const joy = joyRef.current;
+      if (!joy) return;
+      const ended = e.nativeEvent.changedTouches?.some(
+        (t) => String(t.identifier) === joy.id,
+      );
+      if (ended) {
+        joyRef.current = null; knobRef.current = null;
+        joyBoostRef.current = false; syncBoost();
+        setFrame((f) => f + 1);
+      }
+    },
+    onPanResponderRelease: () => {
       joyRef.current = null; knobRef.current = null;
       joyBoostRef.current = false; syncBoost();
       setFrame((f) => f + 1);
@@ -2561,22 +2633,22 @@ export function ArenaSnakeGame() {
   const g0 = Math.floor((cam.x - VIEW_W / 2) / 100) * 100;
   for (let gx = g0; gx < cam.x + VIEW_W / 2; gx += 100) {
     const major = ((gx % 300) + 300) % 300 === 0;
-    gridLines.push(<View key={`v${gx}`} style={{ position: 'absolute', left: toX(gx), top: 0, width: major ? 2 : 1.2, height: board, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)' }} />);
+    gridLines.push(<View key={`v${gx}`} style={{ position: 'absolute', left: 0, top: 0, width: major ? 2 : 1.2, height: board, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)', transform: [{ translateX: toX(gx) }] }} />);
   }
   const g1 = Math.floor((cam.y - VIEW_W / 2) / 100) * 100;
   for (let gy = g1; gy < cam.y + VIEW_W / 2; gy += 100) {
     const major = ((gy % 300) + 300) % 300 === 0;
-    gridLines.push(<View key={`h${gy}`} style={{ position: 'absolute', left: 0, top: toY(gy), width: board, height: major ? 2 : 1.2, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)' }} />);
+    gridLines.push(<View key={`h${gy}`} style={{ position: 'absolute', left: 0, top: 0, width: board, height: major ? 2 : 1.2, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)', transform: [{ translateY: toY(gy) }] }} />);
   }
   // dotted texture at grid intersections
   const gridDots: React.ReactNode[] = [];
-  for (let gx = g0; gx < cam.x + VIEW_W / 2; gx += 100) {
-    for (let gy = g1; gy < cam.y + VIEW_W / 2; gy += 100) {
+  for (let gx = Math.ceil((cam.x - VIEW_W / 2) / 200) * 200; gx < cam.x + VIEW_W / 2; gx += 200) {
+    for (let gy = Math.ceil((cam.y - VIEW_W / 2) / 200) * 200; gy < cam.y + VIEW_W / 2; gy += 200) {
       gridDots.push(
         <View key={`d${gx}-${gy}`} style={{
-          position: 'absolute', left: toX(gx) - 2.5, top: toY(gy) - 2.5, width: 5, height: 5,
+          position: 'absolute', left: -2.5, top: -2.5, width: 5, height: 5,
           borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.13)',
-          borderBottomWidth: 1, borderBottomColor: 'rgba(0,0,0,0.18)',
+          transform: [{ translateX: toX(gx) }, { translateY: toY(gy) }],
         }} />,
       );
     }
@@ -2597,10 +2669,9 @@ export function ArenaSnakeGame() {
     if (!inView(tx, ty)) continue;
     ticks.push(
       <View key={i} style={{
-        position: 'absolute', left: toX(tx) - 8, top: toY(ty) - 2.5, width: 16, height: 5,
+        position: 'absolute', left: -8, top: -2.5, width: 16, height: 5,
         borderRadius: 999, backgroundColor: i % 2 === 0 ? C.gold : '#FF6B57',
-        borderWidth: 0.8, borderColor: 'rgba(6,50,58,0.5)',
-        transform: [{ rotate: `${(a * 180) / Math.PI + 90}deg` }],
+        transform: [{ translateX: toX(tx) }, { translateY: toY(ty) }, { rotate: `${(a * 180) / Math.PI + 90}deg` }],
       }} />,
     );
   }
@@ -2611,7 +2682,7 @@ export function ArenaSnakeGame() {
 
   return (
     <View style={wrap}>
-      <LevelBar gameId="arenasnake" />
+      <MemoLevelBar gameId="arenasnake" />
       <Row>
         <Pill label="SCORE" value={score} />
         <Pill label="LENGTH" value={`${Math.floor(player.length)}/${goal}`} />
@@ -2620,6 +2691,7 @@ export function ArenaSnakeGame() {
 
       <View
         ref={boardViewRef}
+        collapsable={false}
         onLayout={measureBoard}
         {...pan.panHandlers}
         style={{
@@ -2630,6 +2702,11 @@ export function ArenaSnakeGame() {
           shadowOffset: { width: 0, height: 7 }, elevation: 9,
         }}
       >
+        {/* ALL art lives under one pointerEvents="none" layer: no
+            segment/orb/grid/joystick view can ever become the touch
+            target or steal the responder from the board. The status
+            overlay (Play/Resume buttons) stays outside this layer. */}
+        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}>
         <LinearGradient
           pointerEvents="none"
           colors={['#0B3D4D', '#062A33', '#03161C']}
@@ -2643,42 +2720,42 @@ export function ArenaSnakeGame() {
           locations={[0, 0.45, 0.8, 1]}
           start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
           style={{
-            position: 'absolute',
-            left: toX(-ARENA_R), top: toY(-ARENA_R),
+            position: 'absolute', left: 0, top: 0,
             width: ARENA_R * 2 * scale, height: ARENA_R * 2 * scale, borderRadius: ARENA_R * scale,
             borderWidth: 6, borderColor: C.gold,
-            shadowColor: C.gold, shadowOpacity: 0.55, shadowRadius: 16,
-            shadowOffset: { width: 0, height: 0 }, elevation: 6,
+            transform: [{ translateX: toX(-ARENA_R) }, { translateY: toY(-ARENA_R) }],
           }}
         />
         {[0.68, 0.4].map((f) => (
           <View key={f} pointerEvents="none" style={{
-            position: 'absolute',
-            left: toX(-ARENA_R * f), top: toY(-ARENA_R * f),
+            position: 'absolute', left: 0, top: 0,
             width: ARENA_R * 2 * f * scale, height: ARENA_R * 2 * f * scale,
             borderRadius: ARENA_R * f * scale,
             borderWidth: 2, borderColor: 'rgba(255,255,255,0.14)',
+            transform: [{ translateX: toX(-ARENA_R * f) }, { translateY: toY(-ARENA_R * f) }],
           }} />
         ))}
         {/* danger glow just inside the wall */}
         <View pointerEvents="none" style={{
-          position: 'absolute',
-          left: toX(-ARENA_R + 10), top: toY(-ARENA_R + 10),
+          position: 'absolute', left: 0, top: 0,
           width: (ARENA_R - 10) * 2 * scale, height: (ARENA_R - 10) * 2 * scale,
           borderRadius: (ARENA_R - 10) * scale,
           borderWidth: 9, borderColor: 'rgba(255,107,87,0.20)',
+          transform: [{ translateX: toX(-ARENA_R + 10) }, { translateY: toY(-ARENA_R + 10) }],
         }} />
         {pools.map((p, i) => (
           <View key={i} pointerEvents="none" style={{
-            position: 'absolute', left: toX(p.x - p.r), top: toY(p.y - p.r * 0.72),
+            position: 'absolute', left: 0, top: 0,
             width: p.r * 2 * scale, height: p.r * 1.44 * scale, borderRadius: 999,
-            backgroundColor: p.c, transform: [{ rotate: `${i * 37}deg` }],
+            backgroundColor: p.c,
+            transform: [{ translateX: toX(p.x - p.r) }, { translateY: toY(p.y - p.r * 0.72) }, { rotate: `${i * 37}deg` }],
           }} />
         ))}
         {/* centre medallion */}
         {inView(0, 0, 130) && (
           <View pointerEvents="none" style={{
-            position: 'absolute', left: toX(-64), top: toY(-64),
+            position: 'absolute', left: 0, top: 0,
+            transform: [{ translateX: toX(-64) }, { translateY: toY(-64) }],
             width: 128 * scale, height: 128 * scale, borderRadius: 999,
             borderWidth: 2.5, borderColor: 'rgba(255,224,130,0.55)',
             backgroundColor: 'rgba(6,50,58,0.28)', alignItems: 'center', justifyContent: 'center',
@@ -2696,43 +2773,28 @@ export function ArenaSnakeGame() {
         {gridDots}
         {ticks}
 
-        {/* glowing gem orbs */}
-        {w.orbs.filter((o) => inView(o.x, o.y)).map((o, i) => {
+        {/* glowing gem orbs: ONE plain transform-only view each.
+            Was halo + gradient + highlight + shadow + elevation per
+            orb (~25 in view) re-laid-out every frame — a main cause
+            of the frame collapse. Big (death-trail) orbs keep a
+            sparkle; ordinary orbs read via colour + pale rim. */}
+        {w.orbs.filter((o) => inView(o.x, o.y)).map((o) => {
           const d = Math.max(6, o.r * 2 * scale);
           const big = o.value > 1.2;
           // New orbs (death trail, boost drops, respawns) pop in with
           // an overshoot instead of appearing at full size.
           const pop = o.born === undefined ? 1 : easeOutBack((w.time - o.born) / 0.22);
           return (
-            <View key={i} pointerEvents="none" style={{
-              position: 'absolute', left: 0, top: 0, width: d * 2, height: d * 2,
-              alignItems: 'center', justifyContent: 'center',
+            <View key={o.id} pointerEvents="none" style={{
+              position: 'absolute', left: 0, top: 0, width: d, height: d,
+              borderRadius: 999, backgroundColor: o.color,
+              borderWidth: 1.6, borderColor: o.light ?? '#FFFFFF',
               transform: [
-                { translateX: toX(o.x) - d }, { translateY: toY(o.y) - d },
+                { translateX: toX(o.x) - d / 2 }, { translateY: toY(o.y) - d / 2 },
                 { scale: Math.max(0.01, pop) },
               ],
             }}>
-              <View style={{
-                position: 'absolute', width: d * (big ? 2.1 : 1.8), height: d * (big ? 2.1 : 1.8),
-                borderRadius: 999, backgroundColor: o.color, opacity: 0.22,
-              }} />
-              <LinearGradient
-                colors={['#FFFFFF', o.light ?? '#FFFFFF', o.color, o.color]}
-                locations={[0, 0.32, 0.72, 1]}
-                start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
-                style={{
-                  width: d, height: d, borderRadius: 999, overflow: 'hidden',
-                  borderWidth: 1.4, borderColor: 'rgba(255,255,255,0.9)',
-                  shadowColor: o.color, shadowOpacity: 0.9, shadowRadius: 6,
-                  shadowOffset: { width: 0, height: 0 }, elevation: 4,
-                }}
-              >
-                <View style={{
-                  position: 'absolute', left: '16%', top: '10%', width: '40%', height: '30%',
-                  borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.95)', transform: [{ rotate: '-18deg' }],
-                }} />
-              </LinearGradient>
-              {big && <Sparkle size={d * 0.85} color="#FFFFFF" style={{ position: 'absolute', right: d * 0.28, top: d * 0.24 }} />}
+              {big && <Sparkle size={d * 0.7} color="#FFFFFF" style={{ position: 'absolute', right: -d * 0.18, top: -d * 0.18 }} />}
             </View>
           );
         })}
@@ -2749,8 +2811,6 @@ export function ArenaSnakeGame() {
               transform: [{ translateX: px - d / 2 }, { translateY: py - d / 2 }],
               borderRadius: 999, backgroundColor: k % 2 === 0 ? C.gold : PLAYER_DEF.stripe,
               opacity: 0.85 - k * 0.09,
-              shadowColor: C.gold, shadowOpacity: 0.9, shadowRadius: 7,
-              shadowOffset: { width: 0, height: 0 }, elevation: 4,
             }} />
           );
         })}
@@ -2782,23 +2842,16 @@ export function ArenaSnakeGame() {
             const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
             const d = baseR * 2 * taper;
             const fill = i % 4 === 0 ? s.stripe : i % 4 === 2 ? s.belly : s.color;
+            // Plain transform-only circle: per-segment multi-border +
+            // highlight child views were the other half of the frame
+            // collapse. Stripe/belly pattern + dark rim keep the read.
             segs.push(
               <View key={i} pointerEvents="none" style={{
                 position: 'absolute', left: 0, top: 0,
                 transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 }],
                 width: d, height: d, borderRadius: 999, backgroundColor: fill,
                 borderWidth: 1, borderColor: s.dark,
-                borderTopWidth: Math.max(2, d * 0.16), borderTopColor: s.light,
-                borderBottomWidth: Math.max(2.4, d * 0.2), borderBottomColor: s.dark,
-                overflow: 'hidden',
-              }}>
-                {i % 4 === 0 && (
-                  <View style={{
-                    position: 'absolute', left: '14%', top: '8%', width: '42%', height: '28%',
-                    borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-16deg' }],
-                  }} />
-                )}
-              </View>,
+              }} />,
             );
           }
           const head = pts[0];
@@ -2818,8 +2871,6 @@ export function ArenaSnakeGame() {
                 position: 'absolute', left: ex - ed / 2, top: ey - ed / 2, width: ed, height: ed,
                 borderRadius: 999, backgroundColor: '#FFFFFF', borderWidth: 1.4, borderColor: s.dark,
                 alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-                shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 2,
-                shadowOffset: { width: 0, height: 1 }, elevation: 3,
               }}>
                 <View style={{
                   width: ed * 0.52, height: ed * 0.62, borderRadius: 999, backgroundColor: '#1E1218',
@@ -2881,9 +2932,6 @@ export function ArenaSnakeGame() {
                   position: 'absolute', left: hx - hd / 2, top: hy - hd / 2, width: hd, height: hd,
                   borderRadius: 999, overflow: 'hidden',
                   borderWidth: 2.5, borderColor: s.id === 0 ? '#FFFFFF' : s.dark,
-                  shadowColor: s.id === 0 ? PLAYER_DEF.color : '#000',
-                  shadowOpacity: s.id === 0 ? 0.8 : 0.4, shadowRadius: s.id === 0 ? 10 : 5,
-                  shadowOffset: { width: 0, height: 3 }, elevation: 6,
                 }}
               >
                 <View style={{
@@ -2935,7 +2983,8 @@ export function ArenaSnakeGame() {
               })}
               {s.id !== 0 && inView(head.x, head.y) && (
                 <View pointerEvents="none" style={{
-                  position: 'absolute', left: hx - 46, top: hy - hd / 2 - 24, width: 92,
+                  position: 'absolute', left: 0, top: 0, width: 92,
+                  transform: [{ translateX: hx - 46 }, { translateY: hy - hd / 2 - 24 }],
                   flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4,
                   paddingVertical: 2, borderRadius: 999,
                   backgroundColor: 'rgba(4,30,38,0.62)', borderWidth: 1.2, borderColor: s.color,
@@ -2961,7 +3010,8 @@ export function ArenaSnakeGame() {
         {joy && joyKnob && (
           <>
             <View style={{
-              position: 'absolute', left: joy.sx - 38, top: joy.sy - 38, width: 76, height: 76,
+              position: 'absolute', left: 0, top: 0, width: 76, height: 76,
+              transform: [{ translateX: joy.sx - 38 }, { translateY: joy.sy - 38 }],
               borderRadius: 999, borderWidth: 2, borderColor: 'rgba(255,224,130,0.65)',
               backgroundColor: 'rgba(6,50,58,0.35)',
               alignItems: 'center', justifyContent: 'center',
@@ -2975,10 +3025,9 @@ export function ArenaSnakeGame() {
               colors={['#FFE9A8', '#FFC93C', '#D99A06']}
               start={{ x: 0.2, y: 0 }} end={{ x: 0.8, y: 1 }}
               style={{
-                position: 'absolute', left: joyKnob.x - 18, top: joyKnob.y - 18, width: 36, height: 36,
+                position: 'absolute', left: 0, top: 0, width: 36, height: 36,
                 borderRadius: 999, borderWidth: 2, borderColor: '#FFF3B0', overflow: 'hidden',
-                shadowColor: C.gold, shadowOpacity: 0.8, shadowRadius: 8,
-                shadowOffset: { width: 0, height: 2 }, elevation: 6,
+                transform: [{ translateX: joyKnob.x - 18 }, { translateY: joyKnob.y - 18 }],
               }}
             >
               <View style={{ position: 'absolute', left: '16%', top: '10%', width: '42%', height: '30%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.85)' }} />
@@ -2994,8 +3043,6 @@ export function ArenaSnakeGame() {
           style={{
             position: 'absolute', right: 10, top: 10, width: 58, height: 58, borderRadius: 999,
             borderWidth: 2, borderColor: 'rgba(255,224,130,0.75)', overflow: 'hidden',
-            shadowColor: '#000', shadowOpacity: 0.45, shadowRadius: 6,
-            shadowOffset: { width: 0, height: 3 }, elevation: 6,
           }}
         >
           <View style={{
@@ -3009,17 +3056,18 @@ export function ArenaSnakeGame() {
           </View>
           {w.snakes.filter((s) => s.alive).map((s) => (
             <View key={s.id} style={{
-              position: 'absolute',
-              left: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).x / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
-              top: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).y / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3),
+              position: 'absolute', left: 0, top: 0,
               width: s.id === 0 ? 9 : 6, height: s.id === 0 ? 9 : 6, borderRadius: 999,
               backgroundColor: s.id === 0 ? '#FFFFFF' : s.color,
               borderWidth: s.id === 0 ? 2 : 1, borderColor: s.id === 0 ? PLAYER_DEF.color : 'rgba(0,0,0,0.4)',
-              shadowColor: s.color, shadowOpacity: 0.9, shadowRadius: 4,
-              shadowOffset: { width: 0, height: 0 }, elevation: 3,
+              transform: [
+                { translateX: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).x / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3) },
+                { translateY: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).y / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3) },
+              ],
             }} />
           ))}
         </LinearGradient>
+        </View>
 
         {/* overlays */}
         {status !== 'playing' && (

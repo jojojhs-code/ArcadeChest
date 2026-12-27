@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Image, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import AdBanner from './src/AdBanner';
 import Paywall from './src/Paywall';
@@ -60,20 +60,48 @@ function ChestMark({ size = 64 }: { size?: number }) {
 }
 
 export type CardRect = { x: number; y: number; w: number; h: number };
-function GameCard({ g, onPress, index, level }: { g: GameDef; onPress: (rect?: CardRect) => void; index: number; level?: number }) {
-  const a = useRef(new Animated.Value(0)).current;
+// Card entrance stagger plays once per app session. Without this every
+// return from a game and every category filter remounted the cards at
+// opacity 0 and replayed the stagger — a visible hub flash/jump.
+let hubEntranceDone = false;
+const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g: GameDef; onPress: (g: GameDef, rect?: CardRect) => void; index: number; level?: number }) {
+  const animateIn = useRef(!hubEntranceDone).current;
+  const a = useRef(new Animated.Value(animateIn ? 0 : 1)).current;
   const s = useRef(new Animated.Value(1)).current;
   const cardRef = useRef<View>(null);
-  useEffect(() => { Animated.spring(a, { toValue: 1, delay: index * 35, useNativeDriver: true, speed: 18, bounciness: 8 }).start(); }, []);
+  useEffect(() => {
+    hubEntranceDone = true;
+    if (!animateIn) return;
+    const anim = Animated.spring(a, { toValue: 1, delay: index * 35, useNativeDriver: true, speed: 18, bounciness: 8 });
+    anim.start();
+    return () => anim.stop();
+  }, []);
   const { width } = useWindowDimensions(); const cardW = (Math.min(width,480) - 48) / 2;
+  const handlePress = () => {
+    buzz();
+    const el: any = cardRef.current;
+    if (!el?.measureInWindow) { onPress(g); return; }
+    // Measure the untransformed outer view (below), so the rect is the true
+    // layout rect — not shrunk/offset by the press-scale + entrance
+    // transforms on the inner card, which made the zoom clone start inset.
+    let fired = false;
+    const fallback = setTimeout(() => { if (!fired) { fired = true; onPress(g); } }, 150);
+    el.measureInWindow((x: number, y: number, w: number, h: number) => {
+      if (fired) return;
+      fired = true; clearTimeout(fallback);
+      if ([x, y, w, h].every(Number.isFinite) && w > 10 && h > 10) onPress(g, { x, y, w, h });
+      else onPress(g);
+    });
+  };
   return (
-    <Pressable onPress={() => { buzz(); const el: any = cardRef.current; if (el?.measureInWindow) el.measureInWindow((x: number, y: number, w: number, h: number) => onPress({ x, y, w, h })); else onPress(); }}
-      onPressIn={() => Animated.spring(s, { toValue: 0.95, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
+    <Pressable onPress={handlePress}
+      onPressIn={() => Animated.spring(s, { toValue: 0.96, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
       onPressOut={() => Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 28, bounciness: 10 }).start()}>
-      <Animated.View ref={cardRef} style={[styles.card, { width: cardW, opacity: a, transform: [{ scale: s }, { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [18, 0] }) }] }]}>
+      <View ref={cardRef} style={{ width: cardW }}>
+      <Animated.View style={[styles.card, { width: cardW, opacity: a, transform: [{ scale: s }, { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [18, 0] }) }] }]}>
         <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
         <LinearGradient colors={[g.color, '#0E7C86']} style={[styles.cardArt, g.art && {height:118}]}>
-          {g.art ? <Image source={g.art} style={styles.cardImg} resizeMode="cover" /> : null}
+          {g.art ? <Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} /> : null}
           {g.art ? <LinearGradient colors={['transparent','rgba(4,32,40,0.55)']} style={styles.cardShade} /> : null}
           <View pointerEvents="none" style={gloss} />
           <GlassShine radius={0} />
@@ -83,9 +111,10 @@ function GameCard({ g, onPress, index, level }: { g: GameDef; onPress: (rect?: C
         <Text style={styles.cardName}>{g.name}</Text>
         <Text style={styles.cardTag}>{g.tag}</Text>
       </Animated.View>
+      </View>
     </Pressable>
   );
-}
+});
 
 export default function App() {
   const [fontsLoaded] = useFonts({ 'Fredoka-Bold': require('./assets/fonts/Fredoka-Bold.ttf'), 'Baloo2-ExtraBold': require('./assets/fonts/Baloo2-ExtraBold.ttf') });
@@ -124,8 +153,17 @@ export default function App() {
   const open = GAMES.find((g) => g.id === openId);
   const today = GAMES[new Date().getDate() % GAMES.length];
 
-  const [zoom,setZoom]=useState<{g:GameDef;rect:CardRect}|null>(null); const zoomA=useRef(new Animated.Value(0)).current;
-  const go = (id: string | null, rect?: CardRect) => { setShowHow(false);
+  const [zoom,setZoom]=useState<{g:GameDef;rect:CardRect;level?:number}|null>(null);
+  const zoomA=useRef(new Animated.Value(0)).current; // 0 card rect -> 1 covering screen
+  const zoomO=useRef(new Animated.Value(1)).current; // clone+backdrop fade-out over mounted game
+  // One navigation at a time: blocks double-taps (double interstitial/meta),
+  // tapping another card mid-zoom, and Back during zoom-in (whose late
+  // completion used to reopen the game after returning to the hub).
+  const navBusy=useRef(false);
+  // Hub scroll position survives opening a game (hub unmounts while playing).
+  const hubScrollRef=useRef<ScrollView>(null); const hubScrollY=useRef(0); const hubRestore=useRef(false);
+  useEffect(()=>()=>{ zoomA.stopAnimation(); zoomO.stopAnimation(); fade.stopAnimation(); },[]);
+  const go = (id: string | null, rect?: CardRect) => { if(navBusy.current) return; navBusy.current=true; setShowHow(false);
     // Exactly one interstitial placement per transition, never both:
     // leaving to hub = betweenGames; entering a different game than the
     // last one played = swapGame; first entry / re-entering same = enterGame.
@@ -136,22 +174,47 @@ export default function App() {
       const n={...meta,lastPlayed:id,plays:(meta.plays||0)+1};setMeta(n);saveJSON('meta',n);
     }
     const target=id?GAMES.find(g=>g.id===id):null;
-    if(target&&rect&&rect.w>10){
-      // Card zoom transition: clone of the tapped card art expands to fill
-      // the screen, then the game fades in underneath it.
-      setZoom({g:target,rect}); zoomA.setValue(0);
-      Animated.timing(zoomA,{toValue:1,duration:340,useNativeDriver:false}).start(()=>{
-        setOpenId(id); fade.setValue(0);
-        Animated.spring(fade,{toValue:1,useNativeDriver:true,speed:22,bounciness:6}).start();
-        Animated.timing(zoomA,{toValue:2,duration:220,useNativeDriver:false}).start(()=>setZoom(null));
+    const rectOk=!!rect&&[rect.x,rect.y,rect.w,rect.h].every(Number.isFinite)&&rect.w>10&&rect.h>10
+      &&rect.x>-rect.w&&rect.y>-rect.h&&rect.x<winW&&rect.y<winH;
+    if(target&&rect&&rectOk){
+      // Card zoom transition, transform-only on the native driver: a clone
+      // of the whole card (art + name + tag, exactly as tapped) is laid out
+      // once at the measured rect and scaled uniformly about its centre
+      // while translating to screen centre until it covers the screen.
+      // Uniform scale = art never stretches/re-crops mid-flight; no
+      // left/top/width/height interpolation = no JS-thread layout per frame.
+      hubRestore.current=true;
+      fade.stopAnimation(); fade.setValue(1);
+      setZoom({g:target,rect,level:levels[target.id]}); zoomA.setValue(0); zoomO.setValue(1);
+      Animated.timing(zoomA,{toValue:1,duration:330,easing:Easing.bezier(0.22,1,0.36,1),useNativeDriver:true}).start(({finished})=>{
+        if(!finished){ setZoom(null); navBusy.current=false; return; }
+        // Swap hub -> game underneath the now screen-covering opaque clone.
+        // fade stays 1: the clone fade below is the reveal, so there is no
+        // fade-from-transparent flash of backdrop between hub and game.
+        setOpenId(id);
+        // Wait two frames so the game has mounted/laid out under the clone
+        // before revealing it; mount cost is hidden, not shown as a flash.
+        requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          Animated.timing(zoomO,{toValue:0,duration:240,easing:Easing.out(Easing.quad),useNativeDriver:true}).start(()=>{
+            setZoom(null); navBusy.current=false;
+          });
+        }));
       });
       return;
     }
-    Animated.timing(fade, { toValue: 0, duration: 120, useNativeDriver: true }).start(() => {
+    if(id) hubRestore.current=true;
+    Animated.timing(fade, { toValue: 0, duration: 110, easing:Easing.out(Easing.quad), useNativeDriver: true }).start(({finished}) => {
+      if(!finished){ fade.setValue(1); navBusy.current=false; return; }
       setOpenId(id);
-      Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 6 }).start();
+      Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 6 }).start(()=>{ navBusy.current=false; });
     });
   };
+  // Stable card press handler so memoized GameCards don't re-render on
+  // every App render (juice progress, meta, levels…).
+  const goRef=useRef(go); goRef.current=go;
+  const openFromCard=useCallback((g:GameDef,rect?:CardRect)=>goRef.current(g.id,rect),[]);
+  // Memoized so juice/meta re-renders of App don't re-render the open game.
+  const gameEl=useMemo(()=>open?<open.Comp />:null,[openId]); // eslint-disable-line react-hooks/exhaustive-deps
   const claimSurprise=async()=>{ if(!surprise||surprise.claimed) return; const v={day:new Date().toDateString(),claimed:true}; setSurprise(v); saveJSON('surprise',v); const hints=hintTokens+3; setHintTokens(hints); saveJSON('hint-tokens',hints); await setXpBoost(surpriseGame.id); setBoostId(surpriseGame.id); rewardReveal(5); mascotReact('cheer',`2x XP in ${surpriseGame.name} today!`); celebrate(); };
 
   if (!fontsLoaded) return <View style={[styles.root, { alignItems: 'center', justifyContent: 'center', gap:16 }]}><ChestMark size={150} /><Text style={{ color: C.gold, fontSize: 30, fontFamily:FONT2 }}>Arcade Chest</Text><Text style={{color:C.muted,fontFamily:FONT}}>OFFLINE GAMES</Text></View>;
@@ -192,11 +255,14 @@ export default function App() {
             <View style={styles.gameBody}>
               <BoardTexture radius={28} />
               {showHow&&<View style={styles.how}><Text style={styles.howText}>{HOW[open.id]}</Text></View>}
-              <open.Comp />
+              {gameEl}
             </View>
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.hub} showsVerticalScrollIndicator={false}>
+          <ScrollView ref={hubScrollRef} contentContainerStyle={styles.hub} showsVerticalScrollIndicator={false}
+            scrollEventThrottle={64}
+            onScroll={(e)=>{ hubScrollY.current=e.nativeEvent.contentOffset.y; }}
+            onContentSizeChange={()=>{ if(hubRestore.current){ hubRestore.current=false; if(hubScrollY.current>0) hubScrollRef.current?.scrollTo({y:hubScrollY.current,animated:false}); } }}>
             <View style={styles.hero}>
               <IdleBob amplitude={4}><ChestMark size={72} /></IdleBob>
               <View style={{ flex: 1 }}>
@@ -218,11 +284,16 @@ export default function App() {
               </LinearGradient>
             </Pressable>
 
-            <Pressable onPress={surprise?.claimed?()=>go(surpriseGame.id):claimSurprise} style={styles.surprise}><IdleBob amplitude={3}><ChestMark size={46} /></IdleBob><View style={{flex:1}}><Text style={styles.dailyTitle}>{surprise?.claimed?`Daily Surprise opened · 2x XP ${surpriseGame.name}`:'Daily Surprise chest'}</Text><Text style={styles.dailySub}>{surprise?.claimed?'Tap to play your bonus game — double XP all day':'Tap to open: +3 hints and 2x XP in a bonus game'}</Text></View>{boostId===surpriseGame.id&&<View style={styles.boostTag}><Text style={styles.playTagText}>2x XP</Text></View>}</Pressable>
-            {daily&&<Pressable onPress={()=>go(daily.gameId)} style={styles.daily}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name="calendar" size={20} /><Text style={styles.dailyTitle}>Daily Challenge{daily.done?' · Done':` · ${Math.min(daily.xp,DAILY_GOAL_XP)}/${DAILY_GOAL_XP} XP`}</Text>{daily.done&&<Icon name="check" size={17} color="#2FE6A8" />}</View><Text style={styles.dailySub}>Earn {DAILY_GOAL_XP} XP in {GAMES.find(g=>g.id===daily.gameId)?.name} today · {daily.streak} day streak</Text></Pressable>}
+            <Pressable onPress={surprise?.claimed?()=>go(surpriseGame.id):claimSurprise} style={styles.surprise}><IdleBob amplitude={3}><ChestMark size={46} /></IdleBob><View style={{flex:1}}><Text numberOfLines={1} style={styles.dailyTitle}>{surprise?.claimed?`Daily Surprise opened · 2x XP ${surpriseGame.name}`:'Daily Surprise chest'}</Text><Text numberOfLines={2} style={styles.dailySub}>{surprise?.claimed?'Tap to play your bonus game — double XP all day':'Tap to open: +3 hints and 2x XP in a bonus game'}</Text></View>{boostId===surpriseGame.id&&<View style={styles.boostTag}><Text style={styles.playTagText}>2x XP</Text></View>}</Pressable>
+            {/* Always rendered (invisible until loaded) so the async daily
+                state arriving doesn't shove the whole grid down. */}
+            <Pressable onPress={()=>{ if(daily) go(daily.gameId); }} style={[styles.daily,{opacity:daily?1:0}]} pointerEvents={daily?'auto':'none'}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name="calendar" size={20} /><Text numberOfLines={1} style={styles.dailyTitle}>Daily Challenge{daily?(daily.done?' · Done':` · ${Math.min(daily.xp,DAILY_GOAL_XP)}/${DAILY_GOAL_XP} XP`):''}</Text>{daily?.done&&<Icon name="check" size={17} color="#2FE6A8" />}</View><Text numberOfLines={2} style={styles.dailySub}>Earn {DAILY_GOAL_XP} XP in {daily?GAMES.find(g=>g.id===daily.gameId)?.name:'…'} today · {daily?.streak??0} day streak</Text></Pressable>
             <View style={styles.hubBtns}><Pressable onPress={async()=>{setStats(await computeStats(GAMES.map(g=>g.id),meta.plays||0,meta.streak||0,noAds));setModal('badges');}} style={styles.hubBtn}><View style={{flexDirection:'row',alignItems:'center',gap:7}}><Icon name="trophy" size={19} /><Text style={styles.hubBtnText}>Badges</Text></View></Pressable><Pressable onPress={()=>setModal('shop')} style={styles.hubBtn}><View style={{flexDirection:'row',alignItems:'center',gap:7}}><Icon name="palette" size={19} /><Text style={styles.hubBtnText}>Themes</Text><Icon name="hint" size={17} /><Text style={styles.hubBtnText}>{hintTokens}</Text></View></Pressable></View>
             <View style={styles.stats}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="star" size={17} /><Text style={styles.stat}>{totalLevels} levels</Text></View><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="flame" size={17} /><Text style={styles.stat}>{meta.streak} day streak</Text></View><Pressable onPress={()=>{const v=!sound;setSound(v);setSoundOn(v);saveJSON('sound',v);}}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name={sound?'sound':'mute'} size={17} /><Text style={styles.stat}>{sound?'Sound on':'Muted'}</Text></View></Pressable></View>
-            {meta.lastPlayed?<Text style={styles.last}>Continue: {GAMES.find(g=>g.id===meta.lastPlayed)?.name} · {meta.plays} plays</Text>:null}
+            {/* Always rendered (invisible until known): meta loading, or the
+                first-ever play being recorded in go(), used to insert this
+                line and shift the grid — including under a zooming clone. */}
+            <Text numberOfLines={1} style={[styles.last,{opacity:meta.lastPlayed?1:0}]}>Continue: {meta.lastPlayed?GAMES.find(g=>g.id===meta.lastPlayed)?.name:'—'} · {meta.plays||0} plays</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
               {CATS.map((c) => (
                 <Pressable key={c} onPress={() => { buzz(); setCat(c); }} style={[styles.chip, cat === c && styles.chipOn]}>
@@ -233,7 +304,7 @@ export default function App() {
 
             <View style={styles.grid}>
               {GAMES.filter((g) => cat === 'All' || g.cat === cat).map((g, i) => (
-                <GameCard key={g.id} g={g} index={i} level={levels[g.id]} onPress={(rect) => go(g.id, rect)} />
+                <GameCard key={g.id} g={g} index={i} level={levels[g.id]} onPress={openFromCard} />
               ))}
             </View>
             <Pressable onPress={claimHints} style={styles.rewardBtn}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name={noAds?'hint':'play'} size={18} color={C.ink} /><Text style={styles.rewardText}>{noAds?'Claim 3 free hints':'Watch ad · +3 hints / undo'}</Text></View></Pressable>
@@ -247,7 +318,37 @@ export default function App() {
     </LinearGradient>
       <FxOverlay />
       <JuiceOverlay mascotIdle={!open} />
-      {zoom&&<Animated.View pointerEvents="none" style={{position:'absolute',zIndex:80,overflow:'hidden',borderRadius:zoomA.interpolate({inputRange:[0,1,2],outputRange:[25,0,0]}),left:zoomA.interpolate({inputRange:[0,1],outputRange:[zoom.rect.x,0]}),top:zoomA.interpolate({inputRange:[0,1],outputRange:[zoom.rect.y,0]}),width:zoomA.interpolate({inputRange:[0,1],outputRange:[zoom.rect.w,winW]}),height:zoomA.interpolate({inputRange:[0,1],outputRange:[zoom.rect.h,winH]}),opacity:zoomA.interpolate({inputRange:[0,1,2],outputRange:[1,1,0]})}}>{zoom.g.art?<Image source={zoom.g.art} style={{width:'100%',height:'100%'}} resizeMode="cover" />:<LinearGradient colors={[zoom.g.color,'#0B5563']} style={{flex:1}} />}</Animated.View>}
+      {zoom&&(()=>{ const {g,rect,level}=zoom;
+        // Uniform scale that covers the screen from the card rect (+3%
+        // margin so scaled corner radius never exposes a screen corner).
+        const cover=Math.max(winW/rect.w,winH/rect.h)*1.03;
+        const dx=winW/2-(rect.x+rect.w/2), dy=winH/2-(rect.y+rect.h/2);
+        const chromeO=zoomA.interpolate({inputRange:[0,0.4],outputRange:[1,0],extrapolate:'clamp'});
+        return (
+        <Animated.View pointerEvents="auto" style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:zoomO}]}>
+          <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill,{backgroundColor:'#04222B',opacity:zoomA.interpolate({inputRange:[0,1],outputRange:[0,0.62]})}]} />
+          <Animated.View pointerEvents="none" style={{position:'absolute',left:rect.x,top:rect.y,width:rect.w,height:rect.h,transform:[
+            {translateX:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dx]})},
+            {translateY:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dy]})},
+            {scale:zoomA.interpolate({inputRange:[0,1],outputRange:[1,cover]})}]}}>
+            <View style={[styles.card,{width:rect.w,height:rect.h}]}>
+              <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{x:0.15,y:0}} end={{x:0.85,y:1}} style={styles.fill} />
+              <LinearGradient colors={[g.color,'#0E7C86']} style={[styles.cardArt,g.art&&{height:118}]}>
+                {g.art?<Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} />:null}
+                {g.art?<LinearGradient colors={['transparent','rgba(4,32,40,0.55)']} style={styles.cardShade} />:null}
+                <View pointerEvents="none" style={gloss} />
+                <Animated.View pointerEvents="none" style={[styles.fill,{opacity:chromeO}]}>
+                  <View style={styles.playTag}><Text style={styles.playTagText}>PLAY</Text></View>
+                  {level&&level>1?<View style={styles.levelTag}><Text style={styles.playTagText}>LEVEL {level}</Text></View>:null}
+                </Animated.View>
+              </LinearGradient>
+              <Animated.View pointerEvents="none" style={{opacity:chromeO}}>
+                <Text style={styles.cardName}>{g.name}</Text>
+                <Text style={styles.cardTag}>{g.tag}</Text>
+              </Animated.View>
+            </View>
+          </Animated.View>
+        </Animated.View>); })()}
       <Paywall visible={paywall} onClose={()=>setPaywall(false)} />
       {renderModals()}
   </>);
@@ -284,7 +385,7 @@ const styles = StyleSheet.create({
   cardName: { fontFamily: FONT, color: C.cream, fontSize: 17, paddingHorizontal: 12, paddingTop: 10 },
   cardTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, paddingHorizontal: 12, paddingBottom: 12, paddingTop: 2 },
   surprise:{marginTop:12,flexDirection:'row',alignItems:'center',gap:12,backgroundColor:'rgba(90,40,120,0.45)',borderWidth:2,borderColor:'#FFC93C',borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(60,30,0,0.6)',borderRadius:22,padding:14,...shadow}, boostTag:{backgroundColor:C.gold,borderRadius:999,paddingVertical:3,paddingHorizontal:9,borderWidth:1.5,borderColor:'#FFF3C4'},
-  daily:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:2,borderColor:'#2FE6A8',borderTopColor:'rgba(190,255,230,0.85)',borderBottomWidth:4,borderBottomColor:'rgba(6,80,55,0.6)',borderRadius:22,padding:14,...shadow}, dailyTitle:{fontFamily:FONT,color:C.cream,fontSize:17}, dailySub:{fontFamily:FONT,color:C.muted,fontSize:13.5,marginTop:2}, hubBtns:{flexDirection:'row',gap:10,marginTop:12}, hubBtn:{flex:1,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.5)',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',borderRadius:19,paddingVertical:12,alignItems:'center',...shadow}, hubBtnText:{fontFamily:FONT,color:C.gold2,fontSize:15}, stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(4,40,48,0.4)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.45)',borderBottomWidth:3,borderBottomColor:'rgba(0,0,0,0.42)',borderRadius:19,padding:12,...shadow},
+  daily:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:2,borderColor:'#2FE6A8',borderTopColor:'rgba(190,255,230,0.85)',borderBottomWidth:4,borderBottomColor:'rgba(6,80,55,0.6)',borderRadius:22,padding:14,...shadow}, dailyTitle:{fontFamily:FONT,color:C.cream,fontSize:17}, dailySub:{fontFamily:FONT,color:C.muted,fontSize:13.5,lineHeight:17,minHeight:34,marginTop:2}, hubBtns:{flexDirection:'row',gap:10,marginTop:12}, hubBtn:{flex:1,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.5)',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',borderRadius:19,paddingVertical:12,alignItems:'center',...shadow}, hubBtnText:{fontFamily:FONT,color:C.gold2,fontSize:15}, stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(4,40,48,0.4)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.45)',borderBottomWidth:3,borderBottomColor:'rgba(0,0,0,0.42)',borderRadius:19,padding:12,...shadow},
   stat:{fontFamily:FONT,color:C.gold2,fontSize:14}, last:{fontFamily:FONT,color:C.muted,textAlign:'center',marginTop:8,fontSize:13},
   how:{backgroundColor:C.panel,borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(3,38,46,0.6)',borderRadius:20,padding:14,width:'100%',...shadow},
   howText:{fontFamily:FONT,color:C.cream,fontSize:16,textAlign:'center',lineHeight:22},

@@ -6,12 +6,14 @@ workflows:
     integrations:
       app_store_connect: codemagic
     environment:
+      groups:
+        - arcade
       ios_signing:
         distribution_type: app_store
         bundle_identifier: com.vitaiq.arcadechest
       vars:
         BUNDLE_ID: "com.vitaiq.arcadechest"
-        BUILD_NUMBER: "6"
+        BUILD_NUMBER: "7"
       node: 22
       xcode: 26.4
       cocoapods: default

@@ -71,11 +71,18 @@ function Pop({ children, dep, delay = 0, flip, shake, scaleFrom = 0.45 }: {
 }) {
   const s = useRef(new Animated.Value(0)).current;
   const x = useRef(new Animated.Value(0)).current;
+  const ranRef = useRef(false);
   useEffect(() => {
     s.stopAnimation();
-    s.setValue(0);
+    // First run is a mount entrance (start hidden, cascade delay applies).
+    // A dep change on already-visible content (sudoku peers, word keys)
+    // must NOT reset to 0: that blanked it for the whole delay, then it
+    // popped back — a flash. Start part-way instead: opacity is already 1
+    // there, so it just shrinks and springs back.
+    s.setValue(ranRef.current ? 0.55 : 0);
+    ranRef.current = true;
     const anim = Animated.spring(s, {
-      toValue: 1, useNativeDriver: true, delay, stiffness: 320, damping: 17, mass: 0.7,
+      toValue: 1, useNativeDriver: true, delay, stiffness: 320, damping: 20, mass: 0.7,
     });
     anim.start();
     let wobble: Animated.CompositeAnimation | null = null;
@@ -92,60 +99,135 @@ function Pop({ children, dep, delay = 0, flip, shake, scaleFrom = 0.45 }: {
     return () => { anim.stop(); wobble?.stop(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dep, shake, s, x]);
-  const scale = s.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1] });
-  const rotateX = s.interpolate({ inputRange: [0, 1], outputRange: ['82deg', '0deg'] });
+  // Clamp every interpolation: the spring overshoots past 1, and unclamped
+  // extrapolation scaled/rotated past the resting state before snapping back.
+  const scale = s.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1], extrapolate: 'clamp' });
+  const rotateX = s.interpolate({ inputRange: [0, 1], outputRange: ['82deg', '0deg'], extrapolate: 'clamp' });
   return (
     <Animated.View style={{
-      opacity: s.interpolate({ inputRange: [0, 0.35, 1], outputRange: [scaleFrom < 0.8 ? 0 : 0.55, 1, 1] }),
+      opacity: s.interpolate({ inputRange: [0, 0.35, 1], outputRange: [scaleFrom < 0.8 ? 0 : 0.8, 1, 1], extrapolate: 'clamp' }),
       transform: flip ? [{ perspective: 600 }, { rotateX }, { scale }, { translateX: x }] : [{ scale }, { translateX: x }],
       alignItems: 'center', justifyContent: 'center',
     }}>{children}</Animated.View>
   );
 }
 
-/** Mount entrance: glide in from an offset with a spring settle (dealt /
-    drawn / landed cards, hangman parts). `flipDep` replays a rotateY flip
-    when it changes (a tableau card turning face-up in place). */
-function EnterAnim({ children, delay = 0, fromX = 0, fromY = 10, scaleFrom = 0.92, flip, flipDep, style }: {
+/** Mount entrance: glide in from an offset with a spring settle (dealt
+    cards, hangman parts, sudoku selection ring). `animate={false}` mounts
+    already settled — a card that remounts because it moved columns must
+    land exactly where the drag/fly overlay left it, not replay a
+    fade/shrink pop. `fade={false}` keeps the card fully opaque while it
+    glides (a drawn card sliding off the stock). */
+function EnterAnim({ children, delay = 0, fromX = 0, fromY = 10, scaleFrom = 0.92, animate = true, fade = true, style }: {
   children: React.ReactNode; delay?: number; fromX?: number; fromY?: number;
-  scaleFrom?: number; flip?: boolean; flipDep?: boolean; style?: object;
+  scaleFrom?: number; animate?: boolean; fade?: boolean; style?: object;
 }) {
-  const a = useRef(new Animated.Value(0)).current;
-  const f = useRef(new Animated.Value(1)).current;
-  const prevFlip = useRef(flipDep);
+  const a = useRef(new Animated.Value(animate ? 0 : 1)).current;
   useEffect(() => {
+    if (!animate) return; // mounted settled (initial value already 1)
     const anim = Animated.spring(a, {
-      toValue: 1, useNativeDriver: true, delay, stiffness: 260, damping: 20, mass: 0.8,
+      toValue: 1, useNativeDriver: true, delay, stiffness: 260, damping: 23, mass: 0.8,
     });
     anim.start();
     return () => anim.stop();
-    // Mount-only entrance; later prop changes must not replay it.
+    // Mount-only entrance; later prop changes must neither replay it nor
+    // snap a still-settling glide to its end.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useEffect(() => {
-    if (prevFlip.current === flipDep) return;
-    prevFlip.current = flipDep;
-    f.setValue(0);
-    const anim = Animated.timing(f, {
-      toValue: 1, duration: 380, easing: Easing.inOut(Easing.cubic), useNativeDriver: true,
-    });
-    anim.start();
-    return () => anim.stop();
-  }, [flipDep, f]);
-  const rotateY = (flip
-    ? a.interpolate({ inputRange: [0, 1], outputRange: ['-88deg', '0deg'] })
-    : f.interpolate({ inputRange: [0, 1], outputRange: ['-88deg', '0deg'] }));
+  const clamp = { extrapolate: 'clamp' as const };
   return (
     <Animated.View style={[style, {
-      opacity: a.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }),
+      opacity: fade ? a.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1], ...clamp }) : 1,
       transform: [
-        { perspective: 700 },
-        { translateX: a.interpolate({ inputRange: [0, 1], outputRange: [fromX, 0] }) },
-        { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [fromY, 0] }) },
-        { rotateY },
-        { scale: a.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1] }) },
+        { translateX: a.interpolate({ inputRange: [0, 1], outputRange: [fromX, 0], ...clamp }) },
+        { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [fromY, 0], ...clamp }) },
+        { scale: a.interpolate({ inputRange: [0, 1], outputRange: [scaleFrom, 1], ...clamp }) },
       ],
     }]}>{children}</Animated.View>
+  );
+}
+
+/** True two-sided card flip. Both faces stay mounted and rotate together
+    (back 0->180deg, front 180->360deg), so the correct face shows on each
+    half of the turn and nothing swaps mid-animation. The old approach
+    swapped the art to face-up in the same commit, then an effect snapped
+    it edge-on and rotated it back: one flat face-up frame, a vanish, then
+    the face again — the reported flip/pop glitch. Opacity also swaps at
+    the edge-on midpoint as a belt-and-braces guard: Android can ignore
+    backfaceVisibility on elevated/shadowed children and show a mirrored
+    wrong face. Initial value matches `up` (no flip on remount after a
+    move); `mountFlip` starts face-down and flips on mount (stock draw).
+    Toggling `up` mid-flip reverses smoothly from the current angle. */
+function FlipCard({ up, front, back, width, height, mountFlip, delay = 0, onFlipDone }: {
+  up: boolean; front: React.ReactNode; back: React.ReactNode;
+  width: number; height: number; mountFlip?: boolean; delay?: number;
+  onFlipDone?: () => void;
+}) {
+  const f = useRef(new Animated.Value(mountFlip ? 0 : up ? 1 : 0)).current;
+  const doneRef = useRef(onFlipDone);
+  doneRef.current = onFlipDone;
+  const firstRef = useRef(true);
+  useEffect(() => {
+    const first = firstRef.current;
+    firstRef.current = false;
+    if (first && !mountFlip) return; // already showing the right face
+    const anim = Animated.timing(f, {
+      toValue: up ? 1 : 0, duration: 380, delay: first ? delay : 0,
+      easing: Easing.inOut(Easing.cubic), useNativeDriver: true,
+    });
+    anim.start(({ finished }) => { if (finished && first) doneRef.current?.(); });
+    return () => anim.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [up, f]);
+  const clamp = { extrapolate: 'clamp' as const };
+  const face = (rotateY: Animated.AnimatedInterpolation<string>, opacity: Animated.AnimatedInterpolation<number>) => ({
+    position: 'absolute' as const, left: 0, top: 0, width, height,
+    backfaceVisibility: 'hidden' as const, opacity,
+    transform: [{ perspective: 700 }, { rotateY }],
+  });
+  return (
+    <Animated.View style={{
+      width, height, position: 'relative',
+      transform: [{ scale: f.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.96, 1], ...clamp }) }],
+    }}>
+      <Animated.View pointerEvents="none" style={face(
+        f.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'], ...clamp }),
+        f.interpolate({ inputRange: [0, 0.499, 0.5, 1], outputRange: [1, 1, 0, 0], ...clamp }),
+      )}>{back}</Animated.View>
+      <Animated.View
+        pointerEvents={up ? 'auto' : 'none'}
+        accessibilityElementsHidden={!up}
+        importantForAccessibility={up ? 'auto' : 'no-hide-descendants'}
+        style={face(
+          f.interpolate({ inputRange: [0, 1], outputRange: ['180deg', '360deg'], ...clamp }),
+          f.interpolate({ inputRange: [0, 0.5, 0.501, 1], outputRange: [0, 0, 1, 1], ...clamp }),
+        )}>{front}</Animated.View>
+    </Animated.View>
+  );
+}
+
+/** Absolutely-positioned child that springs to `offset` whenever it
+    changes (waste fan cards shifting right as new cards are drawn),
+    starting from `fromX` on mount instead of teleporting. */
+function GlideX({ offset, fromX, delay = 0, children }: {
+  offset: number; fromX: number; delay?: number; children: React.ReactNode;
+}) {
+  const x = useRef(new Animated.Value(fromX)).current;
+  const firstRef = useRef(true);
+  useEffect(() => {
+    const anim = Animated.spring(x, {
+      toValue: offset, useNativeDriver: true, delay: firstRef.current ? delay : 0,
+      stiffness: 260, damping: 24, mass: 0.8,
+    });
+    firstRef.current = false;
+    anim.start();
+    return () => anim.stop();
+  }, [offset, delay, x]);
+  return (
+    <Animated.View pointerEvents="none" style={{
+      position: 'absolute', left: 0, top: 0, opacity: 0.85,
+      transform: [{ translateX: x }],
+    }}>{children}</Animated.View>
   );
 }
 
@@ -807,7 +889,7 @@ export function SudokuGame() {
                 borderColor: (c%3===2||r%3===2)?'rgba(255,217,112,0.85)':C.line,
               }}>
               {isSel ? (
-                <EnterAnim scaleFrom={0.7} fromY={0} style={{ position: 'absolute', left: 1, top: 1, right: 1, bottom: 1 }}>
+                <EnterAnim scaleFrom={0.88} fromY={0} style={{ position: 'absolute', left: 1, top: 1, right: 1, bottom: 1 }}>
                   <View style={{ flex: 1, borderWidth: 2.5, borderColor: '#FFFFFF', borderRadius: 6 }} />
                 </EnterAnim>
               ) : null}
@@ -973,6 +1055,7 @@ export function MinesweeperGame() {
   const [hints, setHints] = useState(0);
   const [boomIdx, setBoomIdx] = useState(-1);
   const [revealFrom, setRevealFrom] = useState(-1); // cascade origin (animation only)
+  const longPressRef = useRef<{ i: number; t: number }>({ i: -1, t: 0 });
 
   useEffect(() => {
     if (!started || over) return;
@@ -1165,8 +1248,14 @@ export function MinesweeperGame() {
             key={i}
             accessibilityRole="button"
             accessibilityLabel={`Tile ${i + 1}${c.flag ? ', flagged' : c.rev ? (c.mine ? ', mine' : `, ${c.n} nearby`) : ''}`}
-            onPress={() => tap(i)}
-            onLongPress={() => toggleFlag(i)}
+            onPress={() => {
+              // Pressable can still fire onPress on release after a long
+              // press: without this, long-pressing to LIFT a flag then
+              // dug the tile (possibly a mine) on release.
+              if (longPressRef.current.i === i && Date.now() - longPressRef.current.t < 400) return;
+              tap(i);
+            }}
+            onLongPress={() => { longPressRef.current = { i, t: Date.now() }; toggleFlag(i); }}
             delayLongPress={250}
             style={({ pressed }) => ({
               width: cell,
@@ -1335,6 +1424,14 @@ export function SolitaireGame() {
   const [sel, setSel] = useState<Sel>(null);
   const [history, setHistory] = useState<SolState[]>([]);
   const [drawMode, setDrawMode] = useState<1 | 3>(1);
+  // Deal epoch: keying tableau entrances by it replays the deal cascade on
+  // New Game only — a card remounting mid-game (moved columns) must not pop.
+  const [dealId, setDealId] = useState(0);
+  // Cards drawn by the latest stock tap, in draw order. Only these flip on
+  // the waste; a waste top merely revealed by moving the card above it (or
+  // restored by undo) appears settled. Cleared when the top card's flip
+  // finishes so a later undo cannot re-flip it.
+  const [drawnIds, setDrawnIds] = useState<number[]>([]);
   const [hintMsg, setHintMsg] = useState('');
   /* Drag-and-drop, native-proofed:
      - Each draggable is a plain, explicitly-sized, non-collapsable View that
@@ -1369,7 +1466,6 @@ export function SolitaireGame() {
   const flyArc = useRef(new Animated.Value(0)).current;
   const flyAnimRef = useRef<Animated.CompositeAnimation | null>(null);
   const geometryRef = useRef({ offUp: 22, cardW: 48, cardH: 66 });
-  const prevDownRef = useRef<Set<number>>(new Set());
   const rootRef = useRef<View>(null);
   const rootPageRef = useRef({ x: 0, y: 0 });
   const foundRefs = useRef<(View | null)[]>([]);
@@ -1490,6 +1586,7 @@ export function SolitaireGame() {
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
     // Move counter is monotonic: undo restores the cards, not the score.
+    setDrawnIds([]);
     setSt({ ...last, moves: Math.max(last.moves, st.moves) });
     setSel(null);
     setHintMsg('');
@@ -1536,6 +1633,8 @@ export function SolitaireGame() {
 
   const newGame = (mode?: 1 | 3, tier: number = lvl.tier) => {
     cancelDrag();
+    setDealId((d) => d + 1);
+    setDrawnIds([]);
     setTierSnap(tier);
     maxFoundRef.current = 0;
     targetPaidRef.current = false;
@@ -1560,13 +1659,17 @@ export function SolitaireGame() {
     if (won) return;
     const next = cloneSol(st);
     if (next.stock.length) {
+      const drawn: number[] = [];
       for (let k = 0; k < drawMode && next.stock.length; k++) {
         const card = next.stock.pop() as Card;
         next.waste.push({ ...card, up: true });
+        drawn.push(card.id);
       }
+      setDrawnIds(drawn);
     } else if (next.waste.length) {
       next.stock = next.waste.reverse().map((c) => ({ ...c, up: false }));
       next.waste = [];
+      setDrawnIds([]);
     } else return;
     next.moves++;
     pushHistory();
@@ -1785,9 +1888,6 @@ export function SolitaireGame() {
     pile.length === 0 ? cardH : cardH + pile.slice(0, -1).reduce((a, c) => a + (c.up ? offUp : offDown), 0);
   const tabH = Math.max(cardH, ...st.tab.map(colHeight));
   geometryRef.current = { offUp, cardW, cardH };
-  useEffect(() => {
-    prevDownRef.current = new Set(st.tab.flatMap((pile) => pile.filter((c) => !c.up).map((c) => c.id)));
-  }, [st]);
 
   const isSelected = (src: string, col: number, idx: number) =>
     !!sel && sel.src === src && sel.col === col && idx >= sel.idx;
@@ -1895,7 +1995,7 @@ export function SolitaireGame() {
     Animated.parallel([
       Animated.spring(dragPos, {
         toValue: to, useNativeDriver: true,
-        stiffness: dest?.valid ? 280 : 210, damping: dest?.valid ? 25 : 23, mass: 0.9,
+        stiffness: dest?.valid ? 280 : 210, damping: dest?.valid ? 30 : 23, mass: 0.9,
         restDisplacementThreshold: 0.4, restSpeedThreshold: 0.4,
       }),
       Animated.spring(dragScale, { toValue: 1, stiffness: 280, damping: 22, mass: 0.8, useNativeDriver: true }),
@@ -1974,7 +2074,7 @@ export function SolitaireGame() {
         d.active = true;
         dragPos.setValue({ x: gs.dx, y: gs.dy });
         dragScale.stopAnimation();
-        Animated.spring(dragScale, { toValue: 1.06, stiffness: 320, damping: 17, mass: 0.7, useNativeDriver: true }).start();
+        Animated.spring(dragScale, { toValue: 1.06, stiffness: 320, damping: 21, mass: 0.7, useNativeDriver: true }).start();
         setSel(null);
         setDrag({ sel: d.sel, cards: d.cards, origin: d.originLocal, offUp });
         buzz('light');
@@ -2024,8 +2124,7 @@ export function SolitaireGame() {
     }
     return pan;
   };
-  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void,
-    enter?: { fromX?: number; fromY?: number; scaleFrom?: number; flip?: boolean }) => {
+  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void) => {
     const key = keyOf(src);
     const art = renderCard(card, isSelected(src.src, src.col, src.idx));
     return (
@@ -2037,10 +2136,7 @@ export function SolitaireGame() {
         accessibilityLabel={`${RANKS[card.rank]} of ${SUIT_NAMES[card.suit]}`}
         style={{ width: cardW, height: cardH, opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
         {...getPan(key)}>
-        {enter ? (
-          <EnterAnim fromX={enter.fromX ?? 0} fromY={enter.fromY ?? 0}
-            scaleFrom={enter.scaleFrom ?? 0.94} flip={enter.flip}>{art}</EnterAnim>
-        ) : art}
+        {art}
       </View>
     );
   };
@@ -2076,9 +2172,10 @@ export function SolitaireGame() {
         {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
         <Pressable accessibilityRole="button" accessibilityLabel={st.stock.length ? 'Draw from stock' : 'Recycle waste into stock'} onPress={drawStock}>
           {st.stock.length ? (
-            <EnterAnim key={st.stock[st.stock.length - 1].id} fromY={-7} scaleFrom={0.92}>
-              {renderCard(st.stock[st.stock.length - 1], false)}
-            </EnterAnim>
+            // Plain back, no keyed entrance: the next stock card is
+            // identical art, and remounting it faded/shrank the pile on
+            // every draw.
+            renderCard(st.stock[st.stock.length - 1], false)
           ) : (
             <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
               <RecycleMark size={cardW * 0.44} color="#A5F3FC" />
@@ -2090,15 +2187,31 @@ export function SolitaireGame() {
             <>
               {/* Fan the last drawn cards into the spacer so Draw 3 is readable;
                   only the top card is tappable. */}
-              {st.waste.slice(-3, -1).map((c, k, arr) => (
-                <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: (arr.length - k) * 13, top: 0, opacity: 0.85 }}>
-                  {renderCard(c, false)}
-                </View>
-              ))}
-              {renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
-                tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop),
-                { fromX: -cardW * 0.75, fromY: 0, scaleFrom: 0.96, flip: true },
-              )}
+              {st.waste.slice(-3, -1).map((c, k, arr) => {
+                const offset = (arr.length - k) * 13;
+                const drawnAt = drawnIds.indexOf(c.id);
+                return (
+                  <GlideX key={c.id} offset={offset}
+                    fromX={drawnAt >= 0 ? -cardW - gap : offset - 13}
+                    delay={drawnAt >= 0 ? drawnAt * 90 : 0}>
+                    <FlipCard up width={cardW} height={cardH} mountFlip={drawnAt >= 0}
+                      delay={drawnAt >= 0 ? drawnAt * 90 + 60 : 0}
+                      back={renderCard({ ...c, up: false }, false)}
+                      front={renderCard(c, false)} />
+                  </GlideX>
+                );
+              })}
+              <EnterAnim key={wasteTop.id} animate={drawnIds.includes(wasteTop.id)}
+                fade={false} fromX={-cardW - gap} fromY={0} scaleFrom={0.97}
+                delay={Math.max(0, drawnIds.length - 1) * 90}>
+                <FlipCard up width={cardW} height={cardH}
+                  mountFlip={drawnIds.includes(wasteTop.id)}
+                  delay={Math.max(0, drawnIds.length - 1) * 90 + 60}
+                  onFlipDone={() => setDrawnIds([])}
+                  back={renderCard({ ...wasteTop, up: false }, false)}
+                  front={renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
+                    tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop))} />
+              </EnterAnim>
             </>
           ) : (
             <View style={[styles.cardSlot, { width: cardW, height: cardH }]} />
@@ -2111,8 +2224,7 @@ export function SolitaireGame() {
             <View key={f} ref={(v) => { foundRefs.current[f] = v; }} onLayout={measureTargets}
               style={{ width: cardW, height: cardH, position: 'relative' }}>
               {top ? (
-                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f),
-                  { fromY: 9, scaleFrom: 0.8 })
+                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f))
               ) : (
                 <Pressable accessibilityRole="button" accessibilityLabel={`Foundation ${SUIT_NAMES[f]}`} onPress={() => tapFoundation(f)}>
                   <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
@@ -2153,13 +2265,13 @@ export function SolitaireGame() {
               {pile.map((card, idx) => (
                 <View key={card.id} pointerEvents={card.up ? 'auto' : 'none'}
                   style={{ position: 'absolute', top: tops[idx], left: 0, width: cardW, height: cardH }}>
-                  <EnterAnim
-                    delay={st.moves === 0 ? col * 55 + idx * 40 : 0}
-                    fromY={st.moves === 0 ? -16 : -5} scaleFrom={st.moves === 0 ? 0.94 : 0.97}
-                    flipDep={card.up}>
-                    {card.up
-                      ? renderDraggable({ src: 'tab', col, idx }, card, () => tapCard({ src: 'tab', col, idx }, card))
-                      : renderCard(card, false)}
+                  <EnterAnim key={dealId}
+                    animate={st.moves === 0}
+                    delay={col * 55 + idx * 40}
+                    fromY={-16} scaleFrom={0.94}>
+                    <FlipCard up={card.up} width={cardW} height={cardH}
+                      back={renderCard({ ...card, up: false }, false)}
+                      front={renderDraggable({ src: 'tab', col, idx }, { ...card, up: true }, () => tapCard({ src: 'tab', col, idx }, card))} />
                   </EnterAnim>
                 </View>
               ))}
@@ -2204,7 +2316,7 @@ export function SolitaireGame() {
         }}>
           {fly.cards.map((c, i) => (
             <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * fly.offUp, width: cardW, height: cardH }}>
-              {renderCard(c, true)}
+              {renderCard(c, false)}
             </View>
           ))}
         </Animated.View>
@@ -2217,7 +2329,7 @@ export function SolitaireGame() {
         }}>
           {drag.cards.map((c, i) => (
             <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * drag.offUp, width: cardW, height: cardH }}>
-              {renderCard(c, true)}
+              {renderCard(c, false)}
             </View>
           ))}
         </Animated.View>
@@ -2288,13 +2400,17 @@ function WordTile({ tile, ch, state, index, bounce }: {
   const hop = useRef(new Animated.Value(0)).current;
   const [revealed, setRevealed] = useState(false);
   useEffect(() => {
-    if (!state) { setRevealed(false); flip.setValue(0); return; }
+    if (!state) { flip.stopAnimation(); setRevealed(false); flip.setValue(0); return; }
     const delay = index * 150;
+    let anim: Animated.CompositeAnimation | null = null;
     const t1 = setTimeout(() => {
-      Animated.timing(flip, { toValue: 1, duration: 460, easing: Easing.inOut(Easing.cubic), useNativeDriver: true }).start();
+      anim = Animated.timing(flip, { toValue: 1, duration: 460, easing: Easing.inOut(Easing.cubic), useNativeDriver: true });
+      anim.start();
     }, delay);
     const t2 = setTimeout(() => setRevealed(true), delay + 230);
-    return () => { clearTimeout(t1); clearTimeout(t2); };
+    // Stop the timing too: clearing only the timeouts let a flip started
+    // before New Game keep running on the fresh empty tile.
+    return () => { clearTimeout(t1); clearTimeout(t2); anim?.stop(); };
   }, [state, index, flip]);
   useEffect(() => {
     if (!bounce) return;
@@ -2350,23 +2466,40 @@ export function WordGame() {
   const [message, setMessage] = useState('Green = right spot, gold = wrong spot. Find the hidden word.');
   const [hintText, setHintText] = useState<string | null>(null);
   const shake = useRef(new Animated.Value(0)).current;
+  const shakeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
 
   useEffect(() => { setTension(guesses.length===maxTries-1 ? 0.9 : 0); return () => setTension(0); }, [guesses.length, maxTries]);
   const won = guesses.length > 0 && guesses[guesses.length - 1] === target;
   const lost = !won && guesses.length >= maxTries;
   const over = won || lost;
 
+  // Keyboard colours and the result overlay used to update in the same
+  // commit as the guess, spoiling/covering the staggered tile flip.
+  // Hold both until the flip (4*150ms stagger + 460ms) has played.
+  const [keysShown, setKeysShown] = useState(0);
+  const [overShown, setOverShown] = useState(false);
+  useEffect(() => {
+    if (guesses.length === 0) { setKeysShown(0); return; }
+    const t = setTimeout(() => setKeysShown(guesses.length), 1060);
+    return () => clearTimeout(t);
+  }, [guesses.length]);
+  useEffect(() => {
+    if (!over) { setOverShown(false); return; }
+    const t = setTimeout(() => setOverShown(true), won ? 1750 : 1150);
+    return () => clearTimeout(t);
+  }, [over, won]);
+
   const keyStates = useMemo(() => {
     const map: Record<string, LetterState> = {};
     const rank: Record<LetterState, number> = { miss: 1, near: 2, hit: 3 };
-    guesses.forEach((g) => {
+    guesses.slice(0, keysShown).forEach((g) => {
       const scored = scoreGuess(g, target);
       g.split('').forEach((ch, i) => {
         if (!map[ch] || rank[scored[i]] > rank[map[ch]]) map[ch] = scored[i];
       });
     });
     return map;
-  }, [guesses, target]);
+  }, [guesses, target, keysShown]);
 
   useEffect(() => {
     if (lvl.tier > 0 && tierSnap === 0 && guesses.length === 0 && current === '') newGame(diff, lvl.tier);
@@ -2395,14 +2528,16 @@ export function WordGame() {
   const retry = () => { playGameSound('word', 'tap'); newGame(diff, tierSnap); };
 
   const doShake = () => {
+    shakeAnimRef.current?.stop();
     shake.setValue(0);
-    Animated.sequence([
+    shakeAnimRef.current = Animated.sequence([
       Animated.timing(shake, { toValue: 9, duration: 55, easing: Easing.out(Easing.quad), useNativeDriver: true }),
       Animated.timing(shake, { toValue: -9, duration: 85, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
       Animated.timing(shake, { toValue: 6, duration: 75, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
       Animated.timing(shake, { toValue: -3, duration: 65, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
       Animated.spring(shake, { toValue: 0, stiffness: 320, damping: 15, useNativeDriver: true }),
-    ]).start();
+    ]);
+    shakeAnimRef.current.start();
   };
 
   const pressKey = (k: string) => {
@@ -2484,8 +2619,8 @@ export function WordGame() {
           the current row shakes sideways; BoardTexture self-clips instead. */}
       <View style={{ gap: 6, position: 'relative', borderRadius: 16 }}>
         <BoardTexture radius={16} />
-        {won ? <Overlay text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
-        {lost ? <Overlay text={`The word was ${target}`} tone="red" /> : null}
+        {overShown && won ? <Overlay text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
+        {overShown && lost ? <Overlay text={`The word was ${target}`} tone="red" /> : null}
         {Array.from({ length: maxTries }, (_, row) => {
           const guess = guesses[row];
           const isCurrent = row === guesses.length && !over;

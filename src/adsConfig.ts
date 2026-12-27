@@ -15,9 +15,15 @@ export const ADS_CONFIG_DEFAULTS = {
   interstitialEnterGame: true, // hub -> game (first entry, or re-entering the same game)
   rewardedHints: true,      // opt-in hints/undo/extra via rewarded ad
   rewardedHint: true,       // reserved: opt-in hint/undo rewards
+  // Remote caps (numbers, editable on-air without a new build):
+  interstitialMinIntervalMs: 120000,
+  interstitialMaxPerDay: 12,
+  interstitialMinGamesThisSession: 2,
+  interstitialMinSessionMs: 60000,
 } as const;
-export type AdsConfig = { -readonly [K in keyof typeof ADS_CONFIG_DEFAULTS]: boolean };
-export type AdPlacement = Exclude<keyof AdsConfig, 'enabled'>;
+export type AdsConfig = { -readonly [K in keyof typeof ADS_CONFIG_DEFAULTS]: (typeof ADS_CONFIG_DEFAULTS)[K] };
+export const getAdsCaps = () => ({ minIntervalMs: current.interstitialMinIntervalMs, maxPerDay: current.interstitialMaxPerDay, minGames: current.interstitialMinGamesThisSession, minSessionMs: current.interstitialMinSessionMs });
+export type AdPlacement = Exclude<{[K in keyof AdsConfig]: AdsConfig[K] extends boolean ? K : never}[keyof AdsConfig], 'enabled'>;
 let current: AdsConfig = { ...ADS_CONFIG_DEFAULTS };
 const listeners = new Set<() => void>();
 export const getAdsConfig = () => current;
@@ -26,7 +32,9 @@ function apply(raw: unknown) {
   if (!raw || typeof raw !== 'object') return;
   const next: AdsConfig = { ...ADS_CONFIG_DEFAULTS }; let changed = false;
   for (const k of Object.keys(ADS_CONFIG_DEFAULTS) as (keyof AdsConfig)[]) {
-    const v = (raw as any)[k]; if (typeof v === 'boolean') next[k] = v;
+    const v = (raw as any)[k];
+    if (typeof ADS_CONFIG_DEFAULTS[k] === 'boolean' && typeof v === 'boolean') (next as any)[k] = v;
+    if (typeof ADS_CONFIG_DEFAULTS[k] === 'number' && typeof v === 'number' && isFinite(v) && v >= 0) (next as any)[k] = Math.floor(v);
     if (next[k] !== current[k]) changed = true;
   }
   current = next; if (changed) listeners.forEach(f => { try { f(); } catch {} });
@@ -36,7 +44,7 @@ export const setNoAdsEntitlement = (v: boolean) => { if (v !== noAdsEntitlement)
 export const hasNoAdsEntitlement = () => noAdsEntitlement;
 // Remove Ads owners: banner/interstitial off, rewarded prompts hidden.
 export const adPlacementEnabled = (p: AdPlacement) => !noAdsEntitlement && current.enabled && current[p];
-export const anyAdPlacementEnabled = () => !noAdsEntitlement && current.enabled && (Object.keys(current) as (keyof AdsConfig)[]).some(k => k !== 'enabled' && current[k]);
+export const anyAdPlacementEnabled = () => !noAdsEntitlement && current.enabled && (Object.keys(current) as (keyof AdsConfig)[]).some(k => k !== 'enabled' && current[k] === true);
 const URL = process.env.EXPO_PUBLIC_ARCADE_ADS_CONFIG_URL || '';
 const KEY = process.env.EXPO_PUBLIC_ARCADE_ADS_CONFIG_KEY || '';
 let started = false;

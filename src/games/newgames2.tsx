@@ -311,7 +311,7 @@ function genArrowWalk(
   return path.reverse(); // tail..head
 }
 
-function genArrows(level: number): ArrowPuzzle {
+function genArrows(level: number, depth = 0): ArrowPuzzle {
   const cfg = arrowConfig(level);
   const { cols, rows, count, targetCells } = cfg;
   const started = Date.now();
@@ -464,7 +464,9 @@ function genArrows(level: number): ArrowPuzzle {
   const puzzle: ArrowPuzzle = { cols, rows, arrows, level: cfg.level };
   // Verify with the solver; reverse construction guarantees this
   // passes, but never deal a board the solver cannot clear.
-  if (!solveArrowPuzzle(puzzle)) return genArrows(level);
+  // Bounded: unbounded recursion here would freeze/crash the game if
+  // generation ever produced an unsolvable board repeatedly.
+  if (!solveArrowPuzzle(puzzle) && depth < 3) return genArrows(level, depth + 1);
   return puzzle;
 }
 
@@ -834,8 +836,10 @@ export function ArrowEscapeGame() {
   const hintTimer = useRef<any>(null);
   const shake = useRef(new Animated.Value(0)).current;
   const slideSeqRef = useRef(0);
+  const boardGenRef = useRef(0); // bumped on restart/new: stale shake callbacks check it
 
   const newPuzzle = useCallback((level: number) => {
+    boardGenRef.current++;
     const p = genArrows(level);
     setLevelSnap(p.level);
     setPuzzle(p);
@@ -895,7 +899,7 @@ export function ArrowEscapeGame() {
   };
 
   const tap = (a: ArrowPath) => {
-    if (lockRef.current || won || over || !aliveSet.has(a.id)) return;
+    if (lockRef.current || won || over || hearts <= 0 || !aliveSet.has(a.id)) return;
     setHintId(null);
     if (!pathClear(a)) {
       const nextHearts = hearts - 1;
@@ -905,6 +909,7 @@ export function ArrowEscapeGame() {
         ? `Blocked! Another arrow is in the way ${DIR_NAME[a.dir]}.`
         : 'Blocked — that was your last heart!');
       playGameSound('arrowescape', 'error');
+      const gen = boardGenRef.current;
       shake.setValue(0);
       Animated.sequence([
         Animated.timing(shake, { toValue: 1, duration: 45, useNativeDriver: true }),
@@ -912,6 +917,7 @@ export function ArrowEscapeGame() {
         Animated.timing(shake, { toValue: 1, duration: 70, useNativeDriver: true }),
         Animated.timing(shake, { toValue: 0, duration: 50, useNativeDriver: true }),
       ]).start(() => {
+        if (boardGenRef.current !== gen) return; // restarted/new board meanwhile
         setBlockedId((b) => (b === a.id ? null : b));
         if (nextHearts <= 0) setOver(true);
       });
@@ -988,6 +994,7 @@ export function ArrowEscapeGame() {
 
   const restart = () => {
     if (lockRef.current) return;
+    boardGenRef.current++;
     setAlive(puzzle.arrows.map((a) => a.id));
     setHistory([]); setMoves(0); setHearts(3);
     setFreeHints(ARROW_FREE_HINTS);
@@ -1030,6 +1037,9 @@ export function ArrowEscapeGame() {
     hintTimer.current = setTimeout(() => setHintId(null), 2200);
   }, [alive, byId, pathClear, puzzle.cols, puzzle.rows]);
 
+  const showHintRef = useRef(showHint);
+  showHintRef.current = showHint;
+
   // Hint pattern matches the rest of the app: a few free hints per
   // puzzle, then a rewarded ad (free for Remove Ads owners). No coins.
   const hint = async () => {
@@ -1047,7 +1057,7 @@ export function ArrowEscapeGame() {
     setMsg('Loading a rewarded ad for your hint...');
     const ok = await showRewardedAd('rewardedHints');
     hintBusyRef.current = false;
-    if (ok) showHint();
+    if (ok) showHintRef.current(); // latest alive/board, not the pre-ad closure
     else {
       setMsg('Ad not ready — try the hint again in a moment.');
       playGameSound('arrowescape', 'error');
@@ -1636,6 +1646,7 @@ export function MazeRollerGame() {
   } | null>(null);
   const milestonesRef = useRef<Set<number>>(new Set());
   const winAwardedRef = useRef(false);
+  const mazeGenRef = useRef(0);
   const stateRef = useRef({ maze, pos, painted, won, moves });
   stateRef.current = { maze, pos, painted, won, moves };
 
@@ -1648,6 +1659,7 @@ export function MazeRollerGame() {
     return () => { live = false; };
   }, [maze.cols, maze.rows]);
   const startMaze = useCallback((level: number, fresh: boolean) => {
+    mazeGenRef.current++;
     rollingRef.current = false;
     pendingRef.current = null;
     angleRef.current = 0;
@@ -1712,9 +1724,13 @@ export function MazeRollerGame() {
       const fy = end ? (end.y + 0.5) / mz.rows : 0.5;
       const bx = 0.5 + (fx - 0.5) * ((cellPx * mz.cols) / width);
       const by = Math.max(0.05, Math.min(0.95, (216 + fy * cellPx * mz.rows) / height));
-      setTimeout(() => burst('sparkle', {
-        x: bx, y: by, colors: [V.teal, V.gold, V.cream], count: 20, power: 0.8,
-      }), 700);
+      const gen = mazeGenRef.current;
+      setTimeout(() => {
+        if (mazeGenRef.current !== gen) return; // restarted/new maze meanwhile
+        burst('sparkle', {
+          x: bx, y: by, colors: [V.teal, V.gold, V.cream], count: 20, power: 0.8,
+        });
+      }, 700);
     }
     if (nextPainted.size >= mz.target.size) {
       setWon(true);
@@ -2203,7 +2219,9 @@ export function HelixBounceGame() {
             playGameSound('helixbounce', 'success');
             if (s.combo >= 3) {
               setMsg(`Combo x${s.combo}! Keep dropping!`);
-              celebrateRef.current(`Combo x${s.combo}!`);
+              // Confetti once per combo milestone, not every floor of
+              // a long fall (64 particles per floor flooded the loop).
+              if (s.combo === 3 || s.combo % 5 === 0) celebrateRef.current(`Combo x${s.combo}!`);
             }
             if (s.score >= s.targetFloors && !targetAwardedRef.current) {
               targetAwardedRef.current = true;
@@ -2299,17 +2317,17 @@ export function HelixBounceGame() {
     return () => cancelAnimationFrame(raf);
   }, []);
 
+  const dragLastDxRef = useRef(0);
   const pan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 4,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => { sim.current.dragging = true; },
+      onPanResponderGrant: () => { sim.current.dragging = true; dragLastDxRef.current = 0; },
       onPanResponderMove: (_e, g) => {
         const s = sim.current;
-        const lastX = (g as any)._lx ?? 0;
-        const dx = g.dx - lastX;
-        (g as any)._lx = g.dx;
+        const dx = g.dx - dragLastDxRef.current;
+        dragLastDxRef.current = g.dx;
         if (dx !== 0) {
           // Feed the target only; the physics loop eases the tower
           // toward it, smoothing irregular touch-event spacing.
@@ -2318,10 +2336,13 @@ export function HelixBounceGame() {
       },
       onPanResponderRelease: (e, g) => {
         sim.current.dragging = false;
-        (g as any)._lx = 0;
+        dragLastDxRef.current = 0;
         if (Math.abs(g.dx) > 6) startPlayingRef.current();
       },
-      onPanResponderTerminate: () => { sim.current.dragging = false; },
+      // Terminate used to leave the stale last-dx behind (it was stored
+      // on the gesture object), so the next drag's first move jumped
+      // the tower by the previous drag's total travel.
+      onPanResponderTerminate: () => { sim.current.dragging = false; dragLastDxRef.current = 0; },
     }),
   ).current;
   const startPlayingRef = useRef(startPlaying);

@@ -5,7 +5,7 @@
 // Never reuse Maya units.
 import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { AdPlacement, adPlacementEnabled, anyAdPlacementEnabled } from './adsConfig';
+import { AdPlacement, adPlacementEnabled, anyAdPlacementEnabled, getAdsCaps } from './adsConfig';
 let adsModule: any = null;
 try { adsModule = require('react-native-google-mobile-ads'); } catch { adsModule = null; }
 export const REAL_UNITS: Record<'ios'|'android', Record<'banner'|'interstitial'|'rewarded', string|null>> = {
@@ -89,13 +89,13 @@ async function noteInterstitialShown() {
 }
 async function capAllows(gamesAtTrigger: number, triggeredAt: number): Promise<boolean> {
   if (interstitialInFlight) return false;
-  if (gamesAtTrigger < INTERSTITIAL_MIN_GAMES_THIS_SESSION) return false;
-  if (triggeredAt - sessionStartedAt < INTERSTITIAL_MIN_SESSION_MS) return false;
-  if (lastAdAt && triggeredAt - lastAdAt < INTERSTITIAL_MIN_INTERVAL_MS) return false;
-  if ((await dailyCount()) >= INTERSTITIAL_MAX_PER_DAY) return false;
+  if (gamesAtTrigger < getAdsCaps().minGames) return false;
+  if (triggeredAt - sessionStartedAt < getAdsCaps().minSessionMs) return false;
+  if (lastAdAt && triggeredAt - lastAdAt < getAdsCaps().minIntervalMs) return false;
+  if ((await dailyCount()) >= getAdsCaps().maxPerDay) return false;
   // Re-check after the await: a rewarded/interstitial may have shown meanwhile.
   if (interstitialInFlight) return false;
-  if (lastAdAt && Date.now() - lastAdAt < INTERSTITIAL_MIN_INTERVAL_MS) return false;
+  if (lastAdAt && Date.now() - lastAdAt < getAdsCaps().minIntervalMs) return false;
   return true;
 }
 export async function showInterstitialAdAsync(placement: AdPlacement): Promise<boolean> {

@@ -4,6 +4,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import { C, FONT, FONT2, GRAD, gloss, shadow } from '../theme';
 import { Banner, Btn, Pill, Row, buzz, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import AdBanner from '../AdBanner';
 import { setTension } from '../juice';
 import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
 import { Icon, RotateMark } from '../icons';
@@ -289,13 +290,17 @@ function MCellDisc({ c, cs, index, isSel, isHint, inLine }: {
     const p = prev.current;
     if (c.cleared && !p.cleared) {
       // Pair just cleared: swell, then ease down to ghost size/opacity.
-      clear.setValue(1.28);
-      Animated.spring(clear, { toValue: 1, useNativeDriver: true, speed: 13, bounciness: 8 }).start();
+      Animated.sequence([
+        Animated.timing(clear, { toValue: 1.28, duration: 90, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        Animated.spring(clear, { toValue: 1, useNativeDriver: true, speed: 13, bounciness: 8 }),
+      ]).start();
       Animated.timing(fade, { toValue: 0.5, duration: 540, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
     } else if (!c.cleared && p.cleared) {
       Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 18, bounciness: 7 }).start();
-      clear.setValue(0.6);
-      Animated.spring(clear, { toValue: 1, useNativeDriver: true, speed: 18, bounciness: 9 }).start();
+      Animated.sequence([
+        Animated.timing(clear, { toValue: 0.78, duration: 80, easing: Easing.out(Easing.quad), useNativeDriver: true }),
+        Animated.spring(clear, { toValue: 1, useNativeDriver: true, speed: 18, bounciness: 9 }),
+      ]).start();
     } else if (c.v !== p.v) {
       // A different number slid into this slot (row collapse / undo):
       // start one row low and transparent-ish, glide up into place.
@@ -364,6 +369,10 @@ export function MatchingNumbersGame() {
   const appliedTier = useRef(prog.tier);
   const [stageCleared, setStageCleared] = useState(false);
   const pendingStage = useRef<{ fromStage: number; tier: number; advancePromise: Promise<number> } | null>(null);
+  // Generation guards: a hint/line expiry timer must only clear the
+  // hint/line it was scheduled for, never a newer one shown meanwhile.
+  const hintGen = useRef(0);
+  const lineGen = useRef(0);
   const advancing = useRef(false);
 
   useEffect(() => { loadBest('matching').then(setBest); return () => timers.current.forEach(clearTimeout); }, []);
@@ -478,7 +487,7 @@ export function MatchingNumbersGame() {
   const tap = (i: number) => {
     if (busy.current || hintBusyRef.current || won || stuck || cells[i]?.cleared) return;
     dirtyRef.current = true;
-    setHintPair(null);
+    hintGen.current += 1; setHintPair(null);
     if (sel == null || sel === i) { setSel(sel === i ? null : i); buzz('light'); playGameSound('matching', 'tap'); return; }
     if (!mPairOk(cells, sel, i)) {
       const hasPartner = cells.some((c, j) => !c.cleared && mPairOk(cells, i, j));
@@ -489,6 +498,7 @@ export function MatchingNumbersGame() {
     const a = sel, b = i, pts = mPoints(cells, a, b);
     setUndoStack((s) => [...s.slice(-19), snap()]);
     busy.current = true; setLine({ a, b, pts }); setSel(null);
+    const myLineGen = ++lineGen.current;
     noteSolve();
     lineAnim.setValue(0); popAnim.setValue(0);
     // Line draws A->B with an ease-out (fast launch, gentle landing),
@@ -540,7 +550,7 @@ export function MatchingNumbersGame() {
         }).catch(() => {});
         timers.current.push(setTimeout(() => goNextStage(), 1400));
       } else { setCells(kept); busy.current = false; }
-      timers.current.push(setTimeout(() => setLine(null), 420));
+      timers.current.push(setTimeout(() => { if (lineGen.current === myLineGen) setLine(null); }, 420));
     }, 340));
   };
 
@@ -550,7 +560,7 @@ export function MatchingNumbersGame() {
     const s = undoStack[undoStack.length - 1];
     setUndoStack(undoStack.slice(0, -1));
     setCells(mClone(s.cells)); setScore(s.score); setAdds(s.adds); setHints(s.hints); setStage(s.stage);
-    setUndos(undos - 1); setSel(null); setHintPair(null); setLine(null); playGameSound('matching', 'move');
+    setUndos(undos - 1); setSel(null); hintGen.current += 1; setHintPair(null); lineGen.current += 1; setLine(null); playGameSound('matching', 'move');
     setMsg('Undone.');
   };
 
@@ -566,8 +576,13 @@ export function MatchingNumbersGame() {
     const added = rest.slice(rest.length - addCount).map((c) => ({ v: c.v, cleared: false, added: true }));
     const next = [...mClone(cells), ...added];
     while (next.length % MCOLS !== 0) next.push({ v: 0, cleared: true });
-    if (!mFindPair(next)) next[cells.length] = { v: rest[rest.length - 1].v, cleared: false, added: true };
-    setCells(next); setAdds(adds - 1); setSel(null); setHintPair(null); playGameSound('matching', 'drop');
+    if (!mFindPair(next) && addCount >= 2) {
+      // Two equal neighbours in reading order always pair; merely copying
+      // the last number once did not guarantee a legal pair.
+      next[cells.length] = { v: rest[rest.length - 1].v, cleared: false, added: true };
+      next[cells.length + 1] = { v: rest[rest.length - 1].v, cleared: false, added: true };
+    }
+    setCells(next); setAdds(adds - 1); setSel(null); hintGen.current += 1; setHintPair(null); playGameSound('matching', 'drop');
     setMsg('Numbers added below (blue).');
   };
 
@@ -596,7 +611,8 @@ export function MatchingNumbersGame() {
     }
     setHintPair(pair); setSel(null); playGameSound('matching', 'tap');
     setMsg('Hint: pair the two gold numbers.');
-    timers.current.push(setTimeout(() => setHintPair(null), 3000));
+    const myHintGen = ++hintGen.current;
+    timers.current.push(setTimeout(() => { if (hintGen.current === myHintGen) setHintPair(null); }, 3000));
   };
 
   const lineGeom = (a: number, b: number) => {
@@ -741,11 +757,7 @@ export function MatchingNumbersGame() {
         </View>
       </View>
 
-      {/* Banner space (bottom, like Jad's video) */}
-      <View style={{ width: gridW, height: 50, borderRadius: 16, borderWidth: 1.5, borderStyle: 'dashed', borderColor: C.line,
-        backgroundColor: 'rgba(0,0,0,0.18)', alignItems: 'center', justifyContent: 'center' }}>
-        <Text style={{ fontFamily: FONT, fontSize: 12, letterSpacing: 1, color: C.muted }}>AD · banner</Text>
-      </View>
+      <View style={{ width: gridW }}><AdBanner placement="bannerBottom" /></View>
       {splash}
     </View>
   );
@@ -1116,7 +1128,7 @@ function ShotFx({ size, result }: { size: number; result: 'miss' | 'hit' | 'sunk
       ))}
       {result !== 'miss' && (
         <Animated.View style={{
-          opacity: a.interpolate({ inputRange: [0, 0.3, 1], outputRange: [1, 1, 0.85] }),
+          opacity: a.interpolate({ inputRange: [0, 0.3, 0.75, 1], outputRange: [1, 1, 0.85, 0] }),
           transform: [{ scale: a.interpolate({ inputRange: [0, 0.35, 0.6, 1], outputRange: [0.3, 1.35, 1.05, 1] }) }],
         }}>
           <HitBurst size={size} />
@@ -1178,6 +1190,10 @@ export function WarshipGame() {
   // Most recent shot, for the impact effect (ring/splash/burst/smoke).
   const [lastShot, setLastShot] = useState<{ p: number; i: number; result: 'miss' | 'hit' | 'sunk'; seq: number } | null>(null);
   const shotSeq = useRef(0);
+  const smokeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const firedRef = useRef<Set<string>>(new Set()); // authoritative vs stale-closure double taps
+  const advanceGen = useRef(0);
+  useEffect(() => () => { if (smokeTimer.current) clearTimeout(smokeTimer.current); }, []);
 
   const opp = 1 - turn;
   const winner = fleetSunk(fleets[1], shotsBy[0]) ? 0 : fleetSunk(fleets[0], shotsBy[1]) ? 1 : null;
@@ -1191,6 +1207,9 @@ export function WarshipGame() {
 
   const reset = (tp: boolean = twoPlayer, tierOverride?: number) => {
     advancing.current = false;
+    advanceGen.current += 1;
+    firedRef.current = new Set();
+    if (smokeTimer.current) { clearTimeout(smokeTimer.current); smokeTimer.current = null; }
     if (tierOverride != null) setRunTier(tierOverride);
     setTwoPlayer(tp);
     setFleets([placeFleet(), placeFleet()]);
@@ -1211,14 +1230,17 @@ export function WarshipGame() {
   const nextLevel = async () => {
     if (advancing.current) return;
     advancing.current = true;
+    const gen = advanceGen.current;
     const level = await prog.advance();
+    if (advanceGen.current !== gen) return; // player already started a new game meanwhile
     reset(twoPlayer, tierForLevel(level));
     if (!twoPlayer) setMsg(`Level ${level} — the enemy aims sharper. Tap a square to aim, tap it again to fire.`);
   };
 
   const fire = (p: number, i: number) => {
     const o = 1 - p;
-    if (over || shotsBy[p][i] || revealedBy[p][i]) return;
+    if (over || shotsBy[p][i] || revealedBy[p][i] || firedRef.current.has(`${p}-${i}`)) return;
+    firedRef.current.add(`${p}-${i}`);
     setHintCell(null); setAim(null);
     const nextShots = shotsBy.map((a) => a.slice());
     nextShots[p][i] = true;
@@ -1237,7 +1259,8 @@ export function WarshipGame() {
     // delayed anyway).
     const sunkFx = () => {
       burst('splash', { ...fxPos, count: 30, power: 1.25 });
-      setTimeout(() => burst('smoke', { ...fxPos, count: 14, power: 1 }), 700);
+      if (smokeTimer.current) clearTimeout(smokeTimer.current);
+      smokeTimer.current = setTimeout(() => burst('smoke', { ...fxPos, count: 14, power: 1 }), 700);
     };
     if (fleetSunk(fleets[o], nextShots[p])) {
       sunkFx(); // final sinking; the win confetti below is a separate kind
@@ -1957,6 +1980,9 @@ export function WoodBlocksGame() {
   const awardedScore = useRef(0);
   const appliedTier = useRef(prog.tier);
   const overSounded = useRef(false);
+  const advanceGen = useRef(0);
+  const lastPlace = useRef<{ key: string; at: number } | null>(null);
+  useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
 
   /* --- Block Blast style drag-and-drop ---
      The tray piece lifts to board size, floats with its bottom edge ~70px
@@ -2083,6 +2109,9 @@ export function WoodBlocksGame() {
 
   const reset = (diff: WoodDifficulty = difficulty, tierOverride?: number) => {
     cancelDrag();
+    advanceGen.current += 1;
+    lastPlace.current = null;
+    if (clearTimer.current) { clearTimeout(clearTimer.current); clearTimer.current = null; }
     const tier = tierOverride ?? prog.tier;
     refillCache.current = null; setHintsLeft(3);
     appliedTier.current = tier; awardedScore.current = 0; overSounded.current = false;
@@ -2100,7 +2129,9 @@ export function WoodBlocksGame() {
   const nextLevel = async () => {
     if (advancing.current) return;
     advancing.current = true;
+    const gen = advanceGen.current;
     const level = await prog.advance();
+    if (advanceGen.current !== gen) return;
     reset(difficulty, tierForLevel(level));
     setMsg(`Level ${level} — clear ${5 + tierForLevel(level)} lines! Drag a piece onto the board.`);
   };
@@ -2132,6 +2163,8 @@ export function WoodBlocksGame() {
   const undoPlace = () => {
     if (!undoSnap) return;
     cancelDrag();
+    lastPlace.current = null;
+    if (clearTimer.current) { clearTimeout(clearTimer.current); clearTimer.current = null; }
     setGrid(undoSnap.grid.slice());
     setTray(copyTray(undoSnap.tray));
     setScore(undoSnap.score); setLines(undoSnap.lines); setStreak(undoSnap.streak);
@@ -2188,6 +2221,13 @@ export function WoodBlocksGame() {
   /** Single placement path for tap-to-place and drag-release alike:
       line clears, streaks, score/XP, sounds and haptics live here only. */
   const placeAt = (ti: number, shape: Shape, r: number, c: number) => {
+    // Double-tap / multi-touch with a stale closure must not place the
+    // same piece twice (score and lines are functional updates).
+    const key = `${ti}-${r}-${c}-${JSON.stringify(shape.cells)}`;
+    const now = Date.now();
+    if (lastPlace.current && lastPlace.current.key === key && now - lastPlace.current.at < 400) return;
+    if (!canPlace(grid, shape, r, c)) return;
+    lastPlace.current = { key, at: now };
     setUndoSnap({ grid: grid.slice(), tray: copyTray(tray), score, lines, streak });
     const next = grid.slice();
     const placedIdx: number[] = [];
@@ -2543,7 +2583,7 @@ export function WoodBlocksGame() {
               }}
             >
               <View pointerEvents="none" style={{ alignItems: 'center', opacity: dragTi === ti ? 0 : 1 }}>
-               <RiseIn key={shape ? `${shape.color}-${JSON.stringify(shape.cells)}` : 'used'} delay={ti * 70} rise={16} style={{ alignItems: 'center' }}>
+               <RiseIn key={shape ? `${shape.color}-${shape.family ?? ''}` : 'used'} delay={ti * 70} rise={16} style={{ alignItems: 'center' }}>
                 {shape && (
                   <View pointerEvents="none" style={{ width: cols * (cell + 2) - 2, height: rows * (cell + 2) - 2 }}>
                     {shape.cells.map(([dr, dc], k) => (
@@ -2571,9 +2611,9 @@ export function WoodBlocksGame() {
         <Btn label="New Game" small gold onPress={() => reset()} />
       </Row>
       <Row>
-        <Btn label="Easy" small gold={difficulty === 'easy'} onPress={() => { setDifficulty('easy'); reset('easy'); }} />
-        <Btn label="Normal" small gold={difficulty === 'normal'} onPress={() => { setDifficulty('normal'); reset('normal'); }} />
-        <Btn label="Hard" small gold={difficulty === 'hard'} onPress={() => { setDifficulty('hard'); reset('hard'); }} />
+        <Btn label="Easy" small gold={difficulty === 'easy'} onPress={() => { if (difficulty !== 'easy') { setDifficulty('easy'); reset('easy'); } }} />
+        <Btn label="Normal" small gold={difficulty === 'normal'} onPress={() => { if (difficulty !== 'normal') { setDifficulty('normal'); reset('normal'); } }} />
+        <Btn label="Hard" small gold={difficulty === 'hard'} onPress={() => { if (difficulty !== 'hard') { setDifficulty('hard'); reset('hard'); } }} />
       </Row>
       <Text style={styles.hint}>Clear {linesGoal} lines to finish the level · Drag to place, or tap a piece then the board · Gold = line clears!</Text>
       {dragShape && (
@@ -2843,6 +2883,9 @@ export function CheckersGame() {
   const slideSeq = useRef(0);
   const slideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSlideAt = useRef(0);
+  const advanceGen = useRef(0);
+  const lastTapMove = useRef<{ key: string; at: number } | null>(null);
+  useEffect(() => () => { if (slideTimer.current) clearTimeout(slideTimer.current); }, []);
   const startSlide = (m: CMove, boardBefore: (Piece | null)[]) => {
     const piece = boardBefore[m.from];
     if (!piece) return;
@@ -2901,6 +2944,8 @@ export function CheckersGame() {
 
   const reset = (tp: boolean = twoPlayer, tierOverride?: number) => {
     advancing.current = false;
+    advanceGen.current += 1;
+    lastTapMove.current = null;
     if (tierOverride != null) setRunTier(tierOverride);
     gameId.current += 1; aiRun.current += 1;
     setTwoPlayer(tp);
@@ -2915,7 +2960,9 @@ export function CheckersGame() {
   const nextLevel = async () => {
     if (advancing.current) return;
     advancing.current = true;
+    const gen = advanceGen.current;
     const level = await prog.advance();
+    if (advanceGen.current !== gen) return;
     reset(twoPlayer, tierForLevel(level));
     if (!twoPlayer) setMsg(`Level ${level} — Teal thinks deeper. You are red. Tap a piece to move.`);
   };
@@ -2930,6 +2977,7 @@ export function CheckersGame() {
 
   const undoMove = () => {
     if (!undoSnap) return;
+    lastTapMove.current = null;
     gameId.current += 1; aiRun.current += 1; // cancels any pending / animating AI move
     setAnimMove(null); slide.stopAnimation();
     setBoard(undoSnap.board.map((p) => (p ? { ...p } : null)));
@@ -2948,6 +2996,11 @@ export function CheckersGame() {
     if (winner || !humanTurn) return;
     const dest = selMoves.find((m) => m.to === i);
     if (sel != null && dest) {
+      // Stale-closure double tap must not replay the same move.
+      const key = `${dest.from}-${dest.to}`;
+      const now = Date.now();
+      if (lastTapMove.current && lastTapMove.current.key === key && now - lastTapMove.current.at < 400) return;
+      lastTapMove.current = { key, at: now };
       if (!locked) {
         setUndoSnap({ board: board.map((p) => (p ? { ...p } : null)), turn, lastMove, quietKings });
       }

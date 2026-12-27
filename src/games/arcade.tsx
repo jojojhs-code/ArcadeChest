@@ -71,14 +71,14 @@ function useBest(key: string): [number, (v: number) => void] {
 }
 
 /** State persisted to AsyncStorage (difficulty choices, tallies). */
-function useStoredState<T,>(key: string, initial: T): [T, React.Dispatch<React.SetStateAction<T>>] {
+function useStoredState<T,>(key: string, initial: T, validate?: (v: unknown) => boolean): [T, React.Dispatch<React.SetStateAction<T>>] {
   const [value, setValue] = useState<T>(initial);
   const [loaded, setLoaded] = useState(false);
   const dirty = useRef(false);
   useEffect(() => {
     let alive = true;
     AsyncStorage.getItem(key)
-      .then((v) => { if (alive && v != null && !dirty.current) { try { setValue(JSON.parse(v) as T); } catch {} } })
+      .then((v) => { if (alive && v != null && !dirty.current) { try { const parsed: unknown = JSON.parse(v); if (!validate || validate(parsed)) setValue(parsed as T); } catch {} } })
       .catch(() => {})
       .finally(() => { if (alive) setLoaded(true); });
     return () => { alive = false; };
@@ -92,10 +92,17 @@ function useStoredState<T,>(key: string, initial: T): [T, React.Dispatch<React.S
 
 /** A stored tally may be missing/corrupt fields — never let NaN in. */
 type Tally = { w: number; d: number; l: number };
+const oneOf = (...vals: string[]) => (v: unknown) => typeof v === 'string' && vals.includes(v);
 const saneTally = (t: Partial<Tally> | null | undefined): Tally => ({
   w: Math.max(0, Math.floor(t?.w ?? 0)) || 0,
   d: Math.max(0, Math.floor(t?.d ?? 0)) || 0,
   l: Math.max(0, Math.floor(t?.l ?? 0)) || 0,
+});
+type DuoTally = { p1: number; p2: number; d: number };
+const saneDuo = (t: Partial<DuoTally> | null | undefined): DuoTally => ({
+  p1: Math.max(0, Math.floor(t?.p1 ?? 0)) || 0,
+  p2: Math.max(0, Math.floor(t?.p2 ?? 0)) || 0,
+  d: Math.max(0, Math.floor(t?.d ?? 0)) || 0,
 });
 
 /**
@@ -112,13 +119,15 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
   tapCb.current = onTap;
   const handled = useRef(false);
   const grantAt = useRef(0);
+  const touchId = useRef<number | string | null>(null);
   const responder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 6 || Math.abs(g.dy) > 6,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: (_e, g) => { handled.current = false; grantAt.current = Date.now(); (g as any)._lx = g.dx; (g as any)._ly = g.dy; },
-      onPanResponderMove: (_e, g) => {
+      onPanResponderGrant: (e, g) => { handled.current = false; grantAt.current = Date.now(); touchId.current = e.nativeEvent.identifier; (g as any)._lx = g.dx; (g as any)._ly = g.dy; },
+      onPanResponderMove: (e, g) => {
+        if (e.nativeEvent.identifier !== touchId.current) return; // second finger must not steer
         const lx = (g as any)._lx ?? 0, ly = (g as any)._ly ?? 0;
         const dx = g.dx - lx, dy = g.dy - ly, ax = Math.abs(dx), ay = Math.abs(dy);
         if (Math.max(ax, ay) < 12) return;
@@ -126,6 +135,8 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
         cb.current(ax > ay ? (dx > 0 ? 'right' : 'left') : dy > 0 ? 'down' : 'up');
       },
       onPanResponderRelease: (e, g) => {
+        if (e.nativeEvent.identifier !== touchId.current) return;
+        touchId.current = null;
         if (handled.current) return;
         const ax = Math.abs(g.dx), ay = Math.abs(g.dy);
         if (Math.max(ax, ay) >= 12) {
@@ -135,7 +146,7 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
           tapCb.current(e.nativeEvent.locationX, e.nativeEvent.locationY);
         }
       },
-      onPanResponderTerminate: () => { handled.current = true; },
+      onPanResponderTerminate: () => { handled.current = true; touchId.current = null; },
     }),
   ).current;
   return responder.panHandlers;
@@ -386,7 +397,7 @@ export function SnakeGame() {
   const [status, setStatus] = useState<'ready' | 'playing' | 'paused' | 'over'>('ready');
   const [won, setWon] = useState(false);
   const [dirUi, setDirUi] = useState<Dir>('right');
-  const [diff, setDiff] = useStoredState<SnakeDiff>('ac-snake-diff', 'classic');
+  const [diff, setDiff] = useStoredState<SnakeDiff>('ac-snake-diff', 'classic', oneOf('chill', 'classic', 'turbo'));
   const [best, updateBest] = useBest(diff === 'classic' ? 'snake' : `snake-${diff}`);
   const [eatFx, setEatFx] = useState<{ x: number; y: number; key: number } | null>(null);
 
@@ -406,6 +417,15 @@ export function SnakeGame() {
   const queueRef = useRef<Dir[]>([]);
   const scoreRef = useRef(0);
   const statusRef = useRef(status);
+  // Tier loads async: if it arrives before the run starts, the goal must
+  // follow it (mid-run it stays locked, per reset()).
+  useEffect(() => {
+    if (statusRef.current === 'ready' && scoreRef.current === 0) {
+      goalRef.current = 150 + tier * 50;
+      setGoal(goalRef.current);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tier]);
   const diffRef = useRef(diff);
   diffRef.current = diff;
   const accRef = useRef(0); // ms accumulated toward the next sim step
@@ -523,7 +543,9 @@ export function SnakeGame() {
     return () => cancelAnimationFrame(raf);
   }, [status, stepSim, paintSegments]);
 
+  const advanceGenRef = useRef(0);
   const reset = useCallback((play: boolean, tierOverride?: number) => {
+    advanceGenRef.current += 1;
     winAwardedRef.current = false;
     goalClearedRef.current = false;
     goalRef.current = 150 + (tierOverride ?? tierRef.current) * 50;
@@ -626,9 +648,15 @@ export function SnakeGame() {
     reset(false); // difficulty never changes mid-run (best-score exploit)
   };
 
+  const advancingRef = useRef(false);
   const nextLevel = async () => {
-    const lvl = await advance(); // exactly one level (deduped vs win XP)
-    reset(true, tierForLevel(lvl));
+    if (advancingRef.current) return; // double-tap must not re-reset a fresh run
+    advancingRef.current = true;
+    const gen = advanceGenRef.current;
+    try {
+      const lvl = await advance(); // exactly one level (deduped vs win XP)
+      if (advanceGenRef.current === gen) reset(true, tierForLevel(lvl));
+    } finally { advancingRef.current = false; }
   };
   const keepPlaying = () => {
     // Goal already cleared this run; endless from here, no re-trigger.
@@ -1094,7 +1122,9 @@ export function Game2048() {
     AsyncStorage.setItem('ac-2048-game', JSON.stringify({ board, score, won: wonRef.current, history: history.slice(-20) })).catch(() => {});
   }, [board, score, history, hydrated]);
 
+  const advanceGenRef = useRef(0);
   const reset = useCallback((tierOverride?: number) => {
+    advanceGenRef.current += 1;
     dirtyRef.current = true;
     genRef.current += 1;
     prog.stopAnimation();
@@ -1244,6 +1274,13 @@ export function Game2048() {
     setGainFx(null);
   };
 
+  const advancingRef = useRef(false);
+  const nextLevel = async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    const gen = advanceGenRef.current;
+    try { const lvl = await advance(); if (advanceGenRef.current === gen) reset(tierForLevel(lvl)); } finally { advancingRef.current = false; }
+  };
   const pan = useSwipe(doMove);
   const top = Math.max(...board);
 
@@ -1280,11 +1317,11 @@ export function Game2048() {
 
       <ArrowPad onDir={doMove} />
       <Row>
-        {showWin && !over ? <Btn label="Next Level" gold onPress={async () => reset(tierForLevel(await advance()))} /> : null}
+        {showWin ? <Btn label="Next Level" gold onPress={nextLevel} /> : null}
         {showWin && !over ? <Btn label="Continue" small onPress={() => setShowWin(false)} /> : null}
         <Btn label="Hint" small disabled={over || locked} onPress={() => setHint(hint2048(stateRef.current.board))} />
         <Btn label="Undo" small disabled={!history.length || locked} onPress={undo} />
-        <Btn label="New Game" small gold={!showWin || over} onPress={() => reset()} />
+        <Btn label="New Game" small gold={!showWin} onPress={() => reset()} />
       </Row>
       {splash}
     </View>
@@ -1439,8 +1476,8 @@ export function MemoryGame() {
   tierRef.current = tier;
   const { noteSolve, splash } = useMotivation();
   const avail = useAvail(418); // +LevelBar row
-  const [level, setLevel] = useStoredState<MemLevel>('ac-memory-level', 'classic');
-  const [mode, setMode] = useStoredState<Mode>('ac-memory-mode', 'solo');
+  const [level, setLevel] = useStoredState<MemLevel>('ac-memory-level', 'classic', oneOf('easy', 'classic', 'hard'));
+  const [mode, setMode] = useStoredState<Mode>('ac-memory-mode', 'solo', oneOf('solo', 'duo'));
   const [pairCount, setPairCount] = useState(8); // pairs in the current deal
   const cols = pairCount > 8 ? 6 : 4;
   const rows = Math.ceil((pairCount * 2) / cols);
@@ -1484,7 +1521,9 @@ export function MemoryGame() {
     if (peekTimerRef.current) clearTimeout(peekTimerRef.current);
   }, []);
 
+  const advanceGenRef = useRef(0);
   const reset = useCallback((pc: number) => {
+    advanceGenRef.current += 1;
     genRef.current += 1;
     if (timerRef.current) clearTimeout(timerRef.current);
     if (peekTimerRef.current) clearTimeout(peekTimerRef.current);
@@ -1513,11 +1552,17 @@ export function MemoryGame() {
 
   // Re-deal when level/mode changes (including stored values loading in).
   const firstDeal = useRef(true);
+  const userDealChange = useRef(false); // chip tap vs stored value landing
   useEffect(() => {
     if (firstDeal.current) {
       firstDeal.current = false;
       if (level === 'classic' && mode === 'solo' && memPairs(level, tierRef.current) === 8) return;
     }
+    // Stored level/mode landing after the player already flipped a card
+    // must not wipe the deal under them (a chip tap still re-deals).
+    const user = userDealChange.current;
+    userDealChange.current = false;
+    if (!user && (movesRef.current > 0 || pairsRef.current > 0 || openRef.current.length > 0)) return;
     reset(memPairs(level, tierRef.current));
   }, [level, mode, reset]);
   // Tier loads async: if it arrives before the first flip, re-deal at the
@@ -1606,11 +1651,11 @@ export function MemoryGame() {
         award(duo ? 10 : 20); // completion bonus, once per deal
         if (duo) {
           const s = scoreRef.current;
-          setDuoTally((t) => ({
-            p1: (t?.p1 ?? 0) + (s.p1 > s.p2 ? 1 : 0),
-            p2: (t?.p2 ?? 0) + (s.p2 > s.p1 ? 1 : 0),
-            d: (t?.d ?? 0) + (s.p1 === s.p2 ? 1 : 0),
-          }));
+          setDuoTally((t) => { const cur = saneDuo(t); return {
+            p1: cur.p1 + (s.p1 > s.p2 ? 1 : 0),
+            p2: cur.p2 + (s.p2 > s.p1 ? 1 : 0),
+            d: cur.d + (s.p1 === s.p2 ? 1 : 0),
+          }; });
         } else {
           updateBest(Math.max(0, pairCount * 25 - movesRef.current * 5 - Math.floor(secsRef.current / 2)));
         }
@@ -1633,6 +1678,13 @@ export function MemoryGame() {
     }
   }, [pairCount, peek, award, noteSolve, updateBest, setDuoTally]);
 
+  const advancingRef = useRef(false);
+  const nextLevel = async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    const gen = advanceGenRef.current;
+    try { const lvl = await advance(); if (advanceGenRef.current === gen) reset(memPairs(level, tierForLevel(lvl))); } finally { advancingRef.current = false; }
+  };
   const duo = mode === 'duo';
   const status = won
     ? duo
@@ -1651,7 +1703,7 @@ export function MemoryGame() {
         <Row>
           <AnimatedPill label="PLAYER 1" value={duoScore.p1} />
           <AnimatedPill label="PLAYER 2" value={duoScore.p2} />
-          <AnimatedPill label="ROUNDS" value={`${duoTally?.p1 ?? 0}-${duoTally?.p2 ?? 0}`} />
+          <AnimatedPill label="ROUNDS" value={`${saneDuo(duoTally).p1}-${saneDuo(duoTally).p2}`} />
         </Row>
       ) : (
         <Row>
@@ -1660,7 +1712,7 @@ export function MemoryGame() {
           <Pill label="TIME" value={fmtTime(secs)} />
         </Row>
       )}
-      <ModeToggle mode={mode} soloLabel="Solo" onChange={setMode} />
+      <ModeToggle mode={mode} soloLabel="Solo" onChange={(m) => { userDealChange.current = true; setMode(m); }} />
       <DiffChips
         options={[
           { value: 'easy', label: `Easy · ${memPairs('easy', tier)}` },
@@ -1668,7 +1720,7 @@ export function MemoryGame() {
           { value: 'hard', label: `Hard · ${memPairs('hard', tier)}` },
         ]}
         value={level}
-        onChange={setLevel}
+        onChange={(l) => { userDealChange.current = true; setLevel(l); }}
       />
 
       <View style={[styles.memGrid, { width: cell * cols + gap * (cols - 1) }]}>
@@ -1684,7 +1736,7 @@ export function MemoryGame() {
       <Row>
         {!duo ? <Btn label={`Peek (${peeksLeft})`} small disabled={peeksLeft <= 0 || peek || won} onPress={doPeek} /> : null}
         {won ? (
-          <Btn label="Next Level" gold onPress={async () => reset(memPairs(level, tierForLevel(await advance())))} />
+          <Btn label="Next Level" gold onPress={nextLevel} />
         ) : null}
         <Btn label="New Game" small gold={!won} onPress={() => reset(memPairs(level, tier))} />
         {duo ? <Btn label="Reset Rounds" small onPress={() => { setDuoTally({ p1: 0, p2: 0, d: 0 }); reset(memPairs(level, tier)); }} /> : null}
@@ -1781,7 +1833,7 @@ const TttCell = React.memo(function TttCell({ mark, cell, inLine, hinted, isLast
     Animated.timing(lastA, { toValue: isLast && !inLine ? 1 : 0, duration: 220, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
   }, [isLast, inLine, lastA]);
   useEffect(() => {
-    if (!hinted) { hintA.setValue(0); return; }
+    if (!hinted) { Animated.timing(hintA, { toValue: 0, duration: 180, easing: Easing.out(Easing.quad), useNativeDriver: true }).start(); return; }
     const loop = Animated.loop(Animated.sequence([
       Animated.timing(hintA, { toValue: 1, duration: 420, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
       Animated.timing(hintA, { toValue: 0.25, duration: 420, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
@@ -1829,10 +1881,10 @@ export function TicTacToeGame() {
   const cell = Math.floor((avail.square - 16) / 3);
 
   const [board, setBoard] = useState<Mark[]>(() => new Array<Mark>(9).fill(''));
-  const [mode, setMode] = useStoredState<Mode>('ac-ttt-mode', 'solo');
+  const [mode, setMode] = useStoredState<Mode>('ac-ttt-mode', 'solo', oneOf('solo', 'duo'));
   const [tally, setTally] = useStoredState('ac-ttt-tally', { w: 0, d: 0, l: 0 });
   const [duoTally, setDuoTally] = useStoredState('ac-ttt-tally2p', { w: 0, d: 0, l: 0 }); // w=X rounds, l=O rounds
-  const [diff, setDiff] = useStoredState<TttDiff>('ac-ttt-diff', 'medium');
+  const [diff, setDiff] = useStoredState<TttDiff>('ac-ttt-diff', 'medium', oneOf('easy', 'medium', 'hard'));
   const diffRef = useRef(diff);
   diffRef.current = diff;
   const modeRef = useRef(mode);
@@ -1846,6 +1898,13 @@ export function TicTacToeGame() {
   const lockRef = useRef(false);
   const roundRef = useRef(0);
   const nextStarterRef = useRef<'X' | 'O'>('O'); // X opens round 1, then alternate
+  // Authoritative board/turn for tap handlers: in 2-player there is no AI
+  // lock, so two near-simultaneous taps (multi-touch) would otherwise both
+  // read the same stale board closure and one mark would overwrite the other.
+  const boardRef = useRef(board);
+  boardRef.current = board;
+  const turnRef = useRef(turn);
+  turnRef.current = turn;
 
   useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
 
@@ -1889,6 +1948,7 @@ export function TicTacToeGame() {
 
   const scheduleAi = useCallback((from: Mark[]) => {
     setAiTurn(true);
+    turnRef.current = 'O';
     setTurn('O');
     lockRef.current = true;
     const round = roundRef.current;
@@ -1901,29 +1961,34 @@ export function TicTacToeGame() {
         : tttBestMove(from);
       const after = [...from];
       after[move] = 'O';
+      boardRef.current = after;
       setBoard(after);
       setLastMove(move);
       setAiTurn(false);
       lockRef.current = false;
+      turnRef.current = 'X';
       setTurn('X');
       if (!finishIfOver(after)) playGameSound('tictac', 'move');
     }, 380);
   }, [finishIfOver]);
 
   const play = (i: number) => {
-    if (lockRef.current || aiTurn || roundOver || board[i] !== '') return;
-    const mark: 'X' | 'O' = duo ? turn : 'X';
+    const curBoard = boardRef.current;
+    if (lockRef.current || aiTurn || tttWinner(curBoard) || curBoard.every((v) => v !== '') || curBoard[i] !== '') return;
+    const mark: 'X' | 'O' = duo ? turnRef.current : 'X';
     lockRef.current = true;
     setHint(-1);
-    setHistory((h) => [...h, { board, turn: mark }]);
-    const next = [...board];
+    setHistory((h) => [...h, { board: curBoard, turn: mark }]);
+    const next = [...curBoard];
     next[i] = mark;
+    boardRef.current = next;
     setBoard(next);
     setLastMove(i);
     if (finishIfOver(next)) { lockRef.current = false; return; }
     playGameSound('tictac', 'move');
     if (duo) {
-      setTurn(mark === 'X' ? 'O' : 'X');
+      turnRef.current = mark === 'X' ? 'O' : 'X';
+      setTurn(turnRef.current);
       lockRef.current = false;
     } else {
       scheduleAi(next);
@@ -1935,6 +2000,8 @@ export function TicTacToeGame() {
     // Never after the round ends — the tally is already recorded.
     if (aiTurn || roundOver || history.length === 0) return;
     const prev = history[history.length - 1];
+    boardRef.current = prev.board;
+    turnRef.current = prev.turn;
     setBoard(prev.board);
     setTurn(prev.turn);
     setHistory(history.slice(0, -1));
@@ -1942,10 +2009,13 @@ export function TicTacToeGame() {
     setHint(-1);
   };
 
+  const advanceGenRef = useRef(0);
   const newRound = useCallback((forMode: Mode) => {
+    advanceGenRef.current += 1;
     roundRef.current += 1;
     if (timerRef.current) clearTimeout(timerRef.current);
     const empty = new Array<Mark>(9).fill('');
+    boardRef.current = empty;
     setBoard(empty);
     setHint(-1);
     setHistory([]);
@@ -1955,6 +2025,7 @@ export function TicTacToeGame() {
     // Alternate who opens — first move is a real advantage in TTT.
     const starter = nextStarterRef.current;
     nextStarterRef.current = starter === 'X' ? 'O' : 'X';
+    turnRef.current = starter;
     setTurn(starter);
     if (forMode === 'solo' && starter === 'O') scheduleAi(empty);
   }, [scheduleAi]);
@@ -1970,7 +2041,25 @@ export function TicTacToeGame() {
     if (d === diff) return;
     setDiff(d);
     diffRef.current = d;
-    if (board.some((v) => v !== '') && !roundOver) newRound('solo'); // no mid-round strength swap
+    if (boardRef.current.some((v) => v !== '') && !roundOver) newRound('solo'); // no mid-round strength swap
+  };
+  // Stored mode landing after the player already started a round must not
+  // flip the game type mid-round: keep the mode they are playing. On an
+  // untouched board, adopt it with a fresh round.
+  useEffect(() => {
+    if (modeRef.current === mode) return;
+    if (boardRef.current.some((v) => v !== '')) { setMode(modeRef.current); return; }
+    modeRef.current = mode;
+    nextStarterRef.current = 'X';
+    newRound(mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
+  const advancingRef = useRef(false);
+  const nextLevel = async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    const gen = advanceGenRef.current;
+    try { await advance(); if (advanceGenRef.current === gen) newRound(modeRef.current); } finally { advancingRef.current = false; }
   };
 
   const status = win
@@ -2029,7 +2118,7 @@ export function TicTacToeGame() {
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHint(tttHintMove(board))} /> : null}
         <Btn label="Undo" small disabled={aiTurn || roundOver || history.length === 0} onPress={undo} />
         {win && (duo || win.mark === 'X') ? (
-          <Btn label="Next Level" gold onPress={async () => { await advance(); newRound(mode); }} />
+          <Btn label="Next Level" gold onPress={nextLevel} />
         ) : null}
         <Btn label="New Round" small gold={!(win && (duo || win.mark === 'X'))} onPress={() => newRound(mode)} />
         <Btn
@@ -2261,10 +2350,17 @@ const DiscView = React.memo(function DiscView({ disc, animateDrop, row, cell, hi
   const ty = useRef(new Animated.Value(animateDrop ? -(row + 1) * cell : 0)).current;
   const pulse = useRef(new Animated.Value(1)).current;
   const ghostA = useRef(new Animated.Value(0)).current;
+  const wasDropping = useRef(false);
   useEffect(() => {
-    if (!animateDrop) return;
+    // Only the false->true edge starts a fall. The old cleanup stopped the
+    // animation when animateDrop flipped back (next disc dropped ~430ms
+    // later, mid-fall for low rows), teleporting this disc to its slot;
+    // a resize mid-fall likewise must not restart it from the top.
+    if (!animateDrop) { wasDropping.current = false; return; }
+    if (wasDropping.current) return;
+    wasDropping.current = true;
     ty.setValue(-(row + 1) * cell);
-    const anim = Animated.sequence([
+    Animated.sequence([
       Animated.timing(ty, {
         toValue: 0, duration: 130 + row * 48,
         easing: Easing.in(Easing.quad), useNativeDriver: true, // gravity: speeds up as it falls
@@ -2274,9 +2370,7 @@ const DiscView = React.memo(function DiscView({ disc, animateDrop, row, cell, hi
         easing: Easing.out(Easing.quad), useNativeDriver: true, // one small rebound
       }),
       Animated.spring(ty, { toValue: 0, useNativeDriver: true, speed: 30, bounciness: 8 }),
-    ]);
-    anim.start();
-    return () => anim.stop();
+    ]).start();
   }, [animateDrop, row, cell, ty]);
   useEffect(() => {
     if (!highlighted) {
@@ -2292,7 +2386,7 @@ const DiscView = React.memo(function DiscView({ disc, animateDrop, row, cell, hi
   }, [highlighted, pulse]);
   useEffect(() => {
     if (ghost) Animated.spring(ghostA, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start();
-    else ghostA.setValue(0);
+    else Animated.timing(ghostA, { toValue: 0, duration: 140, easing: Easing.out(Easing.quad), useNativeDriver: true }).start();
   }, [ghost, ghostA]);
   return (
     <View style={[styles.c4Slot, { width: cell, height: cell }]}>
@@ -2359,10 +2453,10 @@ export function Connect4Game() {
   const cell = Math.max(34, Math.floor(Math.min((avail.w - 16) / C4_COLS, (avail.h - 30) / C4_ROWS)));
 
   const [board, setBoard] = useState<Disc[]>(() => new Array<Disc>(C4_COLS * C4_ROWS).fill(0));
-  const [mode, setMode] = useStoredState<Mode>('ac-c4-mode', 'solo');
+  const [mode, setMode] = useStoredState<Mode>('ac-c4-mode', 'solo', oneOf('solo', 'duo'));
   const [tally, setTally] = useStoredState('ac-c4-tally', { w: 0, d: 0, l: 0 });
   const [duoTally, setDuoTally] = useStoredState('ac-c4-tally2p', { w: 0, d: 0, l: 0 }); // w=P1, l=P2
-  const [diff, setDiff] = useStoredState<C4Diff>('ac-c4-diff', 'medium');
+  const [diff, setDiff] = useStoredState<C4Diff>('ac-c4-diff', 'medium', oneOf('easy', 'medium', 'hard'));
   const diffRef = useRef(diff);
   diffRef.current = diff;
   const modeRef = useRef(mode);
@@ -2374,12 +2468,13 @@ export function Connect4Game() {
   const [hintCol, setHintCol] = useState(-1);
   const [hoverCol, setHoverCol] = useState(-1);
   const [history, setHistory] = useState<{ board: Disc[]; lastMove: number; turn: 1 | 2 }[]>([]);
-  const moveNo = board.filter((v) => v !== 0).length;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lockRef = useRef(false);
   const roundRef = useRef(0);
   const nextStarterRef = useRef<1 | 2>(2); // P1 opens round 1, then alternate
+  const boardRef = useRef(board);
+  boardRef.current = board;
 
   useEffect(() => () => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -2459,6 +2554,9 @@ export function Connect4Game() {
 
   const undo = () => {
     if (aiTurn || roundOver || history.length === 0) return;
+    // Cancel the brief post-drop lock too, or the next tap is swallowed.
+    if (lockTimerRef.current) clearTimeout(lockTimerRef.current);
+    lockRef.current = false;
     const prev = history[history.length - 1];
     setBoard(prev.board);
     setLastMove(prev.lastMove);
@@ -2468,7 +2566,9 @@ export function Connect4Game() {
     setHintCol(-1);
   };
 
+  const advanceGenRef = useRef(0);
   const newRound = useCallback((forMode: Mode) => {
+    advanceGenRef.current += 1;
     roundRef.current += 1;
     if (timerRef.current) clearTimeout(timerRef.current);
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current);
@@ -2498,7 +2598,23 @@ export function Connect4Game() {
     if (d === diff) return;
     setDiff(d);
     diffRef.current = d;
-    if (board.some((v) => v !== 0) && !roundOver) newRound('solo');
+    if (boardRef.current.some((v) => v !== 0) && !roundOver) newRound('solo');
+  };
+  // Stored mode landing mid-round must not flip the game type (see TTT).
+  useEffect(() => {
+    if (modeRef.current === mode) return;
+    if (boardRef.current.some((v) => v !== 0)) { setMode(modeRef.current); return; }
+    modeRef.current = mode;
+    nextStarterRef.current = 1;
+    newRound(mode);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
+  const advancingRef = useRef(false);
+  const nextLevel = async () => {
+    if (advancingRef.current) return;
+    advancingRef.current = true;
+    const gen = advanceGenRef.current;
+    try { await advance(); if (advanceGenRef.current === gen) newRound(modeRef.current); } finally { advancingRef.current = false; }
   };
 
   const status = p1Line
@@ -2560,7 +2676,7 @@ export function Connect4Game() {
                   const i = c4Idx(row, col);
                   return (
                     <DiscView
-                      key={`${i}-${board[i] !== 0 && i === dropIdx ? moveNo : 0}`}
+                      key={i}
                       disc={board[i]}
                       row={row}
                       cell={cell}
@@ -2582,7 +2698,7 @@ export function Connect4Game() {
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHintCol(c4HintMove(board))} /> : null}
         <Btn label="Undo" small disabled={aiTurn || roundOver || history.length === 0} onPress={undo} />
         {winLine && (duo || p1Line) ? (
-          <Btn label="Next Level" gold onPress={async () => { await advance(); newRound(mode); }} />
+          <Btn label="Next Level" gold onPress={nextLevel} />
         ) : null}
         <Btn label="New Round" small gold={!(winLine && (duo || p1Line))} onPress={() => newRound(mode)} />
         <Btn
