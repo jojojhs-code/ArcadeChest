@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Animated, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2, shadow } from '../theme';
-import { Banner, Pill, Row, buzz, rnd, saveBest, shuffle } from '../ui';
+import { Banner, Pill, Row, buzz, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { LevelBar, useLevel, useMotivation } from '../progress';
 
 /**
  * Height-aware one-screen layout. The app shell reserves ~106px for its header
@@ -141,8 +143,81 @@ function makeSudoku(removeTarget = 40) {
   return { solution, board, given };
 }
 
+/* Resume-an-unfinished-puzzle persistence + coin hint tokens (hub shop).
+   Free hints per puzzle; beyond that each hint spends 1 token. */
+const SUDOKU_SAVE_KEY = 'ac-sudoku-game';
+const HINT_TOKENS_KEY = 'ac-hint-tokens';
+const SUDOKU_FREE_HINTS = 3;
+const sIsInt = (v: unknown, lo: number, hi: number): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= lo && v <= hi;
+const sValidDigits = (v: unknown, lo: number): v is number[] =>
+  Array.isArray(v) && v.length === 81 && v.every((n) => sIsInt(n, lo, 9));
+const sValidNotes = (v: unknown): v is number[][] =>
+  Array.isArray(v) && v.length === 81 && v.every((ns) =>
+    Array.isArray(ns) && ns.length <= 9 && ns.every((n) => sIsInt(n, 1, 9))
+    && new Set(ns).size === ns.length);
+function sValidSolution(v: unknown): v is number[] {
+  if (!sValidDigits(v, 1)) return false;
+  const unitOk = (idx: number[]) => new Set(idx.map((i) => v[i])).size === 9;
+  for (let k = 0; k < 9; k++) {
+    if (!unitOk(Array.from({ length: 9 }, (_, j) => k * 9 + j))) return false;
+    if (!unitOk(Array.from({ length: 9 }, (_, j) => j * 9 + k))) return false;
+    const br = Math.floor(k / 3) * 3, bc = (k % 3) * 3;
+    if (!unitOk(Array.from({ length: 9 }, (_, j) => (br + Math.floor(j / 3)) * 9 + bc + (j % 3)))) return false;
+  }
+  return true;
+}
+type SudokuSave = {
+  diff: SudokuDiff; tierSnap: number; solution: number[]; initial: number[];
+  given: boolean[]; board: number[]; notes: number[][]; notesMode: boolean;
+  hints: number; secs: number; sel: number; mistakes: number;
+  history: { board: number[]; notes: number[][] }[]; rewarded: number[];
+};
+function sParseSave(raw: string | null): SudokuSave | null {
+  if (!raw) return null;
+  try {
+    const g = JSON.parse(raw) as Partial<SudokuSave>;
+    if (!g || typeof g !== 'object') return null;
+    if (g.diff !== 'Easy' && g.diff !== 'Medium' && g.diff !== 'Hard') return null;
+    if (!sIsInt(g.tierSnap, 0, 99) || !sIsInt(g.hints, 0, 1000) || !sIsInt(g.secs, 0, 3599)) return null;
+    if (!sIsInt(g.sel, -1, 80) || !sIsInt(g.mistakes, 0, 4)) return null; // 5 = lost, finished
+    if (typeof g.notesMode !== 'boolean') return null;
+    if (!sValidSolution(g.solution) || !sValidDigits(g.initial, 0) || !sValidDigits(g.board, 0)) return null;
+    if (!Array.isArray(g.given) || g.given.length !== 81 || !g.given.every((b) => typeof b === 'boolean')) return null;
+    if (!sValidNotes(g.notes)) return null;
+    if (!Array.isArray(g.history) || g.history.length > 100
+      || !g.history.every((h) => !!h && sValidDigits(h.board, 0) && sValidNotes(h.notes))) return null;
+    if (!Array.isArray(g.rewarded) || !g.rewarded.every((n) => sIsInt(n, 0, 80))) return null;
+    for (let i = 0; i < 81; i++) {
+      // Givens are exactly the pre-filled clues and can never change.
+      if (g.given[i] !== (g.initial[i] !== 0)) return null;
+      if (g.given[i] && (g.initial[i] !== g.solution[i] || g.board[i] !== g.solution[i])) return null;
+    }
+    if (g.board.every((v, i) => v === g.solution![i])) return null; // already won
+    return g as SudokuSave;
+  } catch { return null; }
+}
+/** Token balance is stored as a plain number; tolerate a JSON-encoded one. */
+async function loadHintTokens(): Promise<number> {
+  try {
+    const raw = await AsyncStorage.getItem(HINT_TOKENS_KEY);
+    if (raw == null) return 0;
+    let v: unknown = raw;
+    try { v = JSON.parse(raw); } catch {}
+    const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  } catch { return 0; }
+}
+
 export function SudokuGame() {
   const { bw, avail, compact } = useLayout();
+  const lvl = useLevel('sudoku');
+  const { noteSolve, splash } = useMotivation();
+  // Tier is snapshotted when a puzzle starts: levelling up mid-puzzle must
+  // not change the givens under the player. Higher tier = slowly fewer givens.
+  const [tierSnap, setTierSnap] = useState(0);
+  const rewardedRef = useRef<Set<number>>(new Set());
+  const removeFor = (d: SudokuDiff, tier: number) => Math.min(54, SUDOKU_REMOVE[d] + tier);
   const [diff, setDiff] = useState<SudokuDiff>('Medium');
   const [game, setGame] = useState(() => makeSudoku(SUDOKU_REMOVE.Medium));
   const [board, setBoard] = useState<number[]>(game.board);
@@ -153,9 +228,17 @@ export function SudokuGame() {
   const [sel, setSel] = useState(-1);
   const [mistakes, setMistakes] = useState(0);
   const [history, setHistory] = useState<{ board: number[]; notes: number[][] }[]>([]);
+  const [hintTokens, setHintTokens] = useState(0);
+  const [hintMsg, setHintMsg] = useState('');
+  const [hydrated, setHydrated] = useState(false);
+  const dirtyRef = useRef(false);     // player acted before the save loaded
+  const restoredRef = useRef(false);  // resumed puzzle: tier re-deal must not wipe it
+  const hintBusyRef = useRef(false);
   const wonRef = useRef(false);
   const pushHistory = () => setHistory((h) => [...h.slice(-99), { board, notes }]);
   const undo = () => {
+    if (hintBusyRef.current) return; // token spend in flight
+    dirtyRef.current = true;
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
@@ -185,13 +268,60 @@ export function SudokuGame() {
 
   const filled = board.filter((v) => v !== 0).length;
   const won = filled === 81 && conflicts.size === 0;
+  // First load: once the saved level arrives, re-deal an untouched puzzle at
+  // the real tier (later tier-ups only affect the next New Game).
+  const pristine = filled === game.given.filter(Boolean).length && mistakes === 0 && hints === 0;
+  useEffect(() => {
+    if (!restoredRef.current && lvl.tier > 0 && tierSnap === 0 && pristine) newGame(diff, lvl.tier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lvl.tier]);
   const lost = !won && mistakes >= 5;
   const over = won || lost;
+
+  // Restore an unfinished puzzle (and the hint-token balance) on mount.
+  useEffect(() => {
+    let alive = true;
+    loadHintTokens().then((n) => { if (alive) setHintTokens(n); });
+    AsyncStorage.getItem(SUDOKU_SAVE_KEY)
+      .then((raw) => {
+        if (!alive || dirtyRef.current) return;
+        const g = sParseSave(raw);
+        if (!g) { if (raw) AsyncStorage.removeItem(SUDOKU_SAVE_KEY).catch(() => {}); return; }
+        restoredRef.current = true;
+        rewardedRef.current = new Set(g.rewarded);
+        wonRef.current = false;
+        setTierSnap(g.tierSnap); setDiff(g.diff);
+        setGame({ solution: g.solution, board: g.initial, given: g.given });
+        setBoard(g.board); setNotes(g.notes); setNotesMode(g.notesMode);
+        setHints(g.hints); setSecs(g.secs); setSel(g.sel);
+        setMistakes(g.mistakes); setHistory(g.history);
+        setHintMsg('Welcome back — puzzle resumed!');
+      })
+      .catch(() => {})
+      .finally(() => { if (alive) setHydrated(true); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist the full puzzle on every change; a won/lost puzzle clears the
+  // save instead, so only unfinished puzzles ever resume.
+  useEffect(() => {
+    if (!hydrated) return;
+    if (over) { AsyncStorage.removeItem(SUDOKU_SAVE_KEY).catch(() => {}); return; }
+    const save: SudokuSave = {
+      diff, tierSnap, solution: game.solution, initial: game.board, given: game.given,
+      board, notes, notesMode, hints, secs, sel, mistakes, history,
+      rewarded: [...rewardedRef.current],
+    };
+    AsyncStorage.setItem(SUDOKU_SAVE_KEY, JSON.stringify(save)).catch(() => {});
+  }, [hydrated, over, diff, tierSnap, game, board, notes, notesMode, hints, secs, sel, mistakes, history]);
 
   useEffect(() => {
     if (won && !wonRef.current) {
       wonRef.current = true;
       buzz('success');
+      playGameSound('sudoku', 'win');
+      lvl.award(30 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Medium' ? 10 : 0));
       const base = diff === 'Hard' ? 1600 : diff === 'Medium' ? 1200 : 800;
       saveBest('sudoku', Math.max(100, base - mistakes * 50 - hints * 75 - Math.floor(secs / 10)));
     }
@@ -203,8 +333,14 @@ export function SudokuGame() {
     return () => clearInterval(t);
   }, [over]);
 
-  const newGame = (d: SudokuDiff = diff) => {
-    const g = makeSudoku(SUDOKU_REMOVE[d]);
+  const newGame = (d: SudokuDiff = diff, tier: number = lvl.tier) => {
+    if (hintBusyRef.current) return; // token spend in flight
+    dirtyRef.current = true; restoredRef.current = false;
+    AsyncStorage.removeItem(SUDOKU_SAVE_KEY).catch(() => {}); // clear old save; effect saves the fresh puzzle
+    setHintMsg('');
+    setTierSnap(tier);
+    rewardedRef.current = new Set();
+    const g = makeSudoku(removeFor(d, tier));
     setDiff(d);
     setGame(g);
     setBoard(g.board);
@@ -232,10 +368,13 @@ export function SudokuGame() {
   };
 
   const place = (d: number) => {
+    if (hintBusyRef.current) return; // token spend in flight
+    dirtyRef.current = true;
     if (sel < 0 || game.given[sel] || over) return;
+    setHintMsg('');
     // A digit already placed 9 times is complete; placing it again can only
     // create a conflict (and farm mistakes), so refuse it.
-    if (d !== 0 && board[sel] !== d && board.filter((v) => v === d).length >= 9) { buzz('error'); return; }
+    if (d !== 0 && board[sel] !== d && board.filter((v) => v === d).length >= 9) { buzz('error'); playGameSound('sudoku', 'error'); return; }
     if (notesMode && d !== 0) {
       if (board[sel] !== 0) return;
       pushHistory();
@@ -243,6 +382,7 @@ export function SudokuGame() {
         prev.map((ns, j) => (j !== sel ? ns : ns.includes(d) ? ns.filter((n) => n !== d) : [...ns, d].sort((a, b) => a - b))),
       );
       buzz('light');
+      playGameSound('sudoku', 'tap');
       return;
     }
     if (board[sel] === d) {
@@ -263,15 +403,40 @@ export function SudokuGame() {
     if (d !== 0 && d !== game.solution[sel] && !prevWrong) {
       setMistakes((m) => m + 1);
       buzz('error');
-    } else buzz('light');
+      playGameSound('sudoku', 'error');
+    } else if (d !== 0 && d === game.solution[sel]) {
+      buzz('light');
+      playGameSound('sudoku', 'success');
+      noteSolve();
+      // XP once per cell per puzzle: erase/undo/re-place cannot farm it.
+      if (!rewardedRef.current.has(sel)) { rewardedRef.current.add(sel); lvl.award(2); }
+    } else { buzz('light'); playGameSound('sudoku', 'tap'); }
   };
 
-  const useHint = () => {
-    if (over) return;
+  const useHint = async () => {
+    dirtyRef.current = true;
+    if (over || hintBusyRef.current) return;
     // Reveal the selected cell if it is empty/wrong, else the first empty/wrong cell.
     let i = sel >= 0 && !game.given[sel] && board[sel] !== game.solution[sel] ? sel : -1;
     if (i < 0) i = board.findIndex((v, j) => !game.given[j] && v !== game.solution[j]);
     if (i < 0) return;
+    if (hints >= SUDOKU_FREE_HINTS) {
+      // Free hints exhausted: spend 1 coin hint token (fresh read, so a
+      // hub-shop purchase is honoured), else point at the shop.
+      hintBusyRef.current = true;
+      const tokens = await loadHintTokens();
+      setHintTokens(tokens);
+      if (tokens <= 0) {
+        hintBusyRef.current = false;
+        buzz('error'); playGameSound('sudoku', 'error');
+        setHintMsg('No free hints left — buy hint tokens in the hub shop.');
+        return;
+      }
+      await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
+      setHintTokens(tokens - 1);
+      hintBusyRef.current = false;
+    }
+    setHintMsg('');
     pushHistory();
     const d = game.solution[i];
     const next = [...board];
@@ -280,15 +445,18 @@ export function SudokuGame() {
     setNotes((prev) => clearPeerNotes(i, d, prev.map((ns, j) => (j === i ? [] : ns))));
     setSel(i);
     setHints((h) => h + 1);
+    rewardedRef.current.add(i);
     buzz('success');
+    playGameSound('sudoku', 'move');
   };
 
-  const cell = Math.max(26, Math.min(46, Math.floor(Math.min(bw, avail - (compact ? 276 : 294)) / 9)));
+  const cell = Math.max(26, Math.min(46, Math.floor(Math.min(bw, avail - (compact ? 318 : 336)) / 9))); // +42 reserves LevelBar
   const selVal = sel >= 0 ? board[sel] : 0;
   const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 
   return (
     <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+      <LevelBar gameId="sudoku" />
       <Row>
         <Pill label="TIME" value={clock} />
         <Pill label="MISTAKES" value={`${mistakes}/5`} />
@@ -299,7 +467,7 @@ export function SudokuGame() {
           <Chip key={d} label={d === 'Medium' ? 'Med' : d} on={diff === d} onPress={() => newGame(d)} />
         ))}
         <Chip label="✎ Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
-        <Chip label={`Hint·${hints}`} onPress={useHint} />
+        <Chip label={hints < SUDOKU_FREE_HINTS ? `Hint·${SUDOKU_FREE_HINTS - hints}` : `Hint·${hintTokens}`} onPress={useHint} />
         <Chip label="↩ Undo" onPress={undo} />
       </View>
       <View style={{ position: 'relative' }}>
@@ -316,7 +484,7 @@ export function SudokuGame() {
               key={i}
               accessibilityRole="button"
               accessibilityLabel={`Row ${r + 1} column ${c + 1}${v ? `, ${v}` : ', empty'}${game.given[i] ? ', clue' : ''}`}
-              onPress={() => setSel(i)}
+              onPress={() => { if (i !== sel) playGameSound('sudoku', 'tap'); setSel(i); }}
               style={{
                 width: cell,
                 height: cell,
@@ -364,7 +532,7 @@ export function SudokuGame() {
       {lost ? <Overlay text="5 mistakes — game over. Tap New Game!" tone="red" /> : null}
       </View>
       <Text style={styles.hint} numberOfLines={1}>
-        {over
+        {!over && hintMsg ? hintMsg : over
           ? won ? 'Tap New Game for another puzzle' : 'Out of mistakes — tap New Game to retry'
           : notesMode
           ? 'Notes mode: tap numbers to pencil-mark the gold cell'
@@ -397,8 +565,9 @@ export function SudokuGame() {
         </Pressable>
       </View>
       <View style={styles.actionRow}>
-        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
       </View>
+      {splash}
     </View>
   );
 }
@@ -442,8 +611,20 @@ function flood(next: MCell[], i: number, rows: number, cols: number) {
 
 export function MinesweeperGame() {
   const { bw, avail, compact } = useLayout();
+  const lvl = useLevel('mines');
+  const { noteSolve, splash } = useMotivation();
   const [diff, setDiff] = useState<MineDiff>('Easy');
-  const cfg = MINE_CFG[diff];
+  // Tier snapshotted per field (a mid-game level-up must not resize the
+  // board): slowly more mines, +1 column from tier 4, +1 row from tier 7.
+  const [tierSnap, setTierSnap] = useState(0);
+  const awardedTilesRef = useRef(0);
+  const scaledCfg = (d: MineDiff, tier: number) => {
+    const b = MINE_CFG[d];
+    const cols = b.cols + (tier >= 4 ? 1 : 0);
+    const rows = b.rows + (tier >= 7 ? 1 : 0);
+    return { ...b, rows, cols, mines: Math.min(rows * cols - 9, b.mines + Math.floor(tier * 0.8)) };
+  };
+  const cfg = scaledCfg(diff, tierSnap);
   const total = cfg.rows * cfg.cols;
   const safeTotal = total - cfg.mines;
   const [cells, setCells] = useState<MCell[]>(() =>
@@ -463,11 +644,17 @@ export function MinesweeperGame() {
     return () => clearInterval(t);
   }, [started, over]);
 
+  useEffect(() => {
+    if (lvl.tier > 0 && tierSnap === 0 && !started && cells.every((c) => !c.flag && !c.rev)) newGame(diff, lvl.tier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lvl.tier]);
   const flags = cells.filter((c) => c.flag).length;
   const revealed = cells.filter((c) => c.rev && !c.mine).length;
 
-  const newGame = (d: MineDiff = diff) => {
-    const c = MINE_CFG[d];
+  const newGame = (d: MineDiff = diff, tier: number = lvl.tier) => {
+    setTierSnap(tier);
+    awardedTilesRef.current = 0;
+    const c = scaledCfg(d, tier);
     setDiff(d);
     setCells(Array.from({ length: c.rows * c.cols }, () => ({ mine: false, rev: false, flag: false, n: 0 })));
     setStarted(false);
@@ -483,6 +670,7 @@ export function MinesweeperGame() {
     if (over || cells[i].rev) return;
     if (!cells[i].flag && flags >= cfg.mines) {
       buzz('error');
+      playGameSound('mines', 'error');
       return;
     }
     const next = cells.map((c) => ({ ...c }));
@@ -490,6 +678,7 @@ export function MinesweeperGame() {
     setCells(next);
     if (hintIdx === i) setHintIdx(-1);
     buzz('light');
+    playGameSound('mines', 'tap');
   };
 
   /** Commit a dug board: handles the loss reveal, the win check and scoring in one update. */
@@ -502,16 +691,28 @@ export function MinesweeperGame() {
       setCells(next);
       setOver('lose');
       buzz('error');
+      playGameSound('mines', 'error');
       return;
     }
     buzz('light');
-    if (next.filter((c) => c.rev && !c.mine).length === safeTotal) {
+    playGameSound('mines', 'move');
+    const revealedNow = next.filter((c) => c.rev && !c.mine).length;
+    if (revealedNow > revealed) noteSolve();
+    // XP per 10 newly cleared safe tiles, on a high-water mark (no farming).
+    const milestones = Math.floor(revealedNow / 10);
+    if (milestones > awardedTilesRef.current) {
+      lvl.award((milestones - awardedTilesRef.current) * 3);
+      awardedTilesRef.current = milestones;
+    }
+    if (revealedNow === safeTotal) {
       next.forEach((c) => {
         if (c.mine) c.flag = true;
       });
       setCells(next);
       setOver('win');
       buzz('success');
+      playGameSound('mines', 'win');
+      lvl.award(40 + tierSnap * 4 + (diff === 'Hard' ? 25 : diff === 'Medium' ? 12 : 0));
       saveBest('minesweeper', Math.max(100, cfg.base - secs * 5 - hints * 50));
       return;
     }
@@ -558,6 +759,7 @@ export function MinesweeperGame() {
   const useHint = () => {
     if (over || !started || hints >= MINE_HINTS_MAX) {
       buzz('error');
+      playGameSound('mines', 'error');
       return;
     }
     const safe = cells.map((c, i) => ({ c, i })).filter(({ c }) => !c.rev && !c.flag && !c.mine);
@@ -568,20 +770,23 @@ export function MinesweeperGame() {
     setHintIdx(pool[rnd(pool.length)].i);
     setHints((h) => h + 1);
     buzz('success');
+    playGameSound('mines', 'success');
   };
 
-  const cell = Math.max(22, Math.min(Math.floor((bw - 6) / cfg.cols), Math.floor((avail - (compact ? 213 : 231)) / cfg.rows)));
+  const cell = Math.max(22, Math.min(Math.floor((bw - 6) / cfg.cols), Math.floor((avail - (compact ? 255 : 273)) / cfg.rows))); // +42 reserves LevelBar
   return (
     <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+      <LevelBar gameId="mines" />
       <Row>
         <Pill label="MINES LEFT" value={cfg.mines - flags} />
         <Pill label="TIME" value={`${secs}s`} />
         <Pill label="CLEARED" value={`${revealed}/${safeTotal}`} />
       </Row>
       <View style={styles.chipRow}>
-        {(['Easy', 'Medium', 'Hard'] as MineDiff[]).map((d) => (
-          <Chip key={d} label={`${d === 'Medium' ? 'Med' : d} ${MINE_CFG[d].cols}×${MINE_CFG[d].rows}·${MINE_CFG[d].mines}`} on={diff === d} onPress={() => newGame(d)} />
-        ))}
+        {(['Easy', 'Medium', 'Hard'] as MineDiff[]).map((d) => {
+          const c = scaledCfg(d, tierSnap);
+          return <Chip key={d} label={`${d === 'Medium' ? 'Med' : d} ${c.cols}×${c.rows}·${c.mines}`} on={diff === d} onPress={() => { playGameSound('mines', 'tap'); newGame(d); }} />;
+        })}
       </View>
       <View style={{ position: 'relative' }}>
       <View style={[styles.mineBoard, { width: cell * cfg.cols + 6, height: cell * cfg.rows + 6 }]}>
@@ -631,8 +836,9 @@ export function MinesweeperGame() {
       <View style={styles.actionRow}>
         <ActionBtn label={flagMode ? '⚑ Flag: ON' : '⚑ Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
         <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX || !!over} onPress={useHint} />
-        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
       </View>
+      {splash}
     </View>
   );
 }
@@ -641,6 +847,9 @@ export function MinesweeperGame() {
 
 type Card = { id: number; suit: number; rank: number; up: boolean };
 type Sel = { src: 'waste' | 'tab' | 'found'; col: number; idx: number } | null;
+type DragHover = { kind: 'found' | 'tab'; col: number; valid: boolean } | null;
+type DragInfo = { sel: NonNullable<Sel>; cards: Card[]; origin: { x: number; y: number }; offUp: number };
+type Rect = { x: number; y: number; width: number; height: number };
 type SolState = { stock: Card[]; waste: Card[]; tab: Card[][]; found: Card[][]; moves: number };
 
 const SUITS = ['♠', '♥', '♦', '♣'];
@@ -715,16 +924,67 @@ function sendToFoundation(s: SolState, sel: NonNullable<Sel>): SolState | null {
   return null;
 }
 
+/** A tableau suffix is draggable only as a properly built sequence. */
+function isValidSequence(cards: Card[]): boolean {
+  return cards.length > 0 && cards.every((c) => c.up)
+    && cards.every((c, i) => i === 0 || (c.rank === cards[i - 1].rank - 1 && isRed(c) !== isRed(cards[i - 1])));
+}
+
 export function SolitaireGame() {
   const { bw, avail, compact } = useLayout();
+  const lvl = useLevel('solitaire');
+  const { noteSolve, splash } = useMotivation();
+  // Tier snapshotted per deal: higher tiers deal Draw 3 more often and raise
+  // the foundation target that pays a bonus.
+  const [tierSnap, setTierSnap] = useState(0);
+  const maxFoundRef = useRef(0);
+  const targetPaidRef = useRef(false);
+  const suggestedDraw = (tier: number): 1 | 3 => (tier >= 6 ? 3 : tier >= 3 && rnd(2) === 0 ? 3 : 1);
+  const target = Math.min(52, 26 + tierSnap * 3);
   const [st, setSt] = useState<SolState>(dealSolitaire);
   const [sel, setSel] = useState<Sel>(null);
   const [history, setHistory] = useState<SolState[]>([]);
   const [drawMode, setDrawMode] = useState<1 | 3>(1);
   const [hintMsg, setHintMsg] = useState('');
+  /* Drag-and-drop: the lifted card/stack lives in an overlay positioned from
+     its measured origin (page coords minus the root's page coords) and moved
+     purely by Animated translation, so it keeps the exact grab offset and
+     never re-renders per move. Only drag start/end and hover-target changes
+     touch state, which keeps the swap original<->overlay in one render. */
+  const [drag, setDrag] = useState<DragInfo | null>(null);
+  const [hover, setHover] = useState<DragHover>(null);
+  const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const dragScale = useRef(new Animated.Value(1)).current;
+  const rootRef = useRef<View>(null);
+  const rootPageRef = useRef({ x: 0, y: 0 });
+  const foundRefs = useRef<(View | null)[]>([]);
+  const tabRefs = useRef<(View | null)[]>([]);
+  const foundRectsRef = useRef<(Rect | null)[]>([null, null, null, null]);
+  const tabRectsRef = useRef<(Rect | null)[]>([null, null, null, null, null, null, null]);
+  const dragRef = useRef<null | {
+    sel: NonNullable<Sel>; cards: Card[]; originPage: { x: number; y: number };
+    originLocal: { x: number; y: number } | null; active: boolean; locked: boolean; hoverKey: string;
+  }>(null);
+  const stRef = useRef(st);
+  useEffect(() => { stRef.current = st; }, [st]);
+  /** Re-measure drop targets in page coords (layout + every drag grant, so
+      scrolling/layout shifts between deals cannot stale the rects). */
+  const measureTargets = () => {
+    rootRef.current?.measureInWindow((x, y) => { rootPageRef.current = { x, y }; });
+    foundRefs.current.forEach((v, i) => v?.measureInWindow((x, y, width, height) => { foundRectsRef.current[i] = { x, y, width, height }; }));
+    tabRefs.current.forEach((v, i) => v?.measureInWindow((x, y, width, height) => { tabRectsRef.current[i] = { x, y, width, height }; }));
+  };
+  const cancelDrag = () => {
+    dragRef.current = null;
+    dragPos.stopAnimation();
+    dragScale.stopAnimation();
+    setDrag(null);
+    setHover(null);
+  };
   // Snapshots share card objects safely: every move replaces cards instead of mutating them.
   const pushHistory = () => setHistory((h) => [...h.slice(-99), cloneSol(st)]);
   const undo = () => {
+    cancelDrag();
     const last = history[history.length - 1];
     if (!last) return;
     setHistory((h) => h.slice(0, -1));
@@ -734,6 +994,7 @@ export function SolitaireGame() {
     setHintMsg('');
     wonRef.current = false;
     buzz('light');
+    playGameSound('solitaire', 'tap');
   };
   const lastTap = useRef<{ id: number; t: number }>({ id: -1, t: 0 });
   const wonRef = useRef(false);
@@ -741,16 +1002,39 @@ export function SolitaireGame() {
   const foundCount = st.found.reduce((a, p) => a + p.length, 0);
   const won = foundCount === 52;
 
+  // XP on a foundation high-water mark: undo + re-send cannot farm it.
+  useEffect(() => {
+    if (foundCount > maxFoundRef.current) {
+      lvl.award((foundCount - maxFoundRef.current) * 2);
+      maxFoundRef.current = foundCount;
+      noteSolve();
+      if (foundCount >= target && !targetPaidRef.current) {
+        targetPaidRef.current = true;
+        lvl.award(15 + tierSnap * 2);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [foundCount]);
+  useEffect(() => {
+    if (lvl.tier > 0 && tierSnap === 0 && st.moves === 0) newGame(undefined, lvl.tier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lvl.tier]);
   useEffect(() => {
     if (won && !wonRef.current) {
       wonRef.current = true;
       buzz('success');
+      playGameSound('solitaire', 'win');
+      lvl.award(50 + tierSnap * 5 + (drawMode === 3 ? 25 : 0));
       saveBest('solitaire', Math.max(100, (drawMode === 3 ? 2600 : 2000) - st.moves * 5));
     }
   }, [won, st.moves, drawMode]);
 
-  const newGame = (mode: 1 | 3 = drawMode) => {
-    setDrawMode(mode);
+  const newGame = (mode?: 1 | 3, tier: number = lvl.tier) => {
+    cancelDrag();
+    setTierSnap(tier);
+    maxFoundRef.current = 0;
+    targetPaidRef.current = false;
+    setDrawMode(mode ?? suggestedDraw(tier));
     setSt(dealSolitaire());
     setSel(null);
     setHistory([]);
@@ -759,6 +1043,7 @@ export function SolitaireGame() {
   };
 
   const drawStock = () => {
+    cancelDrag();
     if (won) return;
     const next = cloneSol(st);
     if (next.stock.length) {
@@ -776,9 +1061,11 @@ export function SolitaireGame() {
     setSel(null);
     setHintMsg('');
     buzz('light');
+    playGameSound('solitaire', 'flip');
   };
 
   const auto = () => {
+    cancelDrag();
     let cur = st;
     let moved = true;
     let guard = 0;
@@ -810,7 +1097,8 @@ export function SolitaireGame() {
       setSel(null);
       setHintMsg('');
       buzz('success');
-    } else buzz('error');
+      playGameSound('solitaire', 'success');
+    } else { buzz('error'); playGameSound('solitaire', 'error'); }
   };
 
   /** Tap on a selectable card. Handles double-tap to foundation. */
@@ -828,6 +1116,7 @@ export function SolitaireGame() {
         setSel(null);
         setHintMsg('');
         buzz('success');
+        playGameSound('solitaire', 'success');
         return;
       }
     }
@@ -837,12 +1126,13 @@ export function SolitaireGame() {
       // Tapped the destination column's top card but the move is illegal:
       // keep the selection and say so, instead of reselecting the destination.
       // Tapping a buried card still picks up that sequence instead.
-      if (next.idx === st.tab[next.col].length - 1) { buzz('error'); return; }
+      if (next.idx === st.tab[next.col].length - 1) { buzz('error'); playGameSound('solitaire', 'error'); return; }
     }
     if (sel && sel.src === next.src && sel.col === next.col && sel.idx === next.idx) setSel(null);
     else {
       setSel(next);
       buzz('light');
+      playGameSound('solitaire', 'tap');
     }
   };
 
@@ -852,6 +1142,7 @@ export function SolitaireGame() {
     const cards = selCards(st, sel);
     if (!cards.length || !canTableau(cards[0], st.tab[col])) return false;
     if (!st.tab[col].length && sel.src === 'tab' && sel.idx === 0) return false; // whole King column sideways
+    const flips = sel.src === 'tab' && sel.idx > 0 && !st.tab[sel.col][sel.idx - 1].up;
     const next = cloneSol(st);
     removeSel(next, sel);
     cards.forEach((c) => next.tab[col].push({ ...c, up: true }));
@@ -861,6 +1152,8 @@ export function SolitaireGame() {
     setSel(null);
     setHintMsg('');
     buzz('light');
+    playGameSound('solitaire', 'drop');
+    if (flips) noteSolve();
     return true;
   };
 
@@ -882,9 +1175,11 @@ export function SolitaireGame() {
         setSel(null);
         setHintMsg('');
         buzz('success');
+        playGameSound('solitaire', 'success');
         return;
       }
       buzz('error');
+      playGameSound('solitaire', 'error');
       return;
     }
     const pile = st.found[f];
@@ -893,6 +1188,7 @@ export function SolitaireGame() {
 
   const cardName = (c: Card) => `${RANKS[c.rank]}${SUITS[c.suit]}`;
   const useHint = () => {
+    cancelDrag();
     if (won) return;
     type Cand = { sel: NonNullable<Sel>; text: string; score: number };
     const cands: Cand[] = [];
@@ -919,6 +1215,7 @@ export function SolitaireGame() {
       setSel(cands[0].sel);
       setHintMsg(cands[0].text);
       buzz('success');
+      playGameSound('solitaire', 'success');
       return;
     }
     // No move on the table. Cycling the stock only helps if some buried card
@@ -932,9 +1229,11 @@ export function SolitaireGame() {
     if (buriedPlayable) {
       setHintMsg(st.stock.length ? 'Hint: draw from the stock' : 'Hint: tap the stock slot to recycle the waste');
       buzz('success');
+      playGameSound('solitaire', 'success');
     } else {
       setHintMsg('No moves left — Undo or start a New Game');
       buzz('error');
+      playGameSound('solitaire', 'error');
     }
   };
 
@@ -943,7 +1242,7 @@ export function SolitaireGame() {
   // Chrome: pills 52 + hint 20 + actions 48 + gaps. Split what's left between
   // the top row and the tableau; shrink card height, then fan offsets, so a
   // long column compresses instead of scrolling.
-  const cardsAvail = avail - (compact ? 160 : 176);
+  const cardsAvail = avail - (compact ? 202 : 218); // +42 reserves LevelBar
   const maxLen = Math.max(1, ...st.tab.map((p) => p.length));
   const maxDown = Math.max(0, ...st.tab.map((p) => p.filter((c) => !c.up).length));
   let cardH = Math.round(cardW * 1.38);
@@ -985,10 +1284,159 @@ export function SolitaireGame() {
     ) : inner;
   };
 
+  const isDragged = (src: string, col: number, idx: number) =>
+    !!drag && drag.sel.src === src && drag.sel.col === col && (src === 'tab' ? idx >= drag.sel.idx : true);
+  const isSource = (kind: 'found' | 'tab', col: number, src: NonNullable<Sel>) =>
+    (kind === 'found' && src.src === 'found' && src.col === col)
+    || (kind === 'tab' && src.src === 'tab' && src.col === col);
+  const targetValid = (kind: 'found' | 'tab', col: number, cards: Card[], src: NonNullable<Sel>): boolean => {
+    if (!cards.length || isSource(kind, col, src)) return false;
+    if (kind === 'found') return cards.length === 1 && canFoundation(cards[0], stRef.current.found[col], col);
+    if (!stRef.current.tab[col].length && src.src === 'tab' && src.idx === 0) return false; // whole King column sideways
+    return canTableau(cards[0], stRef.current.tab[col]);
+  };
+  /** Drop target under the dragged top card's centre (page coords). Tableau
+      columns accept anywhere in the column, like the tap target does. */
+  const hoverAt = (cx: number, cy: number, cards: Card[], src: NonNullable<Sel>): DragHover => {
+    for (let f = 0; f < 4; f++) {
+      const r = foundRectsRef.current[f];
+      if (r && cx >= r.x - 8 && cx <= r.x + r.width + 8 && cy >= r.y - 8 && cy <= r.y + r.height + 8)
+        return isSource('found', f, src) ? null : { kind: 'found', col: f, valid: targetValid('found', f, cards, src) };
+    }
+    for (let col = 0; col < 7; col++) {
+      const r = tabRectsRef.current[col];
+      if (r && cx >= r.x - 3 && cx <= r.x + r.width + 3 && cy >= r.y - 6 && cy <= r.y + r.height + 10)
+        return isSource('tab', col, src) ? null : { kind: 'tab', col, valid: targetValid('tab', col, cards, src) };
+    }
+    return null;
+  };
+  const commitDrag = (src: NonNullable<Sel>, dest: NonNullable<DragHover>) => {
+    const cur = stRef.current;
+    const cards = selCards(cur, src);
+    if (!cards.length || !targetValid(dest.kind, dest.col, cards, src)) { setDrag(null); setSel(src); return; }
+    const flips = src.src === 'tab' && src.idx > 0 && !cur.tab[src.col][src.idx - 1].up;
+    const next = cloneSol(cur);
+    removeSel(next, src);
+    if (dest.kind === 'found') next.found[dest.col].push({ ...cards[0], up: true });
+    else cards.forEach((c) => next.tab[dest.col].push({ ...c, up: true }));
+    next.moves++;
+    setHistory((h) => [...h.slice(-99), cloneSol(cur)]);
+    setSt(next);
+    setDrag(null);
+    setSel(null);
+    setHintMsg('');
+    if (dest.kind === 'found') { buzz('success'); playGameSound('solitaire', 'success'); }
+    else { buzz('light'); playGameSound('solitaire', 'drop'); if (flips) noteSolve(); }
+  };
+  /** Snap to a legal target (committing only once the overlay sits exactly
+      where the real card will appear) or glide back to the origin. */
+  const finishDrag = (dest: DragHover, d: NonNullable<typeof dragRef.current>) => {
+    d.locked = true;
+    const origin = d.originLocal as { x: number; y: number };
+    let to = { x: 0, y: 0 };
+    if (dest?.valid) {
+      const r = dest.kind === 'found' ? foundRectsRef.current[dest.col] : tabRectsRef.current[dest.col];
+      if (!r) { dragRef.current = null; setHover(null); commitDrag(d.sel, dest); return; }
+      const pile = stRef.current.tab[dest.col];
+      const topOff = dest.kind === 'tab' && pile.length ? colHeight(pile) - cardH + offUp : 0;
+      to = { x: r.x - rootPageRef.current.x - origin.x, y: r.y - rootPageRef.current.y + topOff - origin.y };
+    } else if (dest) { buzz('error'); playGameSound('solitaire', 'error'); }
+    Animated.parallel([
+      Animated.timing(dragPos, { toValue: to, duration: dest?.valid ? 130 : 170, useNativeDriver: true }),
+      Animated.timing(dragScale, { toValue: 1, duration: dest?.valid ? 130 : 170, useNativeDriver: true }),
+    ]).start(({ finished }) => {
+      if (!finished) return; // cancelled by a button: that action owns state now
+      dragRef.current = null;
+      setHover(null);
+      if (dest?.valid) commitDrag(d.sel, dest);
+      else { setDrag(null); setSel(d.sel); } // returned home, left selected for tap-to-move
+    });
+  };
+  /** PanResponder for a face-up card/stack. A short touch with no travel is
+      a tap (select / move-onto / double-tap home via `tapFn`); travelling
+      past the threshold lifts a valid stack and drags it. */
+  const makePan = (src: NonNullable<Sel>, card: Card, tapFn: () => void) =>
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => !won,
+      onMoveShouldSetPanResponder: () => !won,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: (e) => {
+        if (won || dragRef.current?.locked || dragRef.current?.active) return; // snap/drag in flight owns the overlay
+        const cards = selCards(stRef.current, src);
+        if (!cards.length || cards[0].id !== card.id) { dragRef.current = null; return; }
+        measureTargets();
+        const { pageX, pageY, locationX, locationY } = e.nativeEvent;
+        dragRef.current = {
+          sel: src, cards, originPage: { x: pageX - locationX, y: pageY - locationY },
+          originLocal: null, active: false, locked: false, hoverKey: '',
+        };
+      },
+      onPanResponderMove: (_e, gs) => {
+        const d = dragRef.current;
+        if (!d || d.locked || d.sel.src !== src.src || d.sel.col !== src.col || d.sel.idx !== src.idx) return;
+        if (!d.active) {
+          if (Math.hypot(gs.dx, gs.dy) < 7 || !isValidSequence(d.cards)) return;
+          d.active = true;
+          d.originLocal = { x: d.originPage.x - rootPageRef.current.x, y: d.originPage.y - rootPageRef.current.y };
+          dragPos.setValue({ x: gs.dx, y: gs.dy });
+          dragScale.setValue(1.03);
+          setSel(null);
+          setDrag({ sel: d.sel, cards: d.cards, origin: d.originLocal, offUp });
+          buzz('light');
+        } else {
+          dragPos.setValue({ x: gs.dx, y: gs.dy });
+        }
+        const h = hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel);
+        const key = h ? `${h.kind}${h.col}${h.valid}` : '';
+        if (key !== d.hoverKey) { d.hoverKey = key; setHover(h); }
+      },
+      onPanResponderRelease: (_e, gs) => {
+        const d = dragRef.current;
+        if (!d || d.locked || d.sel.src !== src.src || d.sel.col !== src.col || d.sel.idx !== src.idx) return;
+        if (!d.active) {
+          dragRef.current = null;
+          if (Math.hypot(gs.dx, gs.dy) < 10) tapFn();
+          return;
+        }
+        finishDrag(hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel), d);
+      },
+      onPanResponderTerminate: () => {
+        const d = dragRef.current;
+        if (!d) return;
+        if (d.active && !d.locked) finishDrag(null, d);
+        else if (!d.locked) dragRef.current = null;
+      },
+    }).panHandlers;
+  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void) => (
+    <View
+      accessible accessibilityRole="button" onAccessibilityTap={tapFn}
+      accessibilityLabel={`${RANKS[card.rank]} of ${SUITS[card.suit]}`}
+      style={{ opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
+      {...makePan(src, card, tapFn)}>
+      {renderCard(card, isSelected(src.src, src.col, src.idx))}
+    </View>
+  );
+  /** Faint ring on every legal target while dragging; strong green/red on
+      the hovered one. */
+  const targetHighlight = (kind: 'found' | 'tab', col: number, top = 0) => {
+    if (!drag || isSource(kind, col, drag.sel)) return null;
+    const isHover = !!hover && hover.kind === kind && hover.col === col;
+    if (!isHover && !targetValid(kind, col, drag.cards, drag.sel)) return null;
+    return (
+      <View pointerEvents="none" style={{
+        position: 'absolute', left: -2, top: top - 2, width: cardW + 4, height: cardH + 4,
+        borderRadius: 9, borderWidth: isHover ? 3 : 2, zIndex: 4,
+        borderColor: isHover ? (hover.valid ? V.green : V.red) : 'rgba(34,197,94,0.55)',
+        backgroundColor: isHover ? (hover.valid ? 'rgba(34,197,94,0.18)' : 'rgba(244,63,94,0.18)') : 'transparent',
+      }} />
+    );
+  };
+
   const wasteTop = st.waste[st.waste.length - 1];
 
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+    <View ref={rootRef} onLayout={measureTargets} style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+      <LevelBar gameId="solitaire" />
       <Row>
         <Pill label="MOVES" value={st.moves} />
         <Pill label="FOUNDATION" value={`${foundCount}/52`} />
@@ -1017,7 +1465,7 @@ export function SolitaireGame() {
                   {renderCard(c, false)}
                 </View>
               ))}
-              {renderCard(wasteTop, isSelected('waste', 0, st.waste.length - 1), () =>
+              {renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
                 tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop),
               )}
             </>
@@ -1029,15 +1477,19 @@ export function SolitaireGame() {
         {st.found.map((pile, f) => {
           const top = pile[pile.length - 1];
           return (
-            <Pressable key={f} onPress={() => tapFoundation(f)}>
+            <View key={f} ref={(v) => { foundRefs.current[f] = v; }} onLayout={measureTargets}
+              style={{ width: cardW, height: cardH, position: 'relative' }}>
               {top ? (
-                renderCard(top, isSelected('found', f, pile.length - 1))
+                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f))
               ) : (
-                <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
-                  <Text style={[styles.slotText, { color: f === 1 || f === 2 ? 'rgba(242,96,76,0.7)' : C.muted }]}>{SUITS[f]}</Text>
-                </View>
+                <Pressable accessibilityRole="button" accessibilityLabel={`Foundation ${SUITS[f]}`} onPress={() => tapFoundation(f)}>
+                  <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
+                    <Text style={[styles.slotText, { color: f === 1 || f === 2 ? 'rgba(242,96,76,0.7)' : C.muted }]}>{SUITS[f]}</Text>
+                  </View>
+                </Pressable>
               )}
-            </Pressable>
+              {targetHighlight('found', f)}
+            </View>
           );
         })}
       </View>
@@ -1052,13 +1504,14 @@ export function SolitaireGame() {
             return t;
           });
           return (
-            <View key={col} style={{ width: cardW, height: tabH }}>
+            <View key={col} ref={(v) => { tabRefs.current[col] = v; }} onLayout={measureTargets}
+              style={{ width: cardW, height: tabH, position: 'relative' }}>
               {/* Whole column is the drop target, not just the empty slot:
                   tapping anywhere below the pile moves the selection there. */}
               <Pressable
                 accessibilityRole="button" accessibilityLabel={`Column ${col + 1}`}
                 onPress={() => {
-                  if (!tryMoveToTableau(col) && sel) buzz('error');
+                  if (!tryMoveToTableau(col) && sel) { buzz('error'); playGameSound('solitaire', 'error'); }
                 }}
                 style={{ width: cardW, height: tabH, position: 'absolute', top: 0, left: 0 }}>
                 <View style={[styles.cardSlot, { width: cardW, height: cardH }]}>
@@ -1067,28 +1520,41 @@ export function SolitaireGame() {
               </Pressable>
               {pile.map((card, idx) => (
                 <View key={card.id} style={{ position: 'absolute', top: tops[idx], left: 0 }}>
-                  {renderCard(
-                    card,
-                    isSelected('tab', col, idx),
-                    card.up ? () => tapCard({ src: 'tab', col, idx }, card) : undefined,
-                  )}
+                  {card.up
+                    ? renderDraggable({ src: 'tab', col, idx }, card, () => tapCard({ src: 'tab', col, idx }, card))
+                    : renderCard(card, false)}
                 </View>
               ))}
+              {targetHighlight('tab', col, pile.length ? colHeight(pile) - cardH : 0)}
             </View>
           );
         })}
       </View>
 
       <Text style={styles.hint} numberOfLines={1}>
-        {hintMsg || (sel ? 'Now tap a column or foundation' : 'Tap stock · tap card, then destination · double-tap = home')}
+        {hintMsg || (drag ? 'Drop on a green target' : sel ? 'Now tap a column or foundation' : `Target ${target} home · drag or tap · double-tap = home`)}
       </Text>
       <View style={styles.actionRow}>
         <ActionBtn label="↩ Undo" disabled={!history.length} onPress={undo} />
         <ActionBtn label="Hint" onPress={useHint} />
         <ActionBtn label="AUTO ↑" tone="purple" onPress={auto} />
-        <ActionBtn label={`Draw ${drawMode}`} onPress={() => newGame(drawMode === 1 ? 3 : 1)} />
-        <ActionBtn label="New" tone="gold" onPress={() => newGame()} />
+        <ActionBtn label={`Draw ${drawMode}`} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
+        <ActionBtn label="New" tone="gold" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
       </View>
+      {splash}
+      {drag ? (
+        <Animated.View pointerEvents="none" style={{
+          position: 'absolute', left: drag.origin.x, top: drag.origin.y, width: cardW,
+          height: cardH + (drag.cards.length - 1) * drag.offUp, zIndex: 60, elevation: 12, opacity: 0.98,
+          transform: [{ translateX: dragPos.x }, { translateY: dragPos.y }, { scale: dragScale }],
+        }}>
+          {drag.cards.map((c, i) => (
+            <View key={c.id} style={{ position: 'absolute', left: 0, top: i * drag.offUp }}>
+              {renderCard(c, true)}
+            </View>
+          ))}
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -1132,8 +1598,26 @@ type WordDiff = 'Easy' | 'Normal' | 'Hard';
 const WORD_TRIES: Record<WordDiff, number> = { Easy: 7, Normal: 6, Hard: 5 };
 const WORD_BASE: Record<WordDiff, number> = { Easy: 500, Normal: 700, Hard: 900 };
 
+// Harder pool at higher tiers: rare letters, repeated letters, few vowels.
+const wordHardness = (w: string) =>
+  w.split('').reduce((a, ch) => a + ('JQXZVK'.includes(ch) ? 3 : 'AEIOU'.includes(ch) ? -1 : 0), 0) +
+  (5 - new Set(w.split('')).size) * 2;
+const WORDS_BY_HARD = [...WORDS].sort((a, b) => wordHardness(a) - wordHardness(b));
+function pickWord(tier: number, exclude?: string): string {
+  const from = tier >= 6 ? Math.floor(WORDS_BY_HARD.length * 0.55) : tier >= 3 ? Math.floor(WORDS_BY_HARD.length * 0.3) : 0;
+  const pool = WORDS_BY_HARD.slice(from);
+  let w = pool[rnd(pool.length)];
+  if (w === exclude) w = pool[(pool.indexOf(w) + 1) % pool.length];
+  return w;
+}
+
 export function WordGame() {
   const { bw, avail, compact } = useLayout();
+  const lvl = useLevel('word');
+  const { noteSolve, splash } = useMotivation();
+  const [tierSnap, setTierSnap] = useState(0);
+  const knownHitRef = useRef<Set<number>>(new Set());
+  const knownNearRef = useRef<Set<string>>(new Set());
   const [diff, setDiff] = useState<WordDiff>('Normal');
   const maxTries = WORD_TRIES[diff];
   const [target, setTarget] = useState(() => WORDS[rnd(WORDS.length)]);
@@ -1159,9 +1643,15 @@ export function WordGame() {
     return map;
   }, [guesses, target]);
 
-  const newGame = (d: WordDiff = diff) => {
-    let w = WORDS[rnd(WORDS.length)];
-    if (w === target) w = WORDS[(WORDS.indexOf(w) + 1) % WORDS.length];
+  useEffect(() => {
+    if (lvl.tier > 0 && tierSnap === 0 && guesses.length === 0 && current === '') newGame(diff, lvl.tier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lvl.tier]);
+  const newGame = (d: WordDiff = diff, tier: number = lvl.tier) => {
+    const w = pickWord(tier, target);
+    setTierSnap(tier);
+    knownHitRef.current = new Set();
+    knownNearRef.current = new Set();
     setDiff(d);
     setTarget(w);
     setGuesses([]);
@@ -1182,49 +1672,66 @@ export function WordGame() {
 
   const pressKey = (k: string) => {
     if (over) return;
-    if (k === 'DEL') return setCurrent((c) => c.slice(0, -1));
+    if (k === 'DEL') { playGameSound('word', 'tap'); return setCurrent((c) => c.slice(0, -1)); }
     if (k === 'ENTER') {
       if (current.length < 5) {
         setMessage('Type 5 letters first — any letters are accepted.');
         doShake();
         buzz('error');
+        playGameSound('word', 'error');
         return;
       }
       if (guesses.includes(current)) {
         setMessage(`You already tried ${current}.`);
         doShake();
         buzz('error');
+        playGameSound('word', 'error');
         return;
       }
       const next = [...guesses, current];
       setGuesses(next);
       setCurrent('');
+      // XP for newly discovered letters only (re-guessing known letters pays 0).
+      const scored = scoreGuess(current, target);
+      let xp = 0;
+      let newHit = false;
+      scored.forEach((st, i) => {
+        if (st === 'hit' && !knownHitRef.current.has(i)) { knownHitRef.current.add(i); xp += 3; newHit = true; }
+        if (st === 'near' && !knownNearRef.current.has(current[i])) { knownNearRef.current.add(current[i]); xp += 1; }
+      });
+      if (xp > 0) lvl.award(xp);
+      if (newHit) noteSolve();
       if (current === target) {
         setMessage('You found it!');
         buzz('success');
+        playGameSound('word', 'win');
+        lvl.award(35 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Normal' ? 10 : 0));
         saveBest('word', Math.max(100, WORD_BASE[diff] - next.length * 80 - (hintText ? 150 : 0)));
       } else if (next.length >= maxTries) {
         setMessage(`Out of tries. The word was ${target}.`);
         buzz('error');
+        playGameSound('word', 'error');
       } else {
         setMessage(`${maxTries - next.length} ${maxTries - next.length === 1 ? 'try' : 'tries'} left.`);
         buzz('light');
+        playGameSound('word', newHit ? 'success' : 'move');
       }
       return;
     }
-    if (current.length < 5) setCurrent((c) => c + k);
+    if (current.length < 5) { playGameSound('word', 'tap'); setCurrent((c) => c + k); }
   };
 
-  const keyH = compact ? 50 : 56;
+  const keyH = compact ? 46 : 52;
   const tile = Math.max(
     25,
-    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 354 : 390)) / maxTries)),
+    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 384 : 420)) / maxTries)), // LevelBar reserve, keys trimmed
   );
   const tileBg = (s?: LetterState) => (s === 'hit' ? V.green : s === 'near' ? V.gold : s === 'miss' ? 'rgba(2,32,44,0.65)' : 'transparent');
 
   const nextDiff: WordDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
   return (
     <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+      <LevelBar gameId="word" />
       <Row>
         <Pill label="TRY" value={`${Math.min(guesses.length + (over ? 0 : 1), maxTries)}/${maxTries}`} />
         <Pill label="MODE" value={`${diff}·${maxTries}`} />
@@ -1309,22 +1816,31 @@ export function WordGame() {
       <View style={styles.actionRow}>
         <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
         <ActionBtn
-          label="Hint"
-          disabled={!!hintText || over}
+          label={tierSnap >= 8 ? 'Hint ✕' : 'Hint'}
+          disabled={!!hintText || over || tierSnap >= 8}
           onPress={() => {
-            const pinned = new Set<number>();
-            guesses.forEach((g) => scoreGuess(g, target).forEach((st, i) => st === 'hit' && pinned.add(i)));
-            const open = [0, 1, 2, 3, 4].filter((i) => !pinned.has(i));
-            const i = open[rnd(open.length)];
-            setHintText(`${i + 1}=${target[i]}`);
-            setMessage(
-              `Hint: letter ${i + 1} is ${target[i]}. The word has ${new Set(target.split('')).size} different letters.`,
-            );
+            // Higher tiers get a weaker hint: from tier 4 it only counts
+            // distinct letters, from tier 8 there is no hint at all.
+            if (tierSnap >= 4) {
+              setHintText(`${new Set(target.split('')).size} letters`);
+              setMessage(`Hint: the word has ${new Set(target.split('')).size} different letters.`);
+            } else {
+              const pinned = new Set<number>();
+              guesses.forEach((g) => scoreGuess(g, target).forEach((st, i) => st === 'hit' && pinned.add(i)));
+              const open = [0, 1, 2, 3, 4].filter((i) => !pinned.has(i));
+              const i = open[rnd(open.length)];
+              setHintText(`${i + 1}=${target[i]}`);
+              setMessage(
+                `Hint: letter ${i + 1} is ${target[i]}. The word has ${new Set(target.split('')).size} different letters.`,
+              );
+            }
             buzz('success');
+            playGameSound('word', 'success');
           }}
         />
-        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('word', 'tap'); newGame(); }} />
       </View>
+      {splash}
     </View>
   );
 }
@@ -1352,8 +1868,22 @@ type HangDiff = 'Easy' | 'Normal' | 'Hard';
 const HANG_WRONG: Record<HangDiff, number> = { Easy: 8, Normal: 6, Hard: 4 };
 const HANG_BASE: Record<HangDiff, number> = { Easy: 450, Normal: 600, Hard: 800 };
 
+// Harder pool at higher tiers: longer words and rare letters.
+function pickHangman(tier: number, exclude?: string): [string, string] {
+  const rare = (w: string) => w.split('').some((ch) => 'JQXZVK'.includes(ch));
+  const pool = HANGMAN_WORDS.filter(([w]) =>
+    tier >= 6 ? w.length >= 8 || rare(w) : tier >= 3 ? w.length >= 7 : true,
+  );
+  let e = pool[rnd(pool.length)];
+  if (e[0] === exclude) e = pool[(pool.indexOf(e) + 1) % pool.length];
+  return e;
+}
+
 export function HangmanGame() {
   const { bw, avail, compact } = useLayout();
+  const lvl = useLevel('hangman');
+  const { noteSolve, splash } = useMotivation();
+  const [tierSnap, setTierSnap] = useState(0);
   const [diff, setDiff] = useState<HangDiff>('Normal');
   const maxWrong = HANG_WRONG[diff];
   const [entry, setEntry] = useState<[string, string]>(() => HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)]);
@@ -1373,15 +1903,21 @@ export function HangmanGame() {
       scoredRef.current = true;
       if (won) {
         buzz('success');
+        playGameSound('hangman', 'win');
+        lvl.award(35 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Normal' ? 10 : 0));
         saveBest('hangman', Math.max(100, HANG_BASE[diff] - wrong * 60 - (hintUsed ? 150 : 0)));
-      } else buzz('error');
+      } else { buzz('error'); playGameSound('hangman', 'error'); }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [won, lost]);
 
-  const newGame = (d: HangDiff = diff) => {
-    let e = HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)];
-    if (e[0] === word) e = HANGMAN_WORDS[(HANGMAN_WORDS.indexOf(e) + 1) % HANGMAN_WORDS.length];
+  useEffect(() => {
+    if (lvl.tier > 0 && tierSnap === 0 && guessed.length === 0) newGame(diff, lvl.tier);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lvl.tier]);
+  const newGame = (d: HangDiff = diff, tier: number = lvl.tier) => {
+    const e = pickHangman(tier, word);
+    setTierSnap(tier);
     setDiff(d);
     setEntry(e);
     setGuessed([]);
@@ -1390,31 +1926,41 @@ export function HangmanGame() {
   };
 
   const useHint = () => {
-    if (over || hintUsed) return;
+    if (over || hintUsed || tierSnap >= 7) return; // no hint at high tiers
     const hidden = [...new Set(word.split(''))].filter((ch) => !guessed.includes(ch));
     if (!hidden.length) return;
     setHintUsed(true);
     setGuessed((g) => [...g, hidden[rnd(hidden.length)]]);
     buzz('success');
+    playGameSound('hangman', 'success');
   };
 
   const guess = (k: string) => {
     if (over || guessed.includes(k)) return;
     setGuessed((g) => [...g, k]);
-    buzz(word.includes(k) ? 'light' : 'error');
+    if (word.includes(k)) {
+      buzz('light');
+      playGameSound('hangman', 'success');
+      noteSolve();
+      lvl.award(3); // each letter can only be guessed once: no farming
+    } else {
+      buzz('error');
+      playGameSound('hangman', 'error');
+    }
   };
 
   const wood = '#FDE68A';
   const body = V.gold;
-  const keyH = compact ? 50 : 56;
+  const keyH = compact ? 46 : 52;
   // Gallows is drawn at 200x196 and scaled to whatever height is left after
   // pills + blanks + hint + keyboard + actions, so it never pushes keys off.
-  const gallowsH = Math.max(104, Math.min(196, avail - (compact ? 378 : 408)));
+  const gallowsH = Math.max(88, Math.min(196, avail - (compact ? 408 : 438))); // LevelBar reserve, keys trimmed
   const gScale = gallowsH / 196;
   const nextDiff: HangDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
 
   return (
     <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+      <LevelBar gameId="hangman" />
       <Row>
         <Pill label="CATEGORY" value={entry[1]} />
         <Pill label="WRONG" value={`${wrong}/${maxWrong}`} />
@@ -1489,9 +2035,10 @@ export function HangmanGame() {
 
       <View style={styles.actionRow}>
         <ActionBtn label={`${diff} ▸ ${nextDiff}`} onPress={() => newGame(nextDiff)} />
-        <ActionBtn label="Hint" disabled={hintUsed || over} onPress={useHint} />
-        <ActionBtn label="New Game" tone="gold" onPress={() => newGame()} />
+        <ActionBtn label={tierSnap >= 7 ? 'Hint ✕' : 'Hint'} disabled={hintUsed || over || tierSnap >= 7} onPress={useHint} />
+        <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
       </View>
+      {splash}
     </View>
   );
 }
@@ -1499,7 +2046,7 @@ export function HangmanGame() {
 /* ---------------- Shared styles ---------------- */
 
 const styles = StyleSheet.create({
-  root: { alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 4 },
+  root: { alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 4, position: 'relative' },
   hint: { fontFamily: FONT, color: '#CFFAFE', fontSize: 13, textAlign: 'center', paddingHorizontal: 8 },
   chipRow: { flexDirection: 'row', gap: 6, justifyContent: 'center', width: '100%' },
   chip: {

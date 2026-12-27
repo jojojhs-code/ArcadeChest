@@ -54,48 +54,105 @@ export function initAds(): Promise<void> {
   })();
   return initPromise;
 }
-// Shared interstitial cap: 1 per 2 min, max 12/day, first game protected.
-let lastAt = 0; let gamesPlayed = 0;
+// Shared interstitial cap (ALL interstitial placements + rewarded share it):
+//  - at most 1 interstitial per 2 minutes, max 12 shown per day;
+//  - session protection: none until 2 games have been entered this session
+//    (gamesPlayed counts entries; an enter/swap trigger is judged on the
+//    count BEFORE that entry, so the first two entries are always ad-free,
+//    while in-game triggers during the 2nd game can qualify) AND none in
+//    the first 60s of the session;
+//  - Remove Ads entitlement / remote switch off => never (adPlacementEnabled);
+//  - no-fill / load error / timeout never blocks gameplay and does not burn
+//    the daily quota or start the 2-minute clock (only a shown ad does).
+export const INTERSTITIAL_MIN_INTERVAL_MS = 120000;
+export const INTERSTITIAL_MAX_PER_DAY = 12;
+export const INTERSTITIAL_MIN_GAMES_THIS_SESSION = 2;
+export const INTERSTITIAL_MIN_SESSION_MS = 60000;
+const sessionStartedAt = Date.now();
+let lastAdAt = 0; let gamesPlayed = 0; let interstitialInFlight = false;
 export const noteGamePlayed = () => { gamesPlayed++; };
-async function capAllows(): Promise<boolean> {
-  if (gamesPlayed < 1) return false;
-  if (lastAt && Date.now() - lastAt < 120000) return false;
+/** Stamp the shared cap clock. Called when any full-screen ad shows/closes
+ *  (interstitial + rewarded) so placements can never stack back-to-back. */
+export const noteAdShown = () => { lastAdAt = Date.now(); };
+async function dailyCount(): Promise<number> {
   try {
-    const today = new Date().toDateString();
     const raw = await AsyncStorage.getItem('ac-interstitial-cap');
-    const cap = raw ? JSON.parse(raw) : { day: today, n: 0 };
-    if (cap.day !== today) { cap.day = today; cap.n = 0; }
-    if (cap.n >= 12) return false;
-    cap.n++; await AsyncStorage.setItem('ac-interstitial-cap', JSON.stringify(cap));
+    const cap = raw ? JSON.parse(raw) : null;
+    return cap && cap.day === new Date().toDateString() ? cap.n | 0 : 0;
+  } catch { return 0; }
+}
+async function noteInterstitialShown() {
+  try {
+    const n = await dailyCount();
+    await AsyncStorage.setItem('ac-interstitial-cap', JSON.stringify({ day: new Date().toDateString(), n: n + 1 }));
   } catch {}
+}
+async function capAllows(gamesAtTrigger: number, triggeredAt: number): Promise<boolean> {
+  if (interstitialInFlight) return false;
+  if (gamesAtTrigger < INTERSTITIAL_MIN_GAMES_THIS_SESSION) return false;
+  if (triggeredAt - sessionStartedAt < INTERSTITIAL_MIN_SESSION_MS) return false;
+  if (lastAdAt && triggeredAt - lastAdAt < INTERSTITIAL_MIN_INTERVAL_MS) return false;
+  if ((await dailyCount()) >= INTERSTITIAL_MAX_PER_DAY) return false;
+  // Re-check after the await: a rewarded/interstitial may have shown meanwhile.
+  if (interstitialInFlight) return false;
+  if (lastAdAt && Date.now() - lastAdAt < INTERSTITIAL_MIN_INTERVAL_MS) return false;
   return true;
 }
 export async function showInterstitialAdAsync(placement: AdPlacement): Promise<boolean> {
-  if (!adPlacementEnabled(placement) || !(await capAllows())) return false;
-  await withTimeout(initAds(), 8000);
-  const unitId = adUnitId('interstitial'); if (!adsModule || !unitId) return false;
-  const { InterstitialAd, AdEventType } = adsModule;
-  return new Promise(resolve => {
-    let done = false; const finish = (v: boolean) => { if (!done) { done = true; resolve(v); } };
-    const ad = InterstitialAd.createForAdRequest(unitId, { requestNonPersonalizedAdsOnly: true });
-    const u1 = ad.addAdEventListener(AdEventType.LOADED, () => { u1(); lastAt = Date.now(); ad.show().catch(() => finish(false)); });
-    const u2 = ad.addAdEventListener(AdEventType.CLOSED, () => { u2(); finish(true); });
-    const u3 = ad.addAdEventListener(AdEventType.ERROR, () => { u3(); finish(false); });
-    setTimeout(() => finish(false), 7000); ad.load();
-  });
+  // Snapshot session state synchronously at trigger time (before any await),
+  // so e.g. App entering a game is judged on games entered before this one.
+  const gamesAtTrigger = gamesPlayed; const triggeredAt = Date.now();
+  if (!adPlacementEnabled(placement) || !(await capAllows(gamesAtTrigger, triggeredAt))) return false;
+  if (interstitialInFlight) return false;
+  interstitialInFlight = true;
+  try {
+    await withTimeout(initAds(), 8000);
+    const unitId = adUnitId('interstitial'); if (!adsModule || !unitId) return false;
+    const { InterstitialAd, AdEventType } = adsModule;
+    return await new Promise<boolean>(resolve => {
+      let done = false; const unsubs: (() => void)[] = [];
+      const finish = (v: boolean) => { if (!done) { done = true; unsubs.forEach(u => { try { u(); } catch {} }); resolve(v); } };
+      const ad = InterstitialAd.createForAdRequest(unitId, { requestNonPersonalizedAdsOnly: true });
+      const loadTimer = setTimeout(() => finish(false), 7000);
+      unsubs.push(ad.addAdEventListener(AdEventType.LOADED, () => {
+        if (done) return; // timed out already: never show late over gameplay
+        clearTimeout(loadTimer);
+        noteAdShown(); void noteInterstitialShown();
+        ad.show().catch(() => finish(false));
+      }));
+      unsubs.push(ad.addAdEventListener(AdEventType.CLOSED, () => { noteAdShown(); finish(true); }));
+      unsubs.push(ad.addAdEventListener(AdEventType.ERROR, () => finish(false)));
+      ad.load();
+    });
+  } catch { return false; } finally { interstitialInFlight = false; }
 }
 export async function showRewardedAd(placement: AdPlacement): Promise<boolean> {
   if (!adPlacementEnabled(placement)) return false;
-  await withTimeout(initAds(), 8000);
-  const unitId = adUnitId('rewarded'); if (!adsModule || !unitId) return false;
-  const { RewardedAd, RewardedAdEventType, AdEventType } = adsModule;
-  return new Promise(resolve => {
-    const ad = RewardedAd.createForAdRequest(unitId, { requestNonPersonalizedAdsOnly: true });
-    let earned = false;
-    const u1 = ad.addAdEventListener(RewardedAdEventType.EARNED_REWARD, () => { earned = true; });
-    const u2 = ad.addAdEventListener(AdEventType.CLOSED, () => { u1(); u2(); resolve(earned); });
-    const u3 = ad.addAdEventListener(AdEventType.ERROR, () => { u3(); resolve(false); });
-    const u4 = ad.addAdEventListener(RewardedAdEventType.LOADED, () => { u4(); ad.show().catch(() => resolve(false)); });
-    setTimeout(() => resolve(earned), 30000); ad.load();
-  });
+  // Stamp at attempt start as well as on close: a power button that opens a
+  // rewarded ad fires the powers-interstitial hook right after onPress, and
+  // this stamp is what makes the shared cap block that second ad. Restored
+  // if the rewarded never actually shows (no-fill must not burn the cap).
+  const prevLastAdAt = lastAdAt; noteAdShown();
+  let shown = false;
+  const restoreIfUnshown = () => { if (!shown && lastAdAt !== prevLastAdAt) lastAdAt = prevLastAdAt; };
+  try {
+    await withTimeout(initAds(), 8000);
+    const unitId = adUnitId('rewarded'); if (!adsModule || !unitId) { restoreIfUnshown(); return false; }
+    const { RewardedAd, RewardedAdEventType, AdEventType } = adsModule;
+    return await new Promise<boolean>(resolve => {
+      let done = false; const unsubs: (() => void)[] = [];
+      const finish = (v: boolean) => { if (!done) { done = true; unsubs.forEach(u => { try { u(); } catch {} }); if (!shown) restoreIfUnshown(); resolve(v); } };
+      const ad = RewardedAd.createForAdRequest(unitId, { requestNonPersonalizedAdsOnly: true });
+      let earned = false;
+      unsubs.push(ad.addAdEventListener(RewardedAdEventType.EARNED_REWARD, () => { earned = true; }));
+      unsubs.push(ad.addAdEventListener(AdEventType.CLOSED, () => { noteAdShown(); finish(earned); }));
+      unsubs.push(ad.addAdEventListener(AdEventType.ERROR, () => finish(false)));
+      unsubs.push(ad.addAdEventListener(RewardedAdEventType.LOADED, () => {
+        if (done) return;
+        shown = true; noteAdShown();
+        ad.show().catch(() => { shown = false; finish(false); });
+      }));
+      setTimeout(() => finish(earned), 30000); ad.load();
+    });
+  } catch { restoreIfUnshown(); return false; }
 }

@@ -4,10 +4,16 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { createAudioPlayer } from 'expo-audio';
 import { C, FONT, shadow } from './theme';
+import { showInterstitialAdAsync } from './ads';
 
 let soundOn=true; export const setSoundOn=(v:boolean)=>{soundOn=v}; export const getSoundOn=()=>soundOn;
 const players:any={};
-export const playSound=(kind:'tap'|'success'|'error'|'win')=>{ if(!soundOn) return; try{ if(!players[kind]) players[kind]=createAudioPlayer(kind==='tap'?require('../assets/sounds/tap.wav'):kind==='success'?require('../assets/sounds/success.wav'):kind==='error'?require('../assets/sounds/error.wav'):require('../assets/sounds/win.wav')); players[kind].seekTo(0); players[kind].play(); }catch{} };
+const playFile=(key:string,src:any,vol=0.9)=>{ if(!soundOn) return; try{ const pool=players[key]||(players[key]=[]); let p=pool.find((x:any)=>!x.playing); if(!p){ if(pool.length>=3) p=pool[0]; else { p=createAudioPlayer(src); pool.push(p); } } p.volume=vol; p.seekTo(0); p.play(); }catch{} };
+export const playSound=(kind:'tap'|'success'|'error'|'win')=>{ playFile('ui-'+kind,kind==='tap'?require('../assets/sounds/tap.wav'):kind==='success'?require('../assets/sounds/success.wav'):kind==='error'?require('../assets/sounds/error.wav'):require('../assets/sounds/win.wav')); };
+import { GAME_SOUNDS } from './gameSounds';
+export type GameSoundKind='tap'|'move'|'success'|'error'|'win'|'eat'|'merge'|'flip'|'drop';
+/** Each game has its own modern sound identity (see tools/gen_sounds.py). */
+export const playGameSound=(gameId:string,kind:GameSoundKind='tap')=>{ const map:Record<string,string>={eat:'success',merge:'success',flip:'move',drop:'move'}; const k=map[kind]||kind; const src=GAME_SOUNDS[gameId]?.[k]; if(src) playFile(gameId+'-'+k,src,kind==='tap'?0.65:0.9); else playSound(k as any); };
 export const buzz = (kind: 'light' | 'success' | 'error' = 'light') => {
   playSound(kind==='light'?'tap':kind);
   try {
@@ -17,10 +23,42 @@ export const buzz = (kind: 'light' | 'success' | 'error' = 'light') => {
   } catch {}
 };
 
+/**
+ * Central, label-based interstitial hook: games need no ad code of their own.
+ * Retry-ish labels -> interstitialRetry, a won-state "Next" ->
+ * interstitialNextLevel, power labels (Hint/Undo/Add/Peek/power) ->
+ * interstitialPowers. Every placement still has to pass its remote switch,
+ * the Remove Ads entitlement and the shared cap in ads.native.ts, so most
+ * presses show nothing. NOTE: this only covers buttons rendered with Btn —
+ * games using their own Chip/ActionBtn/PadBtn are not hooked (by design here;
+ * they can call this helper + showInterstitialAdAsync themselves).
+ * Banner below is a *message* banner, not an ad — no ad is attached to it,
+ * because it renders mid-gameplay / transiently and would cover controls.
+ */
+export function interstitialPlacementForLabel(label: string): 'interstitialRetry' | 'interstitialNextLevel' | 'interstitialPowers' | null {
+  const l = label.trim();
+  if (/\b(retry|restart|play again|new game|new puzzle|new round)\b/i.test(l) || /^\W*new\W*$/i.test(l)) return 'interstitialRetry';
+  if (/^\W*next\b/i.test(l)) return 'interstitialNextLevel';
+  if (/\b(hints?|undo|add|peek|powers?)\b/i.test(l)) return 'interstitialPowers';
+  return null;
+}
+
 export function Btn({ label, onPress, gold, small, disabled }: { label: string; onPress: () => void; gold?: boolean; small?: boolean; disabled?: boolean }) {
   const s = useRef(new Animated.Value(1)).current;
   return (
-    <Pressable disabled={disabled} onPress={() => { buzz(); onPress(); }}
+    <Pressable disabled={disabled} onPress={() => {
+      buzz(); onPress();
+      const placement = interstitialPlacementForLabel(label);
+      if (!placement) return;
+      if (placement === 'interstitialPowers') {
+        // Defer briefly: if this power opens a rewarded ad, showRewardedAd
+        // stamps the shared cap clock, and the cap then blocks this
+        // interstitial — a power must never stack rewarded + interstitial.
+        setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+      } else {
+        void showInterstitialAdAsync(placement);
+      }
+    }}
       onPressIn={() => Animated.spring(s, { toValue: 0.94, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
       onPressOut={() => Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start()}>
       <Animated.View style={[styles.btn, gold && styles.btnGold, small && styles.btnSmall, disabled && { opacity: 0.45 }, { transform: [{ scale: s }] }]}>

@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FONT, FONT2, shadow } from '../theme';
-import { Banner, Btn, Pill, Row, buzz, loadBest, rnd, saveBest, shuffle } from '../ui';
+import { Banner, Btn, Pill, Row, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { LevelBar, useLevel, useMotivation } from '../progress';
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                      */
@@ -94,7 +95,8 @@ const saneTally = (t: Partial<Tally> | null | undefined): Tally => ({
 });
 
 /**
- * Swipe recogniser: fires per 20pt of travel (so one long drag can chain
+ * Swipe recogniser: fires per 12pt of travel, on the move itself — never
+ * waiting for touch-end — so steering feels instant (one long drag can chain
  * turns), and reports clean taps separately so tap-to-steer never fights
  * the swipe path. Claims the gesture so the page ScrollView cannot steal
  * a steer mid-drag.
@@ -109,20 +111,20 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
   const responder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 8 || Math.abs(g.dy) > 8,
+      onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 6 || Math.abs(g.dy) > 6,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (_e, g) => { handled.current = false; grantAt.current = Date.now(); (g as any)._lx = g.dx; (g as any)._ly = g.dy; },
       onPanResponderMove: (_e, g) => {
         const lx = (g as any)._lx ?? 0, ly = (g as any)._ly ?? 0;
         const dx = g.dx - lx, dy = g.dy - ly, ax = Math.abs(dx), ay = Math.abs(dy);
-        if (Math.max(ax, ay) < 20) return;
+        if (Math.max(ax, ay) < 12) return;
         (g as any)._lx = g.dx; (g as any)._ly = g.dy; handled.current = true;
         cb.current(ax > ay ? (dx > 0 ? 'right' : 'left') : dy > 0 ? 'down' : 'up');
       },
       onPanResponderRelease: (e, g) => {
         if (handled.current) return;
         const ax = Math.abs(g.dx), ay = Math.abs(g.dy);
-        if (Math.max(ax, ay) >= 16) {
+        if (Math.max(ax, ay) >= 12) {
           handled.current = true;
           cb.current(ax > ay ? (g.dx > 0 ? 'right' : 'left') : g.dy > 0 ? 'down' : 'up');
         } else if (tapCb.current && Date.now() - grantAt.current < 350) {
@@ -143,7 +145,7 @@ function PadButton({ glyph, label, onPress, size = 52 }: { glyph: string; label:
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label}
-      onPress={() => { buzz(); onPress(); }}
+      onPress={onPress} // game handler plays its own per-game sound; no generic buzz on top
       onPressIn={() => spring(0.86)}
       onPressOut={() => spring(1)}
       hitSlop={4}
@@ -235,7 +237,7 @@ function OverlayBanner({ text, tone }: { text: string; tone?: 'gold' | 'red' | '
 }
 
 /* ------------------------------------------------------------------ */
-/* Snake — fixed-timestep sim, render interpolated between ticks       */
+/* Snake — fixed-timestep sim, stable memoised grid cells (no flash)   */
 /* ------------------------------------------------------------------ */
 
 const S_COLS = 16;
@@ -256,12 +258,18 @@ const SNAKE_SPEED: Record<SnakeDiff, { base: number; floor: number }> = {
   classic: { base: 165, floor: 80 },
   turbo: { base: 122, floor: 62 },
 };
-const snakeStepMs = (diff: SnakeDiff, score: number) =>
-  Math.max(SNAKE_SPEED[diff].floor, SNAKE_SPEED[diff].base - Math.floor(score / 10) * 6);
+// Level tier (0..9) shaves a few ms per tier: slowly faster as you level,
+// on top of the within-run speed-up from eating.
+const snakeStepMs = (diff: SnakeDiff, score: number, tier = 0) =>
+  Math.max(SNAKE_SPEED[diff].floor - tier * 2,
+    SNAKE_SPEED[diff].base - tier * 3 - Math.floor(score / 10) * 6);
 
 export function SnakeGame() {
+  const { tier, award } = useLevel('snake');
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
   const { height: winH } = useWindowDimensions();
-  const avail = useAvail(winH < 700 ? 368 : 384);
+  const avail = useAvail(winH < 700 ? 398 : 414); // +LevelBar row
   const cell = Math.floor((avail.square - 16) / S_COLS);
   const boardPx = cell * S_COLS;
   const outer = boardPx + 16;
@@ -276,22 +284,18 @@ export function SnakeGame() {
   const [best, updateBest] = useBest(diff === 'classic' ? 'snake' : `snake-${diff}`);
   const [eatFx, setEatFx] = useState<{ x: number; y: number; key: number } | null>(null);
 
-  const foodPulse = useRef(new Animated.Value(1)).current;
-  const prog = useRef(new Animated.Value(1)).current;      // 0→1 across one sim step
   const shake = useRef(new Animated.Value(0)).current;
-  const alphaRef = useRef(1);
-  useEffect(() => {
-    const id = prog.addListener(({ value }) => { alphaRef.current = value; });
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(foodPulse, { toValue: 1.22, duration: 420, useNativeDriver: true }),
-      Animated.timing(foodPulse, { toValue: 1, duration: 420, useNativeDriver: true }),
-    ]));
-    loop.start();
-    return () => { loop.stop(); prog.removeListener(id); };
-  }, [foodPulse, prog]);
+  const winAwardedRef = useRef(false);
+  // NOTE (flashing root cause): segments used to render at the *previous*
+  // tick's cell with a native-driver interpolation value reset to 0 in the
+  // same handler that called setSnake. The native value reset landed before
+  // React committed the new positions, so every segment jumped back one
+  // cell for a frame each tick (and fresh interpolate() nodes each render
+  // rebuilt the native graph). Fix: no interpolation at all — a fixed grid
+  // of memoised cells whose kind changes in one commit. Nothing can
+  // back-jump, and only ~3 cells re-render per tick.
 
   const snakeRef = useRef(snake);
-  const prevRef = useRef<Pt[]>(snake);   // positions at the previous tick
   const foodRef = useRef(food);
   const dirRef = useRef<Dir>('right');
   const queueRef = useRef<Dir[]>([]);
@@ -305,15 +309,14 @@ export function SnakeGame() {
 
   const clearTimer = () => { if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; } };
 
-  /** One fixed sim step, then schedule the next; prog interpolates render. */
+  /** One fixed sim step, then schedule the next. */
   const tickRef = useRef<() => void>(() => {});
   const schedule = useCallback((fraction = 1) => {
     clearTimer();
-    const step = snakeStepMs(diffRef.current, scoreRef.current);
+    const step = snakeStepMs(diffRef.current, scoreRef.current, tierRef.current);
     const ms = Math.max(16, Math.round(step * fraction));
-    Animated.timing(prog, { toValue: 1, duration: ms, easing: Easing.linear, useNativeDriver: true }).start();
     timerRef.current = setTimeout(() => tickRef.current(), ms);
-  }, [prog]);
+  }, []);
 
   tickRef.current = () => {
     if (statusRef.current !== 'playing') return;
@@ -327,11 +330,9 @@ export function SnakeGame() {
     const hitWall = nh.x < 0 || nh.y < 0 || nh.x >= S_COLS || nh.y >= S_ROWS;
     const hitSelf = body.some((s) => s.x === nh.x && s.y === nh.y);
     if (hitWall || hitSelf) {
-      prevRef.current = snakeRef.current;
-      prog.setValue(1);
       statusRef.current = 'over';
       setStatus('over');
-      buzz('error');
+      playGameSound('snake', 'error');
       updateBest(scoreRef.current);
       shake.setValue(0);
       Animated.sequence([
@@ -342,20 +343,20 @@ export function SnakeGame() {
       ]).start();
       return;
     }
-    prevRef.current = snakeRef.current;
     const grown = [nh, ...body];
     snakeRef.current = grown;
-    prog.setValue(0);
     setSnake(grown);
     if (eats) {
       scoreRef.current += 10;
       setScore(scoreRef.current);
       updateBest(scoreRef.current);
       setEatFx({ x: nh.x, y: nh.y, key: Date.now() });
-      buzz('success');
+      playGameSound('snake', 'eat');
+      award(2); // small XP per food; finite board, no loop to farm
       if (grown.length >= S_COLS * S_ROWS) {
-        prog.setValue(1);
         setWon(true);
+        playGameSound('snake', 'win');
+        if (!winAwardedRef.current) { winAwardedRef.current = true; award(50); }
         statusRef.current = 'over';
         setStatus('over');
         return;
@@ -367,20 +368,18 @@ export function SnakeGame() {
     schedule(1);
   };
 
-  useEffect(() => () => { clearTimer(); prog.stopAnimation(); }, [prog]);
+  useEffect(() => () => { clearTimer(); }, []);
 
   const reset = useCallback((play: boolean) => {
     clearTimer();
-    prog.stopAnimation();
+    winAwardedRef.current = false;
     const s = freshSnake();
     const f = snakeFood(s);
     snakeRef.current = s;
-    prevRef.current = s;
     foodRef.current = f;
     dirRef.current = 'right';
     queueRef.current = [];
     scoreRef.current = 0;
-    prog.setValue(1);
     setSnake(s);
     setFood(f);
     setScore(0);
@@ -390,15 +389,20 @@ export function SnakeGame() {
     statusRef.current = play ? 'playing' : 'ready';
     setStatus(statusRef.current);
     if (play) schedule(1);
-  }, [prog, schedule]);
+  }, [schedule]);
 
   const steer = useCallback((d: Dir) => {
     if (statusRef.current === 'over' || statusRef.current === 'paused') return;
     const last = queueRef.current[queueRef.current.length - 1] ?? dirRef.current;
-    // Buffer up to 3 turns, each legal vs the previous buffered turn.
-    // Spam beyond that is dropped, never queued into a delayed death.
+    // Buffer up to 2 turns, each legal vs the previous buffered turn, applied
+    // the instant the swipe crosses 12pt (not on touch-end). Spam beyond
+    // that is dropped, never queued into a delayed death.
     if (d === OPPOSITE[last]) return;
-    if (d !== last && queueRef.current.length < 3) queueRef.current.push(d);
+    if (d !== last && queueRef.current.length < 2) {
+      if (queueRef.current.length === 0) setDirUi(d); // eyes turn now: swipe registers instantly
+      queueRef.current.push(d);
+      playGameSound('snake', 'move');
+    }
     if (statusRef.current === 'ready') {
       statusRef.current = 'playing';
       setStatus('playing');
@@ -424,14 +428,13 @@ export function SnakeGame() {
 
   const pause = () => {
     clearTimer();
-    prog.stopAnimation();
     statusRef.current = 'paused';
     setStatus('paused');
   };
   const resume = () => {
     statusRef.current = 'playing';
     setStatus('playing');
-    schedule(Math.max(0.08, 1 - alphaRef.current)); // finish the frozen step
+    schedule(0.6); // brief beat, then full-speed steps
   };
   const changeDiff = (d: SnakeDiff) => {
     if (d === diff) return;
@@ -440,19 +443,19 @@ export function SnakeGame() {
     reset(false); // difficulty never changes mid-run (best-score exploit)
   };
 
-  const checker = useMemo(() => {
-    const squares: React.ReactNode[] = [];
-    for (let y = 0; y < S_ROWS; y++) for (let x = 0; x < S_COLS; x++) {
-      if ((x + y) % 2 === 0) continue;
-      squares.push(
-        <View key={`${x}-${y}`} style={{ position: 'absolute', left: x * cell, top: y * cell, width: cell, height: cell, backgroundColor: 'rgba(255,255,255,0.055)' }} />,
-      );
-    }
-    return squares;
-  }, [cell]);
+  // kind per cell: 0 empty, 1 body, 2 head, 3 food. Cells are fixed-position
+  // and memoised, so a tick only re-renders the cells that changed.
+  const kinds = useMemo(() => {
+    const k = new Array<number>(S_COLS * S_ROWS).fill(0);
+    if (food.x >= 0) k[food.y * S_COLS + food.x] = 3;
+    for (let i = snake.length - 1; i >= 1; i--) k[snake[i].y * S_COLS + snake[i].x] = 1;
+    if (snake[0]) k[snake[0].y * S_COLS + snake[0].x] = 2;
+    return k;
+  }, [snake, food]);
 
   return (
     <View style={styles.wrap}>
+      <LevelBar gameId="snake" />
       <Row>
         <Pill label="SCORE" value={score} />
         <Pill label="BEST" value={Math.max(best, score)} />
@@ -470,53 +473,18 @@ export function SnakeGame() {
           {...pan}
         >
           <View style={{ width: boardPx, height: boardPx }}>
-            {checker}
-            {food.x >= 0 ? (
-              <Animated.View
-                style={[
-                  styles.snakeFood,
-                  {
-                    width: cell - 4, height: cell - 4, borderRadius: (cell - 4) / 2,
-                    left: food.x * cell + 2, top: food.y * cell + 2,
-                    transform: [{ scale: foodPulse }],
-                  },
-                ]}
-              >
-                <View style={styles.snakeFoodShine} />
-              </Animated.View>
-            ) : null}
+            {kinds.map((kind, i) => (
+              <SnakeCell
+                key={i}
+                x={i % S_COLS}
+                y={Math.floor(i / S_COLS)}
+                cell={cell}
+                kind={kind}
+                dir={kind === 2 ? dirUi : undefined}
+                dim={kind !== 0 && kind !== 3 && status === 'over' && !won}
+              />
+            ))}
             {eatFx ? <EatFx key={eatFx.key} x={eatFx.x} y={eatFx.y} cell={cell} /> : null}
-            {snake.map((seg, i) => {
-              const prev = prevRef.current[Math.min(i, prevRef.current.length - 1)] ?? seg;
-              const taper = i === 0 ? 1 : 1 - (i / Math.max(1, snake.length)) * 0.38;
-              const w = (cell - 2) * taper;
-              const tx = prog.interpolate({ inputRange: [0, 1], outputRange: [0, (seg.x - prev.x) * cell] });
-              const ty = prog.interpolate({ inputRange: [0, 1], outputRange: [0, (seg.y - prev.y) * cell] });
-              return (
-                <Animated.View
-                  key={i}
-                  style={[
-                    styles.snakeSeg,
-                    {
-                      width: w, height: w,
-                      left: prev.x * cell + (cell - w) / 2, top: prev.y * cell + (cell - w) / 2,
-                      borderRadius: i === 0 ? cell / 2.4 : w / 2.6,
-                      backgroundColor: i === 0 ? V.gold : i % 2 === 0 ? V.teal : V.green,
-                      borderWidth: i === 0 ? 2 : 0, borderColor: '#FFE9A8',
-                      opacity: status === 'over' && !won ? 0.55 : 1,
-                      transform: [{ translateX: tx }, { translateY: ty }],
-                    },
-                  ]}
-                >
-                  {i === 0 ? (
-                    <View style={[styles.snakeEyes, dirUi === 'left' || dirUi === 'right' ? styles.snakeEyesCol : null]}>
-                      <View style={styles.snakeEye} />
-                      <View style={styles.snakeEye} />
-                    </View>
-                  ) : null}
-                </Animated.View>
-              );
-            })}
           </View>
         </Animated.View>
         {status === 'over' ? (
@@ -542,6 +510,49 @@ export function SnakeGame() {
     </View>
   );
 }
+
+/** One fixed grid cell. Memoised: unchanged cells never re-render, and a
+ *  cell's position never moves — only its kind flips in a single commit,
+ *  so there is no interpolation race and no flashing. Body colour comes
+ *  from checker parity (stable per cell), not segment index. */
+const SnakeCell = React.memo(function SnakeCell({ x, y, cell, kind, dir, dim }: {
+  x: number; y: number; cell: number; kind: number; dir?: Dir; dim?: boolean;
+}) {
+  const parity = (x + y) % 2 === 0;
+  return (
+    <View
+      style={{
+        position: 'absolute', left: x * cell, top: y * cell, width: cell, height: cell,
+        backgroundColor: parity ? 'transparent' : 'rgba(255,255,255,0.055)',
+        alignItems: 'center', justifyContent: 'center',
+      }}
+    >
+      {kind === 3 ? (
+        <View style={[styles.snakeFood, { width: cell - 4, height: cell - 4, borderRadius: (cell - 4) / 2 }]}>
+          <View style={styles.snakeFoodShine} />
+        </View>
+      ) : kind !== 0 ? (
+        <View
+          style={{
+            width: cell - 2, height: cell - 2,
+            borderRadius: kind === 2 ? cell / 2.4 : cell / 3,
+            backgroundColor: kind === 2 ? V.gold : parity ? V.teal : V.green,
+            borderWidth: kind === 2 ? 2 : 0, borderColor: '#FFE9A8',
+            opacity: dim ? 0.55 : 1,
+            alignItems: 'center', justifyContent: 'center',
+          }}
+        >
+          {kind === 2 ? (
+            <View style={[styles.snakeEyes, dir === 'left' || dir === 'right' ? styles.snakeEyesCol : null]}>
+              <View style={styles.snakeEye} />
+              <View style={styles.snakeEye} />
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+});
 
 /** Expanding ring + floating +10 where food was eaten. */
 function EatFx({ x, y, cell }: { x: number; y: number; cell: number }) {
@@ -587,15 +598,18 @@ const isPow2 = (n: number) => Number.isInteger(n) && n >= 2 && n <= 131072 && (n
 const validBoard2048 = (b: unknown): b is number[] =>
   Array.isArray(b) && b.length === 16 && b.every((n) => typeof n === 'number' && (n === 0 || isPow2(n)));
 
-function spawnCell(board: number[]): { idx: number; value: number } | null {
+// Level tier slowly raises the 4-spawn chance: 10% at tier 0 → 19% at
+// tier 9. Slightly tighter boards, never a sudden wall.
+const fourChance = (tier: number) => 0.1 + Math.min(9, Math.max(0, tier)) * 0.01;
+function spawnCell(board: number[], p4 = 0.1): { idx: number; value: number } | null {
   const empty: number[] = [];
   board.forEach((v, i) => { if (v === 0) empty.push(i); });
   if (empty.length === 0) return null;
-  return { idx: empty[rnd(empty.length)], value: Math.random() < 0.9 ? 2 : 4 };
+  return { idx: empty[rnd(empty.length)], value: Math.random() < 1 - p4 ? 2 : 4 };
 }
-function fresh2048(): number[] {
+function fresh2048(tier = 0): number[] {
   const b = new Array<number>(16).fill(0);
-  for (let k = 0; k < 2; k++) { const s = spawnCell(b); if (s) b[s.idx] = s.value; }
+  for (let k = 0; k < 2; k++) { const s = spawnCell(b, fourChance(tier)); if (s) b[s.idx] = s.value; }
   return b;
 }
 /** Line index groups in travel order for a direction. */
@@ -717,8 +731,12 @@ function TileView({ tile, cell, step, pad, prog }: {
 }
 
 export function Game2048() {
+  const { tier, award } = useLevel('2048');
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
+  const { noteSolve, splash } = useMotivation();
   const { height } = useWindowDimensions();
-  const avail = useAvail(height < 700 ? 322 : 338);
+  const avail = useAvail(height < 700 ? 352 : 368); // +LevelBar row
   const outer = avail.square;
   const pad = 10;
   const gap = Math.max(6, Math.round(outer * 0.022));
@@ -753,6 +771,8 @@ export function Game2048() {
   const prog = useRef(new Animated.Value(1)).current;
   const shake = useRef(new Animated.Value(0)).current;
   const dirtyRef = useRef(false);               // user acted before saved game loaded
+  const xpWatermarkRef = useRef(0);             // highest score XP was paid for this run
+  const winAwardedRef = useRef(false);          // 2048 bonus paid once per run (undo can't re-farm it)
   const [hydrated, setHydrated] = useState(false);
 
   // Resume an unfinished game (incl. undo history) across app restarts.
@@ -767,6 +787,8 @@ export function Game2048() {
           const b = g.board;
           const sc = typeof g.score === 'number' && Number.isFinite(g.score) && g.score >= 0 ? Math.floor(g.score) : 0;
           wonRef.current = g.won === true || b.some((n) => n >= 2048);
+          xpWatermarkRef.current = sc; // resumed score was already paid for
+          winAwardedRef.current = wonRef.current;
           const hist = Array.isArray(g.history)
             ? (g.history as Snap2048[]).filter((s) => s && validBoard2048(s.board) && typeof s.score === 'number').slice(-20)
             : [];
@@ -796,7 +818,9 @@ export function Game2048() {
     bufferRef.current = null;
     setLocked(false);
     wonRef.current = false;
-    const b = fresh2048();
+    xpWatermarkRef.current = 0;
+    winAwardedRef.current = false;
+    const b = fresh2048(tierRef.current);
     stateRef.current = { board: b, score: 0, over: false };
     setBoard(b);
     setTiles(tilesFrom(b));
@@ -815,7 +839,7 @@ export function Game2048() {
     if (lockRef.current) { bufferRef.current = dir; return; } // buffer, don't drop or double-apply
     const res = move2048(cur.board, dir);
     if (!res.moved) {
-      buzz('error');
+      playGameSound('2048', 'error');
       shake.setValue(0);
       Animated.sequence([
         Animated.timing(shake, { toValue: dir === 'left' ? -5 : dir === 'right' ? 5 : 0, duration: 50, useNativeDriver: true }),
@@ -854,7 +878,7 @@ export function Game2048() {
         slot++;
       }
     }
-    const spawned = spawnCell(res.board);
+    const spawned = spawnCell(res.board, fourChance(tierRef.current));
     const nextBoard = [...res.board];
     if (spawned) {
       nextBoard[spawned.idx] = spawned.value;
@@ -863,7 +887,18 @@ export function Game2048() {
     }
     const newScore = cur.score + res.gained;
     setHistory((h) => [...h.slice(-29), { board: cur.board, score: cur.score, won: wonRef.current }]);
-    if (res.gained > 0) { setGainFx({ n: res.gained, key: Date.now() }); buzz('success'); } else buzz();
+    if (res.gained > 0) {
+      setGainFx({ n: res.gained, key: Date.now() });
+      playGameSound('2048', 'merge');
+      noteSolve(); // splash only if they thought >4.5s before this merge
+      // XP only for score beyond this run's watermark: undo + re-merge
+      // back to the same score pays nothing, so it can't be farmed.
+      const newScorePre = cur.score + res.gained;
+      if (newScorePre > xpWatermarkRef.current) {
+        xpWatermarkRef.current = newScorePre;
+        award(Math.min(12, Math.max(1, Math.round(Math.log2(res.gained)))));
+      }
+    } else playGameSound('2048', 'move');
 
     lockRef.current = true;
     setLocked(true);
@@ -884,14 +919,15 @@ export function Game2048() {
         if (!wonRef.current && nextBoard.some((v) => v >= 2048)) {
           wonRef.current = true;
           setShowWin(true);
-          buzz('success');
+          playGameSound('2048', 'win');
+          if (!winAwardedRef.current) { winAwardedRef.current = true; award(40); }
         }
-        if (isOver) setOver(true);
+        if (isOver) { setOver(true); playGameSound('2048', 'error'); }
         const buffered = bufferRef.current;
         bufferRef.current = null;
         if (buffered && !isOver) doMoveRef.current(buffered);
       });
-  }, [prog, shake, updateBest]);
+  }, [prog, shake, updateBest, award, noteSolve]);
   doMoveRef.current = doMove;
 
   const undo = () => {
@@ -917,6 +953,7 @@ export function Game2048() {
 
   return (
     <View style={styles.wrap}>
+      <LevelBar gameId="2048" />
       <Row>
         <Pill label="SCORE" value={score} />
         <Pill label="BEST" value={Math.max(best, score)} />
@@ -959,6 +996,7 @@ export function Game2048() {
         <Btn label="Undo" small disabled={!history.length || locked} onPress={undo} />
         <Btn label="New Game" small gold={!showWin || over} onPress={reset} />
       </Row>
+      {splash}
     </View>
   );
 }
@@ -991,7 +1029,11 @@ const MEM_COLORS = ['#FF9E2C', '#FF5C8A', '#22D3EE', '#8B5CF6', '#FFC93C', '#2DE
 
 type MemLevel = 'easy' | 'classic' | 'hard';
 const MEM_PAIRS: Record<MemLevel, number> = { easy: 6, classic: 8, hard: 12 };
-const MEM_COLS: Record<MemLevel, number> = { easy: 4, classic: 4, hard: 6 };
+// Level tier slowly adds pairs: +1 every 3 tiers, capped at the 12 symbols.
+// Locked in at deal time (see dealtPairs) so levelling up mid-game can
+// never change the win target under the player.
+const memPairs = (level: MemLevel, tier: number) =>
+  Math.min(12, MEM_PAIRS[level] + Math.floor(Math.min(9, Math.max(0, tier)) / 3));
 
 type MemCard = { id: number; sym: number; flipped: boolean; matched: boolean; owner: 0 | 1 | 2 };
 function freshMemory(pairCount: number): MemCard[] {
@@ -1055,11 +1097,15 @@ function MemoryCardView({ card, size, peek, onPress }: { card: MemCard; size: nu
 }
 
 export function MemoryGame() {
-  const avail = useAvail(388);
+  const { tier, award } = useLevel('memory');
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
+  const { noteSolve, splash } = useMotivation();
+  const avail = useAvail(418); // +LevelBar row
   const [level, setLevel] = useStoredState<MemLevel>('ac-memory-level', 'classic');
   const [mode, setMode] = useStoredState<Mode>('ac-memory-mode', 'solo');
-  const pairCount = MEM_PAIRS[level] ?? 8;
-  const cols = MEM_COLS[level] ?? 4;
+  const [pairCount, setPairCount] = useState(8); // pairs in the current deal
+  const cols = pairCount > 8 ? 6 : 4;
   const rows = Math.ceil((pairCount * 2) / cols);
   const gap = 8;
   const cell = Math.max(38, Math.floor(Math.min(
@@ -1112,6 +1158,7 @@ export function MemoryGame() {
     turnRef.current = 1;
     scoreRef.current = { p1: 0, p2: 0 };
     countedRef.current = false;
+    setPairCount(pc);
     const dealt = freshMemory(pc);
     cardsRef.current = dealt;
     setCards(dealt);
@@ -1131,10 +1178,19 @@ export function MemoryGame() {
   useEffect(() => {
     if (firstDeal.current) {
       firstDeal.current = false;
-      if (level === 'classic' && mode === 'solo') return;
+      if (level === 'classic' && mode === 'solo' && memPairs(level, tierRef.current) === 8) return;
     }
-    reset(MEM_PAIRS[level] ?? 8);
+    reset(memPairs(level, tierRef.current));
   }, [level, mode, reset]);
+  // Tier loads async: if it arrives before the first flip, re-deal at the
+  // tier size. Once play has started the deal (and win target) is locked.
+  useEffect(() => {
+    if (movesRef.current === 0 && pairsRef.current === 0 && openRef.current.length === 0) {
+      const want = memPairs(level, tier);
+      if (want !== pairCount) reset(want);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tier]);
 
   const won = pairs === pairCount;
 
@@ -1151,6 +1207,7 @@ export function MemoryGame() {
     movesRef.current += 2; // peek costs 2 moves
     setMoves(movesRef.current);
     setStarted(true);
+    playGameSound('memory', 'tap');
     setPeek(true);
     lockRef.current = true;
     const gen = genRef.current;
@@ -1166,7 +1223,9 @@ export function MemoryGame() {
     if (openRef.current.includes(id)) return; // fast double-tap must not pair a card with itself
     const card = cardsRef.current[id];
     if (!card || card.flipped || card.matched) return;
-    buzz();
+    // Second card of a pair resolves immediately: its sound is the
+    // match/miss sound below, not a flip on top of it.
+    if (openRef.current.length === 0) playGameSound('memory', 'flip');
     setStarted(true);
     // cardsRef is authoritative: two taps in one frame cannot unflip each other.
     const next = cardsRef.current.map((c) => (c.id === id ? { ...c, flipped: true } : c));
@@ -1183,7 +1242,10 @@ export function MemoryGame() {
     const who = turnRef.current;
 
     if (next[a].sym === next[b].sym) {
-      buzz('success');
+      const isFinal = pairsRef.current + 1 === pairCount;
+      playGameSound('memory', isFinal ? 'win' : 'success');
+      noteSolve(); // splash only after >4.5s of thinking
+      award(duo ? 2 : 3); // per match; finite pairs per deal, no farm loop
       const matched = next.map((c) =>
         c.id === a || c.id === b ? { ...c, matched: true, owner: (duo ? who : 0) as 0 | 1 | 2 } : c);
       cardsRef.current = matched;
@@ -1200,6 +1262,7 @@ export function MemoryGame() {
       }
       if (newPairs === pairCount && !countedRef.current) {
         countedRef.current = true;
+        award(duo ? 10 : 20); // completion bonus, once per deal
         if (duo) {
           const s = scoreRef.current;
           setDuoTally((t) => ({
@@ -1212,6 +1275,7 @@ export function MemoryGame() {
         }
       }
     } else {
+      playGameSound('memory', 'error');
       lockRef.current = true;
       const gen = genRef.current;
       timerRef.current = setTimeout(() => {
@@ -1241,6 +1305,7 @@ export function MemoryGame() {
 
   return (
     <View style={styles.wrap}>
+      <LevelBar gameId="memory" />
       {duo ? (
         <Row>
           <Pill label="PLAYER 1 ●" value={duoScore.p1} />
@@ -1256,7 +1321,11 @@ export function MemoryGame() {
       )}
       <ModeToggle mode={mode} soloLabel="Solo" onChange={setMode} />
       <DiffChips
-        options={[{ value: 'easy', label: 'Easy · 6' }, { value: 'classic', label: 'Classic · 8' }, { value: 'hard', label: 'Hard · 12' }]}
+        options={[
+          { value: 'easy', label: `Easy · ${memPairs('easy', tier)}` },
+          { value: 'classic', label: `Classic · ${memPairs('classic', tier)}` },
+          { value: 'hard', label: `Hard · ${memPairs('hard', tier)}` },
+        ]}
         value={level}
         onChange={setLevel}
       />
@@ -1270,9 +1339,10 @@ export function MemoryGame() {
       <TurnBar color={won ? V.gold : duo ? (turn === 1 ? P1 : P2) : V.teal} text={status} />
       <Row>
         {!duo ? <Btn label={`Peek (${peeksLeft})`} small disabled={peeksLeft <= 0 || peek || won} onPress={doPeek} /> : null}
-        <Btn label="New Game" small gold onPress={() => reset(pairCount)} />
-        {duo ? <Btn label="Reset Rounds" small onPress={() => { setDuoTally({ p1: 0, p2: 0, d: 0 }); reset(pairCount); }} /> : null}
+        <Btn label="New Game" small gold onPress={() => reset(memPairs(level, tier))} />
+        {duo ? <Btn label="Reset Rounds" small onPress={() => { setDuoTally({ p1: 0, p2: 0, d: 0 }); reset(memPairs(level, tier)); }} /> : null}
       </Row>
+      {splash}
     </View>
   );
 }
@@ -1339,9 +1409,16 @@ function tttHintMove(b: Mark[]): number {
 
 type TttDiff = 'easy' | 'medium' | 'hard';
 const TTT_BLUNDER: Record<TttDiff, number> = { easy: 0.65, medium: 0.32, hard: 0 };
+// Level tier slowly sharpens the AI: blunder rate −3pts per tier
+// (easy 65%→38%, medium 32%→5% by tier 9; hard is already perfect).
+const tttBlunder = (diff: TttDiff, tier: number) =>
+  Math.max(0, TTT_BLUNDER[diff] - Math.min(9, Math.max(0, tier)) * 0.03);
 
 export function TicTacToeGame() {
-  const avail = useAvail(396);
+  const { tier, award } = useLevel('tictac');
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
+  const avail = useAvail(426); // +LevelBar row
   const cell = Math.floor((avail.square - 16) / 3);
 
   const [board, setBoard] = useState<Mark[]>(() => new Array<Mark>(9).fill(''));
@@ -1382,16 +1459,21 @@ export function TicTacToeGame() {
       } else {
         setTally((t) => { const s = saneTally(t); return w.mark === 'X' ? { ...s, w: s.w + 1 } : { ...s, l: s.l + 1 }; });
       }
-      buzz(isDuo || w.mark === 'X' ? 'success' : 'error');
+      playGameSound('tictac', isDuo || w.mark === 'X' ? 'win' : 'error');
+      // Once per round (finishIfOver only runs on the deciding move and
+      // undo is blocked after it): win pays most, a loss still pays a token.
+      award(isDuo ? 8 : w.mark === 'X' ? 15 : 2);
       return true;
     }
     if (b.every((v) => v !== '')) {
       if (isDuo) setDuoTally((t) => { const s = saneTally(t); return { ...s, d: s.d + 1 }; });
       else setTally((t) => { const s = saneTally(t); return { ...s, d: s.d + 1 }; });
+      playGameSound('tictac', 'success');
+      award(isDuo ? 4 : 6);
       return true;
     }
     return false;
-  }, [setTally, setDuoTally]);
+  }, [setTally, setDuoTally, award]);
 
   const scheduleAi = useCallback((from: Mark[]) => {
     setAiTurn(true);
@@ -1402,7 +1484,7 @@ export function TicTacToeGame() {
       if (roundRef.current !== round) return;
       const empties = from.map((v, idx) => (v === '' ? idx : -1)).filter((x) => x >= 0);
       if (empties.length === 0) { setAiTurn(false); lockRef.current = false; return; }
-      const move = Math.random() < TTT_BLUNDER[diffRef.current]
+      const move = Math.random() < tttBlunder(diffRef.current, tierRef.current)
         ? empties[rnd(empties.length)]
         : tttBestMove(from);
       const after = [...from];
@@ -1412,7 +1494,7 @@ export function TicTacToeGame() {
       setAiTurn(false);
       lockRef.current = false;
       setTurn('X');
-      finishIfOver(after);
+      if (!finishIfOver(after)) playGameSound('tictac', 'move');
     }, 380);
   }, [finishIfOver]);
 
@@ -1420,7 +1502,6 @@ export function TicTacToeGame() {
     if (lockRef.current || aiTurn || roundOver || board[i] !== '') return;
     const mark: 'X' | 'O' = duo ? turn : 'X';
     lockRef.current = true;
-    buzz();
     setHint(-1);
     setHistory((h) => [...h, { board, turn: mark }]);
     const next = [...board];
@@ -1428,6 +1509,7 @@ export function TicTacToeGame() {
     setBoard(next);
     setLastMove(i);
     if (finishIfOver(next)) { lockRef.current = false; return; }
+    playGameSound('tictac', 'move');
     if (duo) {
       setTurn(mark === 'X' ? 'O' : 'X');
       lockRef.current = false;
@@ -1489,6 +1571,7 @@ export function TicTacToeGame() {
 
   return (
     <View style={styles.wrap}>
+      <LevelBar gameId="tictac" />
       {duo ? (
         <Row>
           <Pill label="P1 (X)" value={duoT.w} />
@@ -1702,8 +1785,14 @@ const C4_AI: Record<C4Diff, { depth: number; blunder: number }> = {
   hard: { depth: 5, blunder: 0 },
 };
 
-function c4BestMove(b: Disc[], diff: C4Diff = 'medium'): number {
-  const { depth, blunder } = C4_AI[diff];
+function c4BestMove(b: Disc[], diff: C4Diff = 'medium', tier = 0): number {
+  // Level tier slowly strengthens the AI: easy blunders less and searches
+  // deeper, medium gains a ply from tier 6. Hard stays depth 5 — deeper
+  // alpha-beta would jank the drop animation on phone CPUs.
+  const t = Math.min(9, Math.max(0, tier));
+  const depth = diff === 'easy' ? C4_AI.easy.depth + Math.floor(t / 4)
+    : diff === 'medium' && t >= 6 ? 5 : C4_AI[diff].depth;
+  const blunder = Math.max(0, C4_AI[diff].blunder - t * 0.04);
   const valid = C4_ORDER.filter((col) => c4DropRow(b, col) >= 0);
   if (valid.length === 0) return -1;
   // 1) always take an immediate win.
@@ -1810,7 +1899,10 @@ function DiscView({ disc, isLast, row, cell, highlighted, ghost, ghostColor }: {
 }
 
 export function Connect4Game() {
-  const avail = useAvail(396);
+  const { tier, award } = useLevel('connect4');
+  const tierRef = useRef(tier);
+  tierRef.current = tier;
+  const avail = useAvail(426); // +LevelBar row
   const cell = Math.max(34, Math.floor(Math.min((avail.w - 16) / C4_COLS, (avail.h - 30) / C4_ROWS)));
 
   const [board, setBoard] = useState<Disc[]>(() => new Array<Disc>(C4_COLS * C4_ROWS).fill(0));
@@ -1855,11 +1947,12 @@ export function Connect4Game() {
       if (isDuo) setDuoTally((t) => { const s = saneTally(t); return { ...s, [k]: s[k] + 1 }; });
       else setTally((t) => { const s = saneTally(t); return { ...s, [k]: s[k] + 1 }; });
     };
-    if (c4WinLine(b, 1)) { bump('w'); buzz('success'); return true; }
-    if (c4WinLine(b, 2)) { bump('l'); buzz(isDuo ? 'success' : 'error'); return true; }
-    if (b.every((v) => v !== 0)) { bump('d'); return true; }
+    // Once per round (deciding drop only; undo blocked afterwards).
+    if (c4WinLine(b, 1)) { bump('w'); playGameSound('connect4', 'win'); award(isDuo ? 10 : 20); return true; }
+    if (c4WinLine(b, 2)) { bump('l'); playGameSound('connect4', isDuo ? 'win' : 'error'); award(isDuo ? 10 : 2); return true; }
+    if (b.every((v) => v !== 0)) { bump('d'); playGameSound('connect4', 'success'); award(isDuo ? 5 : 8); return true; }
     return false;
-  }, [setTally, setDuoTally]);
+  }, [setTally, setDuoTally, award]);
 
   const scheduleAi = useCallback((from: Disc[]) => {
     setAiTurn(true);
@@ -1868,7 +1961,7 @@ export function Connect4Game() {
     const round = roundRef.current;
     timerRef.current = setTimeout(() => {
       if (roundRef.current !== round) return;
-      const aiCol = c4BestMove(from, diffRef.current);
+      const aiCol = c4BestMove(from, diffRef.current, tierRef.current);
       setAiTurn(false);
       lockRef.current = false;
       setTurn(1);
@@ -1878,17 +1971,16 @@ export function Connect4Game() {
       after[c4Idx(ar, aiCol)] = 2;
       setBoard(after);
       setLastMove(c4Idx(ar, aiCol));
-      finishIfOver(after);
+      if (!finishIfOver(after)) playGameSound('connect4', 'drop');
     }, 430);
   }, [finishIfOver]);
 
   const drop = (col: number) => {
     if (lockRef.current || aiTurn || roundOver) return;
     const r = c4DropRow(board, col);
-    if (r < 0) { buzz('error'); return; } // full column: no turn consumed
+    if (r < 0) { playGameSound('connect4', 'error'); return; } // full column: no turn consumed
     const who: 1 | 2 = duo ? turn : 1;
     lockRef.current = true;
-    buzz();
     setHintCol(-1);
     setHoverCol(-1);
     setHistory((h) => [...h, { board, lastMove, turn: who }]);
@@ -1897,6 +1989,7 @@ export function Connect4Game() {
     setBoard(next);
     setLastMove(c4Idx(r, col));
     if (finishIfOver(next)) { lockRef.current = false; return; }
+    playGameSound('connect4', 'drop');
     if (duo) {
       setTurn(who === 1 ? 2 : 1);
       // Brief lock while the disc falls so a double-tap can't drop two.
@@ -1958,6 +2051,7 @@ export function Connect4Game() {
 
   return (
     <View style={styles.wrap}>
+      <LevelBar gameId="connect4" />
       {duo ? (
         <Row>
           <Pill label="P1 WINS" value={duoT.w} />
@@ -2048,7 +2142,7 @@ export function Connect4Game() {
 /* ------------------------------------------------------------------ */
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'center', gap: 9, paddingVertical: 4 },
+  wrap: { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 9, paddingVertical: 4 },
   board: {
     backgroundColor: V.board, borderWidth: 2, borderColor: V.boardEdge,
     borderRadius: 20, padding: 8, alignItems: 'center', justifyContent: 'center', ...shadow,
@@ -2072,11 +2166,10 @@ const styles = StyleSheet.create({
   padGlyph: { fontFamily: FONT, color: '#FFFFFF', fontSize: 19 },
 
   snakeFood: {
-    position: 'absolute', backgroundColor: V.red, borderWidth: 2, borderColor: '#FFB3A7',
+    backgroundColor: V.red, borderWidth: 2, borderColor: '#FFB3A7',
     alignItems: 'center', justifyContent: 'center',
   },
   snakeFoodShine: { width: '34%', height: '34%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.8)', marginLeft: '-28%', marginTop: '-28%' },
-  snakeSeg: { position: 'absolute', alignItems: 'center', justifyContent: 'center' },
   snakeEye: { width: 4, height: 4, borderRadius: 2, backgroundColor: V.ink },
   snakeEyes: { flexDirection: 'row', gap: 5 },
   snakeEyesCol: { flexDirection: 'column', gap: 5 },

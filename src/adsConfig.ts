@@ -5,8 +5,15 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 export const ADS_CONFIG_DEFAULTS = {
   enabled: true,
   bannerHub: true,          // hub bottom only, never during gameplay
-  interstitialBetweenGames: true, // returning to hub / starting next game
-  rewardedCoins: true,      // opt-in +100 coins on hub
+  bannerResults: true,      // reserved: shared game-over/results overlay (none exists yet — see ui Banner note)
+  bannerBottom: true,       // modal/paywall bottoms, in-flow below controls, never covering gameplay
+  interstitialBetweenGames: true, // returning to hub
+  interstitialRetry: true,  // Retry/Restart/Play again/New game buttons (central Btn label hook in ui.tsx)
+  interstitialNextLevel: true, // level-up in progress.awardXP, after celebration delay
+  interstitialPowers: true, // Hint/Undo/Add/Peek/power buttons (central Btn label hook; shared cap blocks rewarded stacking)
+  interstitialSwapGame: true, // hub -> a different game than the last one played
+  interstitialEnterGame: true, // hub -> game (first entry, or re-entering the same game)
+  rewardedHints: true,      // opt-in hints/undo/extra via rewarded ad
   rewardedHint: true,       // reserved: opt-in hint/undo rewards
 } as const;
 export type AdsConfig = { -readonly [K in keyof typeof ADS_CONFIG_DEFAULTS]: boolean };
@@ -24,8 +31,12 @@ function apply(raw: unknown) {
   }
   current = next; if (changed) listeners.forEach(f => { try { f(); } catch {} });
 }
-export const adPlacementEnabled = (p: AdPlacement) => current.enabled && current[p];
-export const anyAdPlacementEnabled = () => current.enabled && (Object.keys(current) as (keyof AdsConfig)[]).some(k => k !== 'enabled' && current[k]);
+let noAdsEntitlement = false;
+export const setNoAdsEntitlement = (v: boolean) => { if (v !== noAdsEntitlement) { noAdsEntitlement = v; listeners.forEach(f => { try { f(); } catch {} }); } };
+export const hasNoAdsEntitlement = () => noAdsEntitlement;
+// Remove Ads owners: banner/interstitial off, rewarded prompts hidden.
+export const adPlacementEnabled = (p: AdPlacement) => !noAdsEntitlement && current.enabled && current[p];
+export const anyAdPlacementEnabled = () => !noAdsEntitlement && current.enabled && (Object.keys(current) as (keyof AdsConfig)[]).some(k => k !== 'enabled' && current[k]);
 const URL = process.env.EXPO_PUBLIC_ARCADE_ADS_CONFIG_URL || '';
 const KEY = process.env.EXPO_PUBLIC_ARCADE_ADS_CONFIG_KEY || '';
 let started = false;
