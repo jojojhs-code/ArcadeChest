@@ -6,7 +6,7 @@
         "foregroundImage": "./assets/adaptive-icon.png"
       },
       "package": "com.vitaiq.arcadechest",
-      "versionCode": 7
+      "versionCode": 8
     },
     "extra": {
       "eas": {
@@ -15,7 +15,7 @@
     },
     "icon": "./assets/icon.png",
     "ios": {
-      "buildNumber": "7",
+      "buildNumber": "8",
       "bundleIdentifier": "com.vitaiq.arcadechest",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,

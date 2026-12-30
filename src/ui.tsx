@@ -16,7 +16,7 @@ export const playSound=(kind:'tap'|'success'|'error'|'win')=>{ playFile('ui-'+ki
 import { GAME_SOUNDS } from './gameSounds';
 export type GameSoundKind='tap'|'move'|'success'|'error'|'win'|'eat'|'merge'|'flip'|'drop';
 /** Each game has its own modern sound identity (see tools/gen_sounds.py).
- *  Juice layers ride this hook so all 20 games inherit them:
+ *  Juice layers ride this hook so all 19 games inherit them:
  *  - layered sound: game voice + UI chime/whoosh stacked with tiny delays
  *  - synced haptics: tick tap, drag tick move, thump success, buzz error,
  *    win pattern — timed with the sound, not after it
@@ -146,27 +146,27 @@ const styles = StyleSheet.create({
   fill: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 },
   btn: {
     backgroundColor: C.panel2, borderWidth: 2, borderColor: 'rgba(210,245,248,0.65)',
-    borderTopColor: 'rgba(255,255,255,0.75)', borderBottomWidth: 4, borderBottomColor: '#084A56',
-    borderRadius: 18, paddingVertical: 11, paddingHorizontal: 18, alignItems: 'center',
+    borderTopColor: 'rgba(255,255,255,0.75)', borderBottomWidth: 4, borderBottomColor: '#0B7C86',
+    borderRadius: 999, paddingVertical: 12, paddingHorizontal: 22, alignItems: 'center',
     overflow: 'hidden', ...shadow,
   },
   btnGold: { backgroundColor: C.gold, borderColor: '#FFF3C4', borderBottomColor: '#9A6A06' },
   btnSmall: { paddingVertical: 7, paddingHorizontal: 12, borderRadius: 14, borderBottomWidth: 3 },
-  btnText: { fontFamily: FONT, color: C.cream, fontSize: 16, textShadowColor: 'rgba(4,40,48,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
+  btnText: { fontFamily: FONT, color: '#FFFFFF', fontSize: 16, textShadowColor: 'rgba(4,40,48,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   pill: {
-    backgroundColor: '#0A4A57', borderWidth: 1.5, borderColor: C.line,
-    borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)',
-    borderRadius: 16, paddingVertical: 5, paddingHorizontal: 12, alignItems: 'center', minWidth: 76,
+    backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 1.5, borderColor: C.line,
+    borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(185,126,16,0.45)',
+    borderRadius: 999, paddingVertical: 3, paddingHorizontal: 12, alignItems: 'center', minWidth: 64, flexDirection:'row', gap:6,
     overflow: 'hidden', ...shadow,
   },
-  pillLabel: { fontFamily: FONT, color: C.muted, fontSize: 10, letterSpacing: 1 },
-  pillValue: { fontFamily: FONT, color: C.gold2, fontSize: 18, textShadowColor: 'rgba(0,0,0,0.4)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
+  pillLabel: { fontFamily: FONT, color: C.muted, fontSize: 9, letterSpacing: 0.5 },
+  pillValue: { fontFamily: FONT, color: C.cream, fontSize: 15, textShadowColor: 'rgba(0,0,0,0.4)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   row: { flexDirection: 'row', gap: 10, justifyContent: 'center', alignItems: 'center', flexWrap: 'wrap' },
   banner: {
     backgroundColor: C.gold, borderWidth: 2, borderColor: '#FFF3C4', borderBottomWidth: 4, borderBottomColor: '#9A6A06',
     borderRadius: 19, paddingVertical: 9, paddingHorizontal: 17, alignSelf: 'center', overflow: 'hidden', ...shadow,
   },
-  bannerTeal: { backgroundColor: C.teal, borderColor: 'rgba(210,255,248,0.8)', borderBottomColor: '#084A56' },
+  bannerTeal: { backgroundColor: C.teal, borderColor: 'rgba(210,255,248,0.8)', borderBottomColor: '#0B7C86' },
   bannerRed: { backgroundColor: C.red, borderColor: '#FFD2C4', borderBottomColor: '#8F1D12' },
   bannerText: { fontFamily: FONT, color: '#fff', fontSize: 18, textAlign: 'center', textShadowColor: 'rgba(255,255,255,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
 });

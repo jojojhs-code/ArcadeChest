@@ -53,11 +53,11 @@ export function useDaily(ids: string[], onComplete: () => void) {
 
 /* Themes unlock by total levels/badges, never coins. */
 export const THEMES = [
-  { id: 'teal', name: 'Treasure Teal', unlockLevel: 0, colors: ['#17A2B0', '#0B5563', '#083E4A'] as const },
-  { id: 'sunset', name: 'Sunset Reef', unlockLevel: 5, colors: ['#FF8A5B', '#C94F6D', '#5B2A5E'] as const },
-  { id: 'grape', name: 'Grape Soda', unlockLevel: 15, colors: ['#9B6BFF', '#5B3DF0', '#2A1B5E'] as const },
-  { id: 'gold', name: 'Golden Chest', unlockLevel: 30, colors: ['#F5C542', '#B97E10', '#5E4305'] as const },
-  { id: 'mint', name: 'Mint Fresh', unlockLevel: 10, colors: ['#2FE6A8', '#0E9C7C', '#075E4A'] as const },
+  { id: 'teal', name: 'Treasure Teal', unlockLevel: 0, colors: ['#FFF6E3', '#DFF4FB', '#CDEFF8'] as const },
+  { id: 'sunset', name: 'Sunset Reef', unlockLevel: 5, colors: ['#FFF0E0', '#FFD9C2', '#FFC4D6'] as const },
+  { id: 'grape', name: 'Grape Soda', unlockLevel: 15, colors: ['#F3EFFF', '#E4DCFF', '#D8CCFF'] as const },
+  { id: 'gold', name: 'Golden Chest', unlockLevel: 30, colors: ['#FFF8DC', '#FFEFC2', '#FFE29A'] as const },
+  { id: 'mint', name: 'Mint Fresh', unlockLevel: 10, colors: ['#EAFBF2', '#D2F4E2', '#B8EAD2'] as const },
 ];
 
 /* Achievements — real local badges only, no fake leaderboard. */
@@ -108,9 +108,9 @@ export const metaStyles = StyleSheet.create({
 });
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
-  sheet: { backgroundColor: '#0B5563', borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 24, paddingBottom: 32, borderWidth: 2, borderColor: C.line },
+  sheet: { backgroundColor: '#FFF9EC', borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 24, paddingBottom: 32, borderWidth: 2, borderColor: C.line },
   title: { fontFamily: FONT2, color: C.cream, fontSize: 28, textAlign: 'center', marginBottom: 14 },
   close: { alignItems: 'center', paddingVertical: 12 },
-  closeText: { fontFamily: FONT, color: C.gold2, fontSize: 16 },
+  closeText: { fontFamily: FONT, color: C.cream, fontSize: 16 },
 });
 export { AsyncStorage };

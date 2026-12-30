@@ -168,13 +168,9 @@ export function LevelBar({ gameId }: { gameId: string }) {
   }, [level, leveledUp]);
   return (
     <View style={styles.bar}>
-      <Animated.View style={[styles.badge, { transform: [{ scale: pop }] }]}>
-        <Text style={styles.badgeText}>LEVEL {level}</Text>
-      </Animated.View>
       <View style={styles.track}>
         <Animated.View style={[styles.fill, { width: '100%', transform: [{ scaleX: fillA }], transformOrigin: 'left' as any }]} />
       </View>
-      <Text style={styles.xp}>{xp}/{need} XP</Text>
     </View>
   );
 }
@@ -235,10 +231,10 @@ export function useMotivation() {
 }
 
 const styles = StyleSheet.create({
-  bar: { flexDirection: 'row', alignItems: 'center', gap: 8, width: '100%', maxWidth: 432, alignSelf: 'center', paddingVertical: 2 },
+  bar: { width: '92%', maxWidth: 400, alignSelf: 'center', paddingVertical: 1, opacity:0.85 },
   badge: { backgroundColor: C.gold, borderRadius: 999, paddingVertical: 3, paddingHorizontal: 10, borderWidth: 1.5, borderColor: '#FFE9A8' },
   badgeText: { fontFamily: FONT, color: C.ink, fontSize: 12, letterSpacing: 0.5 },
-  track: { flex: 1, height: 10, borderRadius: 999, backgroundColor: 'rgba(0,0,0,0.35)', borderWidth: 1, borderColor: C.line, overflow: 'hidden' },
+  track: { height: 6, borderRadius: 999, backgroundColor: 'rgba(0,0,0,0.35)', borderWidth: 1, borderColor: C.line, overflow: 'hidden' },
   fill: { height: '100%', borderRadius: 999, backgroundColor: '#2FE6A8' },
   xp: { fontFamily: FONT, color: C.muted, fontSize: 11.5, minWidth: 62, textAlign: 'right' },
   splash: { position: 'absolute', top: '34%', alignSelf: 'center', zIndex: 50, backgroundColor: C.gold, borderRadius: 20, paddingVertical: 12, paddingHorizontal: 26, borderWidth: 3, borderColor: '#FFF3C4', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 14, shadowOffset: { width: 0, height: 6 }, elevation: 8 },

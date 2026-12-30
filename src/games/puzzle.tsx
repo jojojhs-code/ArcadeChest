@@ -1,55 +1,115 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Animated, Easing, Image, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2, shadow } from '../theme';
-import { Banner, Pill, Row, buzz, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { Banner, buzz, playGameSound, rnd, saveBest, shuffle } from '../ui';
 import { setTension } from '../juice';
-import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
+import { tierForLevel, useLevel, useMotivation } from '../progress';
 import { BoardTexture, burst } from '../fx';
 
 /**
- * Height-aware one-screen layout. The app shell reserves ~106px for its header
- * (52 top padding + title row) plus bottom padding, so `avail` is the height a
- * game may actually use. Every board/keyboard below is sized from BOTH bw and
- * avail so nothing needs scrolling on small phones and boards grow on large ones.
+ * Height-aware one-screen layout. The app shell now reserves ~156px above
+ * the game body (top padding + 84px title art + LEVEL/stars/score pill row
+ * below it + body padding), so `avail` is the height a game may actually
+ * use. The shell pills own level/stars/score: games below carry no duplicate
+ * level/stat rows, only tiny integrated controls, and boards are sized from
+ * BOTH bw and avail to fill that height with the action row anchored low.
  */
+/** Proof-only seed (web screenshot harness): `proof=1` in the query OR the
+    hash (hash routing hides it from location.search — that miss dealt a
+    normal solitaire game in the round-1 shot). Seeded games start in a
+    real mid-game state, skip resume loads and persistence writes, and
+    normal play is untouched. */
+function isProofSeed(): boolean {
+  try {
+    const loc = (globalThis as { window?: { location?: { search?: string; hash?: string } } }).window?.location;
+    return /(?:^|[?&#])proof=1(?:&|$)/.test(`${loc?.search ?? ''}${loc?.hash ?? ''}`);
+  } catch { return false; }
+}
+
 function useLayout() {
   const { width, height } = useWindowDimensions();
-  const bw = Math.min(width - 32, 430);
-  const avail = Math.max(430, height - 128);
+  const bw = Math.min(width - 16, 460);
+  const avail = Math.max(430, height - 156);
   return { bw, avail, compact: avail < 600 };
 }
 
 /** Vivid local palette (brighter than the shared deep-teal panels). */
 const V = {
-  cyan: '#0891B2', cyanBright: '#22D3EE', tealVivid: '#14B8A6', tealDeep: '#0D9488',
-  blue: '#2563EB', purple: '#7C3AED', green: '#22C55E', red: '#F43F5E',
-  gold: '#FBBF24', boardBg: '#0B3B4A', keyBg: '#155E75', keyBg2: '#0E7490',
+  ink: '#0B3B4A', cyan: '#0891B2', cyanBright: '#0E9BB5', tealVivid: '#0AA79B', tealDeep: '#078271',
+  blue: '#2563EB', purple: '#7C6CE0', green: '#12B76A', red: '#E83E5B', orange: '#E85D26',
+  gold: '#FFB800', goldLine: '#E8B33D', boardBg: '#FFFFFF', keyBg: '#FFFFFF', keyBg2: '#078271',
+  lavender: '#E9E4FF', lavenderMid: '#DCD2FF', mint: '#D9F6E8', sky: '#CDEFFF', creamTile: '#FFF7E0',
 };
+/** Sudoku number-pad cycle from the render: teal, orange, gold, purple. */
+const PAD_COLORS = ['#0AA79B', '#FF7A45', '#FFB800', '#8B7CF0', '#0AA79B', '#FF7A45', '#FFB800', '#8B7CF0', '#0AA79B'];
+const PAD_EDGES = ['#067A6E', '#D9531E', '#C98A00', '#6553D6', '#067A6E', '#D9531E', '#C98A00', '#6553D6', '#067A6E'];
+
+/** Candy gloss: a soft white sheen across the top half of a piece. */
+function Gloss({ radius = 12, strong }: { radius?: number; strong?: boolean }) {
+  return (
+    <View pointerEvents="none" style={{
+      position: 'absolute', left: 2, right: 2, top: 2, height: '46%',
+      borderTopLeftRadius: radius, borderTopRightRadius: radius,
+      borderBottomLeftRadius: radius * 1.6, borderBottomRightRadius: radius * 1.6,
+      backgroundColor: strong ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.26)',
+    }} />
+  );
+}
+
+/** Tiny pill straddling a board's top edge: essential stats / difficulty
+    cycle integrated into the board instead of a separate stat/control row
+    under the shell's LEVEL/stars/score pills. Zero layout height. */
+function EdgePill({ label, side, on, onPress }: {
+  label: string; side: 'left' | 'right'; on?: boolean; onPress?: () => void;
+}) {
+  const style = {
+    position: 'absolute' as const, top: -12, [side]: 10, zIndex: 6,
+    backgroundColor: on ? '#078271' : 'rgba(255,255,255,0.92)',
+    borderWidth: 1.4, borderColor: on ? '#055F52' : 'rgba(7,130,113,0.45)',
+    borderBottomWidth: 2.5, borderBottomColor: on ? '#055F52' : 'rgba(7,130,113,0.5)',
+    borderRadius: 999, paddingVertical: 3, paddingHorizontal: 10,
+  };
+  const text = (
+    <Text numberOfLines={1} style={{ fontFamily: FONT2, fontSize: 10.5, lineHeight: 13, color: on ? '#FFFFFF' : '#0B5563' }}>{label}</Text>
+  );
+  return onPress ? (
+    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
+      hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
+      style={({ pressed }) => [style, pressed && { opacity: 0.75 }]}>{text}</Pressable>
+  ) : (
+    <View pointerEvents="none" style={style}>{text}</View>
+  );
+}
 
 /** Full-width action button, always >=48px tall (shared Btn small is ~37px). */
-function ActionBtn({ label, onPress, tone = 'cyan', disabled, wide }: {
-  label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple'; disabled?: boolean; wide?: boolean;
+function ActionBtn({ label, onPress, tone = 'cyan', disabled, wide, icon }: {
+  label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple' | 'quiet'; disabled?: boolean; wide?: boolean;
+  icon?: React.ReactNode;
 }) {
-  const bg = tone === 'gold' ? V.gold : tone === 'red' ? V.red : tone === 'purple' ? V.purple : V.keyBg2;
+  const bg = tone === 'quiet' ? '#FFF9EA' : tone === 'gold' ? V.gold : tone === 'red' ? V.red : tone === 'purple' ? V.purple : V.keyBg2;
+  const edge = tone === 'quiet' ? '#D8C9A3' : tone === 'gold' ? '#C98A00' : tone === 'red' ? '#B91C3C' : tone === 'purple' ? '#5B4BC4' : '#055F52';
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
       onPress={() => { buzz(); onPress(); }} hitSlop={{ top: 4, bottom: 4 }}
-      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg }, wide && { flex: 1.7 }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
-      <Text style={[styles.actionBtnText, tone === 'gold' && { color: C.ink }]} numberOfLines={1}>{label}</Text>
+      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg, borderBottomColor: edge }, wide && { flex: 1.7 }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
+      <Gloss radius={22} strong />
+      {icon}
+      <Text style={[styles.actionBtnText, (tone === 'gold' || tone === 'quiet') && { color: tone === 'quiet' ? '#0B5563' : V.ink }]} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
 
-/** Selectable chip, always >=44px tall, shares the row width evenly. */
+/** Quiet tiny selectable chip (difficulty / small toggles): a slim muted
+    pill that hugs its label; hitSlop keeps the touch target ~44px. */
 function Chip({ label, on, onPress }: { label: string; on?: boolean; onPress: () => void }) {
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: !!on }}
-      onPress={onPress} hitSlop={{ top: 4, bottom: 4 }}
-      style={({ pressed }) => [styles.chip, on && styles.chipOn, pressed && { opacity: 0.8 }]}>
-      <Text style={[styles.chipText, on && { color: C.ink }]} numberOfLines={1}>{label}</Text>
+      onPress={onPress} hitSlop={{ top: 9, bottom: 9, left: 2, right: 2 }}
+      style={({ pressed }) => [styles.chip, on && styles.chipOn, pressed && { opacity: 0.75 }]}>
+      <Text style={[styles.chipText, on && { color: '#FFFFFF' }]} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
 }
@@ -233,7 +293,7 @@ function GlideX({ offset, fromX, delay = 0, children }: {
 
 /** Expanding flash ring/fill on mount, staggered by `delay`: makes a
     flood-reveal cascade visible even on empty tiles. Ends invisible. */
-function RevealFlash({ delay = 0, color = 'rgba(165,243,252,0.55)', radius = 4 }: {
+function RevealFlash({ delay = 0, color = 'rgba(255,201,60,0.5)', radius = 4 }: {
   delay?: number; color?: string; radius?: number;
 }) {
   const a = useRef(new Animated.Value(0)).current;
@@ -262,18 +322,23 @@ function RevealFlash({ delay = 0, color = 'rgba(165,243,252,0.55)', radius = 4 }
    Views instead, so it always renders in the game's own colours. */
 
 const markBox = (size: number) => ({ width: size, height: size, position: 'relative' as const });
-const disc = (size: number, left: number, top: number, color: string) => ({
+const disc = (size: number, left: number, top: number, color: string, d = 0.44) => ({
   position: 'absolute' as const, left: left * size, top: top * size,
-  width: 0.52 * size, height: 0.52 * size, borderRadius: 0.26 * size, backgroundColor: color,
+  width: d * size, height: d * size, borderRadius: (d / 2) * size, backgroundColor: color,
 });
-const diamondShape = (size: number, left: number, top: number, side: number, color: string) => ({
-  position: 'absolute' as const, left: left * size, top: top * size,
-  width: side * size, height: side * size, backgroundColor: color,
-  transform: [{ rotate: '45deg' }],
+const triUp = (size: number, left: number, top: number, halfW: number, h: number, color: string) => ({
+  position: 'absolute' as const, left: left * size, top: top * size, width: 0, height: 0,
+  borderLeftWidth: halfW * size, borderRightWidth: halfW * size, borderBottomWidth: h * size,
+  borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: color,
+});
+const triDown = (size: number, left: number, top: number, halfW: number, h: number, color: string) => ({
+  position: 'absolute' as const, left: left * size, top: top * size, width: 0, height: 0,
+  borderLeftWidth: halfW * size, borderRightWidth: halfW * size, borderTopWidth: h * size,
+  borderLeftColor: 'transparent', borderRightColor: 'transparent', borderTopColor: color,
 });
 const stemShape = (size: number, color: string) => ({
-  position: 'absolute' as const, left: 0.33 * size, bottom: 0, width: 0.34 * size, height: 0,
-  borderLeftWidth: 0.09 * size, borderRightWidth: 0.09 * size, borderBottomWidth: 0.24 * size,
+  position: 'absolute' as const, left: 0.39 * size, bottom: 0, width: 0.22 * size, height: 0,
+  borderLeftWidth: 0.06 * size, borderRightWidth: 0.06 * size, borderBottomWidth: 0.24 * size,
   borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: color,
 });
 
@@ -282,25 +347,32 @@ function SuitMark({ suit, size, color }: { suit: number; size: number; color: st
   return (
     <View pointerEvents="none" style={markBox(size)}>
       {suit === 2 ? (
-        <View style={diamondShape(size, 0.19, 0.19, 0.62, color)} />
-      ) : suit === 1 ? (
+        // Tall upright diamond (two triangles), like a real card pip —
+        // a rotated square read as a sideways rectangle at card size.
         <>
-          <View style={disc(size, 0.0, 0.06, color)} />
-          <View style={disc(size, 0.48, 0.06, color)} />
-          <View style={diamondShape(size, 0.21, 0.3, 0.58, color)} />
+          <View style={triUp(size, 0.2, 0.04, 0.3, 0.46, color)} />
+          <View style={triDown(size, 0.2, 0.5, 0.3, 0.46, color)} />
+        </>
+      ) : suit === 1 ? (
+        // Round-3: slimmer lobes + a narrower, longer point — the old
+        // 0.52 discs merged into one wide blob with no heart notch.
+        <>
+          <View style={disc(size, 0.05, 0.07, color)} />
+          <View style={disc(size, 0.51, 0.07, color)} />
+          <View style={triDown(size, 0.11, 0.34, 0.39, 0.6, color)} />
         </>
       ) : suit === 0 ? (
         <>
-          <View style={diamondShape(size, 0.25, 0.12, 0.5, color)} />
-          <View style={disc(size, 0.02, 0.36, color)} />
-          <View style={disc(size, 0.46, 0.36, color)} />
+          <View style={triUp(size, 0.14, 0.02, 0.36, 0.6, color)} />
+          <View style={disc(size, 0.07, 0.4, color, 0.42)} />
+          <View style={disc(size, 0.51, 0.4, color, 0.42)} />
           <View style={stemShape(size, color)} />
         </>
       ) : (
         <>
-          <View style={disc(size, 0.24, 0.0, color)} />
-          <View style={disc(size, 0.0, 0.34, color)} />
-          <View style={disc(size, 0.48, 0.34, color)} />
+          <View style={disc(size, 0.28, 0.0, color)} />
+          <View style={disc(size, 0.03, 0.36, color)} />
+          <View style={disc(size, 0.53, 0.36, color)} />
           <View style={stemShape(size, color)} />
         </>
       )}
@@ -311,7 +383,9 @@ function SuitMark({ suit, size, color }: { suit: number; size: number; color: st
 function FlagMark({ size, color }: { size: number; color: string }) {
   return (
     <View pointerEvents="none" style={markBox(size)}>
-      <View style={{ position: 'absolute', left: 0.18 * size, top: 0.04 * size, width: Math.max(2, 0.11 * size), height: 0.92 * size, borderRadius: 2, backgroundColor: color }} />
+      <View style={{ position: 'absolute', left: 0.18 * size, top: 0.04 * size, width: Math.max(2, 0.11 * size), height: 0.92 * size, borderRadius: 2, backgroundColor: '#92400E' }} />
+      <View style={{ position: 'absolute', left: 0.1 * size, top: 0, width: 0.18 * size, height: 0.18 * size, borderRadius: 0.09 * size, backgroundColor: '#FFC93C' }} />
+      <View style={{ position: 'absolute', left: 0.02 * size, bottom: 0, width: 0.44 * size, height: 0.14 * size, borderRadius: 0.07 * size, backgroundColor: '#B7793C' }} />
       <View style={{
         position: 'absolute', left: 0.3 * size, top: 0.06 * size, width: 0, height: 0,
         borderLeftWidth: 0.62 * size, borderTopWidth: 0.21 * size, borderBottomWidth: 0.21 * size,
@@ -333,6 +407,10 @@ function MineMark({ size, color }: { size: number; color: string }) {
       <View style={{
         position: 'absolute', left: 0.21 * size, top: 0.21 * size, width: 0.58 * size, height: 0.58 * size,
         borderRadius: 0.29 * size, backgroundColor: color,
+      }} />
+      <View style={{
+        position: 'absolute', left: 0.34 * size, top: 0.3 * size, width: 0.18 * size, height: 0.18 * size,
+        borderRadius: 0.09 * size, backgroundColor: 'rgba(255,255,255,0.85)',
       }} />
     </View>
   );
@@ -555,8 +633,32 @@ async function loadHintTokens(): Promise<number> {
   } catch { return 0; }
 }
 
+/** Proof-only seed: the render's own clue pattern (the classic
+    53..7.... / 6..195... grid), densified with extra solution givens
+    so the board reads full like the render instead of sparse, centre
+    cell left empty for the gold selection highlight. Adding givens to
+    a unique-solution puzzle keeps it valid and unique. Normal starts
+    and New Game deal makeSudoku() untouched. */
+function proofSudoku() {
+  const solution = [
+    5,3,4,6,7,8,9,1,2, 6,7,2,1,9,5,3,4,8, 1,9,8,3,4,2,5,6,7,
+    8,5,9,7,6,1,4,2,3, 4,2,6,8,5,3,7,9,1, 7,1,3,9,2,4,8,5,6,
+    9,6,1,5,3,7,2,8,4, 2,8,7,4,1,9,6,3,5, 3,4,5,2,8,6,1,7,9,
+  ];
+  const clues = [
+    5,3,0,0,7,0,0,0,0, 6,0,0,1,9,5,0,0,0, 0,9,8,0,0,0,0,6,0,
+    8,0,0,0,6,0,0,0,3, 4,0,0,8,0,3,0,0,1, 7,0,0,0,2,0,0,0,6,
+    0,6,0,0,0,0,2,8,0, 0,0,0,4,1,9,0,0,5, 0,0,0,0,8,0,0,7,9,
+  ];
+  // Extra givens (solution digits) scattered like a mid-game board;
+  // centre (index 40) stays empty under the selection highlight.
+  [2, 5, 7, 10, 14, 18, 24, 28, 33, 38, 44, 48, 59, 63, 66, 71, 73, 76, 79].forEach((i) => { clues[i] = solution[i]; });
+  return { solution, board: clues, given: clues.map((v) => v !== 0) };
+}
+
 export function SudokuGame() {
   const { bw, avail, compact } = useLayout();
+  const [proofSeed] = useState(isProofSeed);
   const lvl = useLevel('sudoku');
   const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
@@ -566,13 +668,13 @@ export function SudokuGame() {
   const rewardedRef = useRef<Set<number>>(new Set());
   const removeFor = (d: SudokuDiff, tier: number) => Math.min(54, SUDOKU_REMOVE[d] + tier);
   const [diff, setDiff] = useState<SudokuDiff>('Medium');
-  const [game, setGame] = useState(() => makeSudoku(SUDOKU_REMOVE.Medium));
+  const [game, setGame] = useState(() => (proofSeed ? proofSudoku() : makeSudoku(SUDOKU_REMOVE.Medium)));
   const [board, setBoard] = useState<number[]>(game.board);
   const [notes, setNotes] = useState<number[][]>(() => Array.from({ length: 81 }, () => []));
   const [notesMode, setNotesMode] = useState(false);
   const [hints, setHints] = useState(0);
   const [secs, setSecs] = useState(0);
-  const [sel, setSel] = useState(-1);
+  const [sel, setSel] = useState(proofSeed ? 40 : -1); // proof: gold centre cell, like the render
   const [mistakes, setMistakes] = useState(0);
   useEffect(() => { setTension(mistakes>=4 ? 0.9 : mistakes===3 ? 0.5 : 0); return () => setTension(0); }, [mistakes]);
   const [history, setHistory] = useState<{ board: number[]; notes: number[][] }[]>([]);
@@ -622,7 +724,7 @@ export function SudokuGame() {
   // the real tier (later tier-ups only affect the next New Game).
   const pristine = filled === game.given.filter(Boolean).length && mistakes === 0 && hints === 0;
   useEffect(() => {
-    if (!restoredRef.current && lvl.tier > 0 && tierSnap === 0 && pristine) newGame(diff, lvl.tier);
+    if (!proofSeed && !restoredRef.current && lvl.tier > 0 && tierSnap === 0 && pristine) newGame(diff, lvl.tier);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lvl.tier]);
   const lost = !won && mistakes >= 5;
@@ -630,6 +732,8 @@ export function SudokuGame() {
 
   // Restore an unfinished puzzle (and the hint-token balance) on mount.
   useEffect(() => {
+    // Proof: never resume a saved puzzle over the seeded shot.
+    if (proofSeed) { setHydrated(true); return; }
     let alive = true;
     loadHintTokens().then((n) => { if (alive) setHintTokens(n); });
     AsyncStorage.getItem(SUDOKU_SAVE_KEY)
@@ -656,7 +760,7 @@ export function SudokuGame() {
   // Persist the full puzzle on every change; a won/lost puzzle clears the
   // save instead, so only unfinished puzzles ever resume.
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || proofSeed) return; // proof writes must not pollute/clear the save
     if (over) { AsyncStorage.removeItem(SUDOKU_SAVE_KEY).catch(() => {}); return; }
     const save: SudokuSave = {
       diff, tierSnap, solution: game.solution, initial: game.board, given: game.given,
@@ -671,9 +775,11 @@ export function SudokuGame() {
       wonRef.current = true;
       buzz('success');
       playGameSound('sudoku', 'win');
-      lvl.award(30 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Medium' ? 10 : 0));
-      const base = diff === 'Hard' ? 1600 : diff === 'Medium' ? 1200 : 800;
-      saveBest('sudoku', Math.max(100, base - mistakes * 50 - hints * 75 - Math.floor(secs / 10)));
+      if (!proofSeed) { // proof seed never pays XP or overwrites the best score
+        lvl.award(30 + tierSnap * 3 + (diff === 'Hard' ? 20 : diff === 'Medium' ? 10 : 0));
+        const base = diff === 'Hard' ? 1600 : diff === 'Medium' ? 1200 : 800;
+        saveBest('sudoku', Math.max(100, base - mistakes * 50 - hints * 75 - Math.floor(secs / 10)));
+      }
     }
   }, [won, mistakes, diff, hints, secs]);
 
@@ -793,7 +899,7 @@ export function SudokuGame() {
       playGameSound('sudoku', 'success');
       noteSolve();
       // XP once per cell per puzzle: erase/undo/re-place cannot farm it.
-      if (!rewardedRef.current.has(sel)) { rewardedRef.current.add(sel); lvl.award(2); }
+      if (!rewardedRef.current.has(sel)) { rewardedRef.current.add(sel); if (!proofSeed) lvl.award(2); }
     } else { buzz('light'); playGameSound('sudoku', 'tap'); }
   };
 
@@ -836,28 +942,29 @@ export function SudokuGame() {
     playGameSound('sudoku', 'move');
   };
 
-  const cell = Math.max(26, Math.min(46, Math.floor(Math.min(bw, avail - (compact ? 318 : 336)) / 9))); // +42 reserves LevelBar
+  // Hero board (render 05): no LevelBar/stat rows under the shell pills,
+  // so cells stretch to fill avail (slim control row + pad + actions
+  // reserve ~176px); width still caps on narrow phones.
+  const cellH = Math.max(30, Math.min(64, Math.floor((avail - 176) / 9)));
+  const cell = Math.max(26, Math.min(52, Math.floor((bw - 8) / 9), cellH + 4));
   const selVal = sel >= 0 ? board[sel] : 0;
   const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
-      <LevelBar gameId="sudoku" />
-      <Row>
-        <Pill label="TIME" value={clock} />
-        <Pill label="MISTAKES" value={`${mistakes}/5`} />
-        <Pill label="LEFT" value={81 - filled} />
-      </Row>
-      <View style={styles.chipRow}>
-        {(['Easy', 'Medium', 'Hard'] as SudokuDiff[]).map((d) => (
-          <Chip key={d} label={d === 'Medium' ? 'Med' : d} on={diff === d} onPress={() => newGame(d)} />
-        ))}
+    <View style={[styles.root, { width: bw, gap: compact ? 6 : 8, flex: 1 }]}>
+      {/* One slim row replaces the stat strip + difficulty row (render
+          has neither): stats as quiet text, difficulty cycles on tap,
+          Note + Erase stay one tap away. Hint lives in the bottom row. */}
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, width: '100%' }}>
+        <Text numberOfLines={1} style={{ flex: 1, fontFamily: FONT2, fontSize: 11.5, color: '#0B5563', paddingLeft: 4 }}>
+          {`TIME ${clock}  ·  MISTAKES ${mistakes}/5  ·  LEFT ${81 - filled}`}
+        </Text>
+        <Chip label={`${diff === 'Medium' ? 'Med' : diff} ›`} on onPress={() => newGame(diff === 'Easy' ? 'Medium' : diff === 'Medium' ? 'Hard' : 'Easy')} />
         <Chip label="Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
-        <Chip label={hints < SUDOKU_FREE_HINTS ? `Hint·${SUDOKU_FREE_HINTS - hints}` : `Hint·${hintTokens}`} onPress={useHint} />
-        <Chip label="Undo" onPress={undo} />
+        <Chip label="Erase" onPress={() => place(0)} />
       </View>
       <View style={{ position: 'relative' }}>
-      <View style={[styles.sudokuBoard, { width: cell * 9 + 6, height: cell * 9 + 6 }]}>
+      <View style={[styles.sudokuBoard, { width: cell * 9 + 8, height: cellH * 9 + 8 }]}>
         <BoardTexture radius={12} />
         {board.map((v, i) => {
           const r = Math.floor(i / 9);
@@ -880,19 +987,20 @@ export function SudokuGame() {
               onPress={() => { if (i !== sel) playGameSound('sudoku', 'tap'); setSel(i); }}
               style={{
                 width: cell,
-                height: cell,
+                height: cellH,
                 alignItems: 'center',
                 justifyContent: 'center',
-                backgroundColor: bad ? 'rgba(244,63,94,0.75)' : isSel ? V.gold : same ? 'rgba(34,211,238,0.55)' : peer ? 'rgba(34,211,238,0.16)' : (Math.floor(r / 3) + Math.floor(c / 3)) % 2 ? 'rgba(37,99,235,0.14)' : 'transparent',
+                backgroundColor: bad ? '#FECDD3' : isSel ? '#FFC93C' : same ? V.lavenderMid : peer ? '#E7E0FF' : (Math.floor(r / 3) + Math.floor(c / 3)) % 2 ? '#FFF3D6' : '#FFF9EC',
                 borderRightWidth: c === 8 ? 0 : c % 3 === 2 ? 2.5 : 0.75,
                 borderBottomWidth: r === 8 ? 0 : r % 3 === 2 ? 2.5 : 0.75,
-                borderColor: (c%3===2||r%3===2)?'rgba(255,217,112,0.85)':C.line,
+                borderColor: (c%3===2||r%3===2)?V.goldLine:'#D9D2F5',
               }}>
               {isSel ? (
                 <EnterAnim scaleFrom={0.88} fromY={0} style={{ position: 'absolute', left: 1, top: 1, right: 1, bottom: 1 }}>
-                  <View style={{ flex: 1, borderWidth: 2.5, borderColor: '#FFFFFF', borderRadius: 6 }} />
+                  <View style={{ flex: 1, borderWidth: 3, borderColor: '#FFFFFF', borderRadius: 8, backgroundColor: 'rgba(255,255,255,0.22)' }} />
                 </EnterAnim>
               ) : null}
+              {same && !isSel ? <View pointerEvents="none" style={{ position: 'absolute', left: 2, top: 2, right: 2, bottom: 2, borderWidth: 2, borderColor: V.purple, borderRadius: 7 }} /> : null}
               {v !== 0 ? (
                 <Pop dep={lpPeer && lp ? `${i}-${v}-${lp.stamp}` : `${i}-${v}`} delay={popDelay}
                   scaleFrom={lp && lp.i === i ? 0.4 : lpPeer ? 0.84 : 0.55}
@@ -900,8 +1008,8 @@ export function SudokuGame() {
                   <Text
                     style={{
                       fontFamily: game.given[i] ? FONT2 : FONT,
-                      fontSize: cell * 0.52,
-                      color: bad ? '#fff' : isSel ? C.ink : game.given[i] ? '#FFFFFF' : V.cyanBright,
+                      fontSize: cell * 0.64,
+                      color: bad ? '#BE123C' : isSel ? V.ink : game.given[i] ? '#0B5563' : V.purple,
                     }}>
                     {v}
                   </Text>
@@ -918,7 +1026,7 @@ export function SudokuGame() {
                         fontFamily: FONT,
                         fontSize: cell * 0.26,
                         lineHeight: cell * 0.3,
-                        color: isSel ? C.ink : notes[i].includes(d) ? C.gold2 : 'transparent',
+                        color: isSel ? V.ink : notes[i].includes(d) ? V.purple : 'transparent',
                       }}>
                       {d}
                     </Text>
@@ -933,17 +1041,17 @@ export function SudokuGame() {
       {won ? <Overlay text="Puzzle complete. Brilliant!" tone="gold" /> : null}
       {lost ? <Overlay text="5 mistakes — game over. Tap Retry!" tone="red" /> : null}
       </View>
-      <Text style={styles.hint} numberOfLines={1}>
-        {!over && hintMsg ? hintMsg : over
-          ? won ? 'Solved! Tap Next Level to keep going' : 'Out of mistakes — tap Retry for a fresh puzzle'
-          : notesMode
-          ? 'Notes mode: tap numbers to pencil-mark the gold cell'
-          : sel < 0
-            ? 'Tap a cell, then tap a number'
-            : game.given[sel]
-              ? 'That cell is a given clue'
-              : 'Tap a number to fill the gold cell'}
-      </Text>
+      {!over && hintMsg ? (
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: 8, right: 8, bottom: 132, zIndex: 7, alignItems: 'center',
+        }}>
+          <Text numberOfLines={1} style={{
+            fontFamily: FONT2, fontSize: 12, color: '#0B5563', overflow: 'hidden',
+            backgroundColor: 'rgba(255,249,234,0.95)', borderRadius: 999, borderWidth: 1.4,
+            borderColor: V.goldLine, paddingVertical: 5, paddingHorizontal: 14,
+          }}>{hintMsg}</Text>
+        </View>
+      ) : null}
       <View style={styles.padRow}>
         {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => {
           const count = board.filter((v) => v === d).length;
@@ -952,21 +1060,15 @@ export function SudokuGame() {
             <Pressable
               key={d} accessibilityRole="button" accessibilityLabel={`Place ${d}, ${Math.max(0, 9 - count)} left`}
               onPress={() => place(d)} hitSlop={{ top: 4, bottom: 4 }}
-              style={({ pressed }) => [styles.padKey, selVal === d && { backgroundColor: V.gold }, done && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
-              <Text style={[styles.padKeyText, selVal === d && { color: C.ink }]}>{d}</Text>
+              style={({ pressed }) => [styles.padKey, { backgroundColor: PAD_COLORS[d - 1], borderBottomColor: PAD_EDGES[d - 1] }, selVal === d && { borderWidth: 3, borderColor: '#FFFFFF' }, done && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
+              <Gloss radius={14} strong />
+              <Text style={[styles.padKeyText, d === 3 || d === 7 ? { color: V.ink } : null]}>{d}</Text>
               {done
-                ? <CheckMark size={11} color={selVal === d ? C.ink : '#A5F3FC'} />
-                : <Text style={[styles.padKeySub, selVal === d && { color: C.ink }]}>{Math.max(0, 9 - count)}</Text>}
+                ? <CheckMark size={11} color={d === 3 || d === 7 ? V.ink : '#FFFFFF'} />
+                : <Text style={[styles.padKeySub, d === 3 || d === 7 ? { color: V.ink } : null]}>{Math.max(0, 9 - count)}</Text>}
             </Pressable>
           );
         })}
-        <Pressable
-          accessibilityRole="button" accessibilityLabel="Erase cell"
-          onPress={() => place(0)} hitSlop={{ top: 4, bottom: 4 }}
-          style={({ pressed }) => [styles.padKey, { backgroundColor: V.red }, pressed && { transform: [{ scale: 0.93 }] }]}>
-          <Text style={[styles.padKeyText, { color: '#fff', fontSize: 15 }]}>DEL</Text>
-          <Text style={[styles.padKeySub, { color: '#fff' }]}>erase</Text>
-        </Pressable>
       </View>
       <View style={styles.actionRow}>
         {won ? (
@@ -980,7 +1082,11 @@ export function SudokuGame() {
             <ActionBtn label="New Game" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
           </>
         ) : (
-          <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+          <>
+            <ActionBtn label={hints < SUDOKU_FREE_HINTS ? `Hint · ${SUDOKU_FREE_HINTS - hints}` : `Hint · ${hintTokens}`} tone="quiet" icon={<SolBtnIcon kind="hint" />} onPress={useHint} />
+            <ActionBtn label="Undo" tone="quiet" icon={<SolBtnIcon kind="undo" />} onPress={undo} />
+            <ActionBtn label="Next Round" icon={<SolBtnIcon kind="new" />} onPress={() => { playGameSound('sudoku', 'tap'); newGame(); }} />
+          </>
         )}
       </View>
       {splash}
@@ -998,7 +1104,7 @@ const MINE_CFG: Record<MineDiff, { rows: number; cols: number; mines: number; ba
   Hard: { rows: 12, cols: 12, mines: 34, base: 2400 },
 };
 const MINE_HINTS_MAX = 3;
-const MINE_COLORS = ['', '#22D3EE', '#4ADE80', '#FB7185', '#C084FC', '#FBBF24', '#F472B6', '#60A5FA', '#FFFFFF'];
+const MINE_COLORS = ['', '#2563EB', '#16A34A', '#DC2626', '#7C3AED', '#D97706', '#DB2777', '#0891B2', '#334155'];
 
 function neighbors(i: number, rows: number, cols: number): number[] {
   const r = Math.floor(i / cols);
@@ -1025,16 +1131,118 @@ function flood(next: MCell[], i: number, rows: number, cols: number) {
   }
 }
 
+/** Proof seed: a real Easy field mid-clear — 41/71 safe tiles revealed
+    (flood openings + numbered frontier), 3 mines correctly flagged. */
+function proofMines(): MCell[] {
+  const rows = 9, cols = 9;
+  const mineAt = new Set([[0,1],[0,5],[1,7],[2,3],[3,6],[4,8],[5,2],[6,7],[7,4],[8,8]].map(([r,c]) => r*cols+c));
+  const cells: MCell[] = Array.from({ length: rows*cols }, (_, i) => ({ mine: mineAt.has(i), rev: false, flag: false, n: 0 }));
+  for (let i = 0; i < cells.length; i++) cells[i].n = neighbors(i, rows, cols).filter((j) => cells[j].mine).length;
+  [[0,5],[2,3],[5,2]].forEach(([r,c]) => { cells[r*cols+c].flag = true; });
+  [[8,0],[4,4],[0,8],[3,0]].forEach(([r,c]) => flood(cells, r*cols+c, rows, cols));
+  return cells;
+}
+
+/** Drawn glyphs for the render's round bottom buttons (no emoji):
+    bulb, undo arc, next arrow. Flag reuses FlagMark. */
+function MineBtnIcon({ kind }: { kind: 'hint' | 'undo' | 'next' }) {
+  if (kind === 'hint') return (
+    <View pointerEvents="none" style={{ width: 30, height: 34, alignItems: 'center' }}>
+      <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: '#FFD94D', borderWidth: 2, borderColor: '#E8B33D' }} />
+      <View style={{ width: 13, height: 7, marginTop: -2, borderRadius: 3, backgroundColor: '#078271' }} />
+    </View>
+  );
+  if (kind === 'undo') return (
+    <View pointerEvents="none" style={{ width: 34, height: 30, position: 'relative' }}>
+      <View style={{
+        position: 'absolute', left: 6, top: 3, width: 25, height: 25, borderRadius: 13,
+        borderWidth: 5, borderColor: '#0AA79B', borderTopColor: 'transparent',
+        transform: [{ rotate: '40deg' }],
+      }} />
+      <View style={{
+        position: 'absolute', left: -1, top: 0, width: 0, height: 0,
+        borderTopWidth: 8, borderBottomWidth: 8, borderRightWidth: 13,
+        borderTopColor: 'transparent', borderBottomColor: 'transparent', borderRightColor: '#0AA79B',
+      }} />
+    </View>
+  );
+  return (
+    <View pointerEvents="none" style={{ width: 36, height: 28, position: 'relative' }}>
+      <View style={{ position: 'absolute', left: 0, top: 9, width: 22, height: 10, borderRadius: 5, backgroundColor: '#0AA79B' }} />
+      <View style={{
+        position: 'absolute', right: 0, top: 1, width: 0, height: 0,
+        borderTopWidth: 13, borderBottomWidth: 13, borderLeftWidth: 18,
+        borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: '#0AA79B',
+      }} />
+    </View>
+  );
+}
+
+/** Render 06 bottom row: four wide round icon buttons (Hint / Undo /
+    Next / Flag) — cream with a teal rim, Flag filled teal + gold rim
+    while flag mode is on, exactly like the render. */
+function MineRoundBtn({ label, onPress, disabled, active, badge, children }: {
+  label: string; onPress: () => void; disabled?: boolean; active?: boolean;
+  badge?: string; children: React.ReactNode;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
+      accessibilityState={{ selected: !!active, disabled: !!disabled }}
+      onPress={() => { buzz(); onPress(); }} hitSlop={{ top: 4, bottom: 4 }}
+      style={({ pressed }) => [{
+        flex: 1, height: 62, borderRadius: 31, alignItems: 'center', justifyContent: 'center',
+        backgroundColor: active ? '#0AA79B' : '#FFFBF0',
+        borderWidth: 2.5, borderColor: active ? '#E8B33D' : '#3ED6A5',
+        borderBottomWidth: 5, borderBottomColor: active ? '#C98A00' : '#0B7C5E',
+        ...shadow,
+      }, disabled && { opacity: 0.38 }, pressed && { transform: [{ scale: 0.95 }], opacity: 0.88 }]}>
+      <Gloss radius={31} strong />
+      {children}
+      {badge ? (
+        <View pointerEvents="none" style={{
+          position: 'absolute', right: 7, top: 5, minWidth: 20, height: 20, borderRadius: 10,
+          alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5,
+          backgroundColor: '#078271', borderWidth: 1.4, borderColor: '#FFFFFF',
+        }}>
+          <Text style={{ fontFamily: FONT2, fontSize: 10.5, lineHeight: 13, color: '#FFFFFF' }}>{badge}</Text>
+        </View>
+      ) : null}
+    </Pressable>
+  );
+}
+
+/** Tiny translucent stat overlay inside the board's top corners —
+    essential numbers without a stat row or loud edge pills. */
+function MineStatOverlay({ label, side, onPress }: { label: string; side: 'left' | 'right'; onPress?: () => void }) {
+  const style = {
+    position: 'absolute' as const, top: 7, [side]: 9, zIndex: 6,
+    backgroundColor: 'rgba(255,251,240,0.68)', borderRadius: 999,
+    paddingVertical: 2, paddingHorizontal: 8,
+  };
+  const text = (
+    <Text numberOfLines={1} style={{ fontFamily: FONT2, fontSize: 9.5, lineHeight: 12, color: 'rgba(11,85,99,0.82)' }}>{label}</Text>
+  );
+  return onPress ? (
+    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
+      hitSlop={{ top: 10, bottom: 10, left: 4, right: 4 }}
+      style={({ pressed }) => [style, pressed && { opacity: 0.7 }]}>{text}</Pressable>
+  ) : (
+    <View pointerEvents="none" style={style}>{text}</View>
+  );
+}
+
 export function MinesweeperGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('mines');
   const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
+  const [proofSeed] = useState(isProofSeed);
   const [diff, setDiff] = useState<MineDiff>('Easy');
   // Tier snapshotted per field (a mid-game level-up must not resize the
   // board): slowly more mines, +1 column from tier 4, +1 row from tier 7.
   const [tierSnap, setTierSnap] = useState(0);
-  const awardedTilesRef = useRef(0);
+  const awardedTilesRef = useRef(proofSeed ? 4 : 0); // proof tiles already cleared: no XP on mount/next dig
   const scaledCfg = (d: MineDiff, tier: number) => {
     const b = MINE_CFG[d];
     const cols = b.cols + (tier >= 4 ? 1 : 0);
@@ -1045,15 +1253,19 @@ export function MinesweeperGame() {
   const total = cfg.rows * cfg.cols;
   const safeTotal = total - cfg.mines;
   const [cells, setCells] = useState<MCell[]>(() =>
-    Array.from({ length: 81 }, () => ({ mine: false, rev: false, flag: false, n: 0 })),
+    proofSeed ? proofMines() : Array.from({ length: 81 }, () => ({ mine: false, rev: false, flag: false, n: 0 })),
   );
-  const [started, setStarted] = useState(false);
+  const [started, setStarted] = useState(proofSeed);
   const [over, setOver] = useState<'win' | 'lose' | null>(null);
   const [flagMode, setFlagMode] = useState(false);
-  const [secs, setSecs] = useState(0);
+  const [secs, setSecs] = useState(proofSeed ? 37 : 0);
   const [hintIdx, setHintIdx] = useState(-1);
   const [hints, setHints] = useState(0);
   const [boomIdx, setBoomIdx] = useState(-1);
+  // Undo snapshots (render's undo button): board + started flag before
+  // each dig/flag. XP stays on its high-water mark, so undo + redo
+  // cannot farm it; undo is locked once the field ends.
+  const [undoStack, setUndoStack] = useState<{ cells: MCell[]; started: boolean }[]>([]);
   const [revealFrom, setRevealFrom] = useState(-1); // cascade origin (animation only)
   const longPressRef = useRef<{ i: number; t: number }>({ i: -1, t: 0 });
 
@@ -1064,7 +1276,7 @@ export function MinesweeperGame() {
   }, [started, over]);
 
   useEffect(() => {
-    if (lvl.tier > 0 && tierSnap === 0 && !started && cells.every((c) => !c.flag && !c.rev)) newGame(diff, lvl.tier);
+    if (!proofSeed && lvl.tier > 0 && tierSnap === 0 && !started && cells.every((c) => !c.flag && !c.rev)) newGame(diff, lvl.tier);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lvl.tier]);
   const flags = cells.filter((c) => c.flag).length;
@@ -1083,7 +1295,23 @@ export function MinesweeperGame() {
     setHintIdx(-1);
     setHints(0);
     setBoomIdx(-1);
+    setUndoStack([]);
     setRevealFrom(-1);
+  };
+
+  const pushUndo = () =>
+    setUndoStack((s) => [...s.slice(-49), { cells: cells.map((c) => ({ ...c })), started }]);
+  const undo = () => {
+    if (over || !undoStack.length) return;
+    const last = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setCells(last.cells.map((c) => ({ ...c })));
+    setStarted(last.started);
+    setBoomIdx(-1);
+    setHintIdx(-1);
+    setRevealFrom(-1);
+    buzz('light');
+    playGameSound('mines', 'tap');
   };
 
   const nextLevel = async () => {
@@ -1103,6 +1331,7 @@ export function MinesweeperGame() {
       return;
     }
     const placing = !cells[i].flag;
+    pushUndo();
     const next = cells.map((c) => ({ ...c }));
     next[i].flag = !next[i].flag;
     setCells(next);
@@ -1120,6 +1349,7 @@ export function MinesweeperGame() {
 
   /** Commit a dug board: handles the loss reveal, the win check and scoring in one update. */
   const commit = (next: MCell[], hitMine: boolean, boom = -1) => {
+    pushUndo(); // snapshot the pre-dig board (closure cells) for Undo
     if (hitMine) {
       setBoomIdx(boom);
       next.forEach((c) => {
@@ -1219,24 +1449,38 @@ export function MinesweeperGame() {
     playGameSound('mines', 'success');
   };
 
-  const cell = Math.max(22, Math.min(Math.floor((bw - 6) / cfg.cols), Math.floor((avail - (compact ? 255 : 273)) / cfg.rows))); // +42 reserves LevelBar
+  // Hero board (render 06): full 393 width with a slimmer frame, and
+  // boxier tiles (1.38x, not 1.52x) that still stretch tall enough
+  // for the board to claim the height the quiet chrome leaves.
+  // At 393x852 Easy: 42x58 cells, board 390x534.
+  const cell = Math.max(22, Math.min(56, Math.floor((bw + 16 - 12) / cfg.cols))); // board reclaims shell padding, fills width
+  const cellH = Math.max(cell, Math.min(Math.round(cell * 1.38), Math.floor((avail - 118) / cfg.rows)));
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
-      <LevelBar gameId="mines" />
-      <Row>
-        <Pill label="MINES LEFT" value={cfg.mines - flags} />
-        <Pill label="TIME" value={`${secs}s`} />
-        <Pill label="CLEARED" value={`${revealed}/${safeTotal}`} />
-      </Row>
-      <View style={styles.chipRow}>
-        {(['Easy', 'Medium', 'Hard'] as MineDiff[]).map((d) => {
-          const c = scaledCfg(d, tierSnap);
-          return <Chip key={d} label={`${d === 'Medium' ? 'Med' : d} ${c.cols}×${c.rows}·${c.mines}`} on={diff === d} onPress={() => { playGameSound('mines', 'tap'); newGame(d); }} />;
-        })}
-      </View>
-      <View style={{ position: 'relative' }}>
-      <View style={[styles.mineBoard, { width: cell * cfg.cols + 6, height: cell * cfg.rows + 6 }]}>
-        <BoardTexture radius={12} />
+    <View style={[styles.root, { width: bw + 16, gap: compact ? 6 : 8, flex: 1 }]}>
+      <View style={{ position: 'relative', marginTop: 4 }}>
+      <View style={[styles.mineBoard, {
+        width: cell * cfg.cols + 12, height: cellH * cfg.rows + 12,
+        backgroundColor: '#FFEFC9', borderWidth: 6, borderColor: '#3ED6A5',
+        borderTopColor: '#BFF7DC', borderBottomWidth: 10, borderBottomColor: '#0B7C5E',
+        borderRadius: 30,
+      }]}>
+        {/* Essential stats + difficulty quieted into tiny translucent
+            overlays inside the board's top corners — no stat row, no
+            loud edge pills under the shell's LEVEL/stars/score. */}
+        <MineStatOverlay side="left" label={`Mines ${cfg.mines - flags} · ${secs}s · ${revealed}/${safeTotal}`} />
+        <MineStatOverlay side="right"
+          label={`${diff === 'Medium' ? 'Med' : diff} ${cfg.cols}×${cfg.rows}·${cfg.mines} ›`}
+          onPress={() => {
+            const next: MineDiff = diff === 'Easy' ? 'Medium' : diff === 'Medium' ? 'Hard' : 'Easy';
+            playGameSound('mines', 'tap'); newGame(next);
+          }} />
+        <BoardTexture radius={24} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: 4, right: 4, top: 4, bottom: 4, borderRadius: 23, borderWidth: 3, borderColor: 'rgba(255,201,60,0.9)', borderTopColor: 'rgba(255,243,196,0.98)', borderBottomColor: 'rgba(185,126,16,0.85)' }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: 30, right: 30, top: 3, height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.95)', zIndex: 3 }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: 3, top: 30, bottom: 30, width: 4, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.65)', zIndex: 3 }} />
+        {[[6, 8], [93, 12], [10, 92], [90, 88], [52, 5]].map(([lx, ty], i) => (
+          <View key={i} pointerEvents="none" style={{ position: 'absolute', left: `${lx}%`, top: `${ty}%`, width: 9, height: 9, borderRadius: 2, backgroundColor: i % 2 ? 'rgba(18,181,165,0.45)' : 'rgba(255,183,0,0.6)', transform: [{ rotate: '45deg' }], zIndex: 3 }} />
+        ))}
         {cells.map((c, i) => {
           const origin = c.mine && boomIdx >= 0 ? boomIdx : revealFrom;
           const dist = origin >= 0
@@ -1259,25 +1503,42 @@ export function MinesweeperGame() {
             delayLongPress={250}
             style={({ pressed }) => ({
               width: cell,
-              height: cell,
+              height: cellH,
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: i === boomIdx ? '#F43F5E' : c.rev ? (c.mine ? 'rgba(244,63,94,0.45)' : 'rgba(2,32,44,0.55)') : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? V.tealVivid : V.tealDeep,
-              borderWidth: i === hintIdx ? 3 : 0.75,
-              borderColor: i === hintIdx ? V.gold : 'rgba(6,42,48,0.55)',
-              borderRadius: 4,
               opacity: pressed && !c.rev ? 0.75 : 1,
+              transform: pressed && !c.rev ? [{ scale: 0.92 }] : undefined,
             })}>
+            <View pointerEvents="none" style={{
+              position: 'absolute', left: 1.5, top: 1.5, right: 1.5, bottom: 1.5,
+              borderRadius: Math.max(7, cell * 0.26), overflow: 'hidden',
+              backgroundColor: i === boomIdx ? '#F43F5E' : c.rev ? (c.mine ? '#FFD6D6' : '#FFFBF0') : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? '#7FE3B0' : '#FFE1A0',
+              borderWidth: i === hintIdx ? 3 : 1.5,
+              borderColor: i === hintIdx ? V.gold : c.rev ? '#DFF5E9' : 'rgba(255,255,255,0.9)',
+              borderBottomWidth: c.rev ? 2 : 4.5,
+              borderBottomColor: i === hintIdx ? '#C98A00' : c.rev ? '#CDEBDA' : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? '#2FA36B' : '#D9A83C',
+            }}>
+              {!c.rev ? <Gloss radius={Math.max(7, cell * 0.26)} strong /> : null}
+              {!c.rev && !c.flag ? (
+                <>
+                  {/* sparkle pattern so an untouched field never reads blank */}
+                  <View pointerEvents="none" style={{ position: 'absolute', left: '42%', top: '42%', width: '17%', height: '13%', borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.62)', transform: [{ rotate: '45deg' }] }} />
+                  <View pointerEvents="none" style={{ position: 'absolute', right: '16%', top: '14%', width: '12%', height: '9%', borderRadius: 999, backgroundColor: 'rgba(255,183,0,0.55)' }} />
+                  <View pointerEvents="none" style={{ position: 'absolute', left: 3, right: 3, top: 3, bottom: 3, borderRadius: Math.max(5, cell * 0.2), borderWidth: 1.3, borderColor: 'rgba(255,255,255,0.55)', borderBottomColor: 'rgba(11,90,70,0.22)' }} />
+                  <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '26%', backgroundColor: 'rgba(11,90,70,0.13)' }} />
+                </>
+              ) : null}
+            </View>
             {c.rev ? <RevealFlash delay={cascade} color={c.mine ? 'rgba(251,113,133,0.6)' : undefined} /> : null}
             {i === hintIdx ? <RevealFlash color="rgba(251,191,36,0.65)" /> : null}
             {over === 'lose' && c.flag && !c.mine ? (
-              <Pop dep={`x${i}`} delay={cascade}><XMark size={cell * 0.5} color="#FB7185" /></Pop>
+              <Pop dep={`x${i}`} delay={cascade}><XMark size={cell * 0.5} color="#DC2626" /></Pop>
             ) : c.flag && !c.rev ? (
-              <Pop dep={`f${i}`} delay={over === 'win' ? cascade : 0}><FlagMark size={cell * 0.62} color="#FDE68A" /></Pop>
+              <Pop dep={`f${i}`} delay={over === 'win' ? cascade : 0}><FlagMark size={cell * 0.8} color="#E11D48" /></Pop>
             ) : c.rev && c.mine ? (
-              <Pop dep={`m${i}`} delay={i === boomIdx ? 0 : cascade}><MineMark size={cell * 0.66} color="#fff" /></Pop>
+              <Pop dep={`m${i}`} delay={i === boomIdx ? 0 : cascade}><MineMark size={cell * 0.82} color={i === boomIdx ? '#FFFFFF' : '#1F2937'} /></Pop>
             ) : c.rev && c.n > 0 ? (
-              <Pop dep={`n${i}`} delay={cascade}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.55, color: MINE_COLORS[c.n] }}>{c.n}</Text></Pop>
+              <Pop dep={`n${i}`} delay={cascade}><Text style={{ fontFamily: FONT2, fontSize: cell * 0.68, color: MINE_COLORS[c.n] }}>{c.n}</Text></Pop>
             ) : null}
           </Pressable>
           );
@@ -1286,33 +1547,42 @@ export function MinesweeperGame() {
       {over === 'win' ? <Overlay text={`Field cleared in ${secs}s!`} tone="gold" /> : null}
       {over === 'lose' ? <Overlay text="Boom! That was a mine." tone="red" /> : null}
       </View>
-      <Text style={styles.hint} numberOfLines={1}>
-        {over
-          ? over === 'win' ? 'Field cleared! Tap Next Level to keep going' : 'X marks a wrong flag — tap Retry'
-          : hintIdx >= 0
-            ? 'The gold-ringed tile is safe to dig'
-            : flagMode
-              ? 'Flag mode: tap a tile to plant or lift a flag'
-              : 'Tap to dig · long-press to flag · tap a number to chord'}
-      </Text>
-      <View style={styles.actionRow}>
-        {over === 'win' ? (
-          <>
-            <ActionBtn label="Next Level" tone="gold" wide disabled={adv.busy} onPress={nextLevel} />
-            <ActionBtn label="New Game" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
-          </>
-        ) : over === 'lose' ? (
-          <>
-            <ActionBtn label="Retry" tone="gold" wide onPress={retry} />
-            <ActionBtn label="New Game" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
-          </>
-        ) : (
-          <>
-            <ActionBtn label={flagMode ? 'Flag: ON' : 'Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
-            <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX} onPress={useHint} />
-            <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
-          </>
-        )}
+      {!over && hintIdx >= 0 ? (
+        <View pointerEvents="none" style={{ position: 'absolute', left: 8, right: 8, bottom: 78, zIndex: 7, alignItems: 'center' }}>
+          <Text numberOfLines={1} style={{
+            fontFamily: FONT2, fontSize: 12, color: '#0B5563', overflow: 'hidden',
+            backgroundColor: 'rgba(255,249,234,0.95)', borderRadius: 999, borderWidth: 1.4,
+            borderColor: V.goldLine, paddingVertical: 5, paddingHorizontal: 14,
+          }}>The gold-ringed tile is safe to dig</Text>
+        </View>
+      ) : null}
+      <View style={{ flex: 1, minHeight: 4 }} />
+      {/* Render 06 bottom row: four round icon buttons — Hint (badge =
+          hints left), Undo, Next, Flag (filled teal while on). Next
+          advances: next level on a win, retry on a loss, a fresh
+          field mid-game, so New Game stays one tap away. */}
+      <View style={[styles.actionRow, { height: 66, gap: 10, paddingHorizontal: 2 }]}>
+        <MineRoundBtn label={`Hint, ${MINE_HINTS_MAX - hints} left`} badge={`${MINE_HINTS_MAX - hints}`}
+          disabled={!!over || hints >= MINE_HINTS_MAX} onPress={useHint}>
+          <MineBtnIcon kind="hint" />
+        </MineRoundBtn>
+        <MineRoundBtn label="Undo" disabled={!!over || !undoStack.length} onPress={undo}>
+          <MineBtnIcon kind="undo" />
+        </MineRoundBtn>
+        <MineRoundBtn
+          label={over === 'win' ? 'Next Level' : over === 'lose' ? 'Retry' : 'New Game'}
+          disabled={adv.busy}
+          onPress={() => {
+            if (over === 'win') nextLevel();
+            else if (over === 'lose') retry();
+            else { playGameSound('mines', 'tap'); newGame(); }
+          }}>
+          <MineBtnIcon kind="next" />
+        </MineRoundBtn>
+        <MineRoundBtn label={flagMode ? 'Flag mode on' : 'Flag mode off'} active={flagMode}
+          disabled={!!over} onPress={() => setFlagMode((f) => !f)}>
+          <FlagMark size={36} color="#E11D48" />
+        </MineRoundBtn>
       </View>
       {splash}
     </View>
@@ -1324,8 +1594,8 @@ export function MinesweeperGame() {
 type Card = { id: number; suit: number; rank: number; up: boolean };
 type Sel = { src: 'waste' | 'tab' | 'found'; col: number; idx: number } | null;
 type DragHover = { kind: 'found' | 'tab'; col: number; valid: boolean } | null;
-type DragInfo = { sel: NonNullable<Sel>; cards: Card[]; origin: { x: number; y: number }; offUp: number };
-type FlyInfo = { sel: NonNullable<Sel>; cards: Card[]; from: { x: number; y: number }; offUp: number };
+type DragInfo = { sel: NonNullable<Sel>; cards: Card[]; origin: { x: number; y: number }; offUp: number; w: number; h: number };
+type FlyInfo = { sel: NonNullable<Sel>; cards: Card[]; from: { x: number; y: number }; offUp: number; w: number; h: number };
 type Rect = { x: number; y: number; width: number; height: number };
 type SolState = { stock: Card[]; waste: Card[]; tab: Card[][]; found: Card[][]; moves: number };
 
@@ -1346,6 +1616,53 @@ function dealSolitaire(): SolState {
     tab.push(pile);
   }
   return { stock: shuffled.slice(p), waste: [], tab, found: [[], [], [], []], moves: 0 };
+}
+
+/* Independent sprite assets (PIL-generated, transparent PNG): ornate
+   teal/gold fleur card back + crowned court figure, wired per card. */
+const CARD_BACK_SPRITE = require('../../assets/sprites/solitaire/card-back.png');
+/* Illustrated court faces (generated sheet, magenta-keyed + sliced):
+   ornate K/Q/J portraits, red row for hearts/diamonds, teal-black row
+   for spades/clubs. Corner rank+suit are drawn live over the plate,
+   so no dynamic text is baked into the sprites. */
+const COURT_SPRITES: Record<string, number> = {
+  '13-red': require('../../assets/sprites/gen-puzzle/court-k-red.png'),
+  '12-red': require('../../assets/sprites/gen-puzzle/court-q-red.png'),
+  '11-red': require('../../assets/sprites/gen-puzzle/court-j-red.png'),
+  '13-black': require('../../assets/sprites/gen-puzzle/court-k-black.png'),
+  '12-black': require('../../assets/sprites/gen-puzzle/court-q-black.png'),
+  '11-black': require('../../assets/sprites/gen-puzzle/court-j-black.png'),
+};
+
+/** Proof-only seed: web URL `proof=1` deals a REAL playable mid-game
+    state resembling the render (aces home, tableau partially revealed
+    in valid descending/alternating sequences, K-hearts on the waste,
+    9 cards left in stock). Normal start is untouched; New Game in a
+    proof session deals a normal game. No overlay, all 52 cards real. */
+function proofSolitaire(): SolState {
+  const mk = (suit: number, rank: number, up: boolean): Card => ({ id: suit * 13 + rank, suit, rank, up });
+  const down = (list: [number, number][]) => list.map(([suit, rank]) => mk(suit, rank, false));
+  const up = (list: [number, number][]) => list.map(([suit, rank]) => mk(suit, rank, true));
+  const found = [0, 1, 2, 3].map((suit) => [mk(suit, 1, true)]);
+  // Column lengths match the render (2,3,6,6,7,7,7) with valid
+  // descending/alternating face-up sequences, so piles end at varied
+  // heights like the render instead of one flat row.
+  const tab: Card[][] = [
+    [...down([[3, 2]]), ...up([[0, 7]])],
+    [...down([[0, 3]]), ...up([[3, 9], [1, 8]])],
+    [...down([[2, 2], [2, 3], [2, 4]]), ...up([[3, 10], [1, 9], [0, 8]])],
+    [...down([[1, 2], [1, 3], [1, 4]]), ...up([[0, 9], [2, 8], [3, 7]])],
+    [...down([[2, 5], [3, 4], [3, 3]]), ...up([[0, 10], [2, 9], [3, 8], [1, 7]])],
+    [...down([[0, 2], [0, 4], [3, 5], [0, 6], [3, 11]]), ...up([[3, 6], [1, 5]])],
+    [...down([[0, 11], [2, 11], [3, 12], [0, 12], [3, 13]]), ...up([[1, 6], [0, 5]])],
+  ];
+  const waste = [mk(1, 13, true)]; // K of hearts, the render's hero card
+  const used = new Set([...found.flat(), ...tab.flat(), ...waste].map((c) => c.id));
+  const stock: Card[] = [];
+  for (let suit = 0; suit < 4; suit++)
+    for (let rank = 1; rank <= 13; rank++)
+      if (!used.has(suit * 13 + rank)) stock.push(mk(suit, rank, false));
+  return { stock, waste, tab, found, moves: 18 };
 }
 
 function cloneSol(s: SolState): SolState {
@@ -1408,19 +1725,69 @@ function isValidSequence(cards: Card[]): boolean {
     && cards.every((c, i) => i === 0 || (c.rank === cards[i - 1].rank - 1 && isRed(c) !== isRed(cards[i - 1])));
 }
 
+/** Drawn glyphs for the bottom pills (no emoji): bulb, undo arc, play. */
+function SolBtnIcon({ kind }: { kind: 'hint' | 'undo' | 'new' }) {
+  if (kind === 'hint') return (
+    <View pointerEvents="none" style={{ width: 18, height: 20, alignItems: 'center' }}>
+      <View style={{ width: 15, height: 15, borderRadius: 8, backgroundColor: '#FFD94D', borderWidth: 1.6, borderColor: '#FFF3C4' }} />
+      <View style={{ width: 8, height: 5, marginTop: -1, borderRadius: 2, backgroundColor: '#E8B33D' }} />
+    </View>
+  );
+  if (kind === 'undo') return (
+    <View pointerEvents="none" style={{ width: 20, height: 18, position: 'relative' }}>
+      <View style={{
+        position: 'absolute', left: 3, top: 2, width: 15, height: 15, borderRadius: 8,
+        borderWidth: 3, borderColor: '#FFFFFF', borderTopColor: 'transparent',
+        transform: [{ rotate: '40deg' }],
+      }} />
+      <View style={{
+        position: 'absolute', left: -1, top: 0, width: 0, height: 0,
+        borderTopWidth: 5, borderBottomWidth: 5, borderRightWidth: 8,
+        borderTopColor: 'transparent', borderBottomColor: 'transparent', borderRightColor: '#FFFFFF',
+      }} />
+    </View>
+  );
+  return (
+    <View pointerEvents="none" style={{
+      width: 0, height: 0, borderTopWidth: 7, borderBottomWidth: 7, borderLeftWidth: 12,
+      borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: '#FFFFFF',
+    }} />
+  );
+}
+
+/** Tiny quiet AUTO / Draw chip: translucent overlay in the gap band's
+    right corner, never a fourth element in the render's pill row. */
+function SolMiniChip({ label, on, onPress }: { label: string; on?: boolean; onPress: () => void }) {
+  return (
+    <Pressable
+      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: !!on }}
+      onPress={onPress} hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+      style={({ pressed }) => [{
+        width: 44, height: 20, borderRadius: 999, alignItems: 'center', justifyContent: 'center',
+        backgroundColor: on ? 'rgba(7,130,113,0.82)' : 'rgba(255,255,255,0.55)',
+        borderWidth: 1, borderColor: on ? 'rgba(5,95,82,0.7)' : 'rgba(7,130,113,0.32)',
+      }, pressed && { opacity: 0.7 }]}>
+      <Text style={{ fontFamily: FONT2, fontSize: 9.5, lineHeight: 12, color: on ? '#FFFFFF' : 'rgba(11,85,99,0.85)' }} numberOfLines={1}>{label}</Text>
+    </Pressable>
+  );
+}
+
 export function SolitaireGame() {
-  const { bw, avail, compact } = useLayout();
+  const { bw, avail } = useLayout();
   const lvl = useLevel('solitaire');
   const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   // Tier snapshotted per deal: higher tiers deal Draw 3 more often and raise
   // the foundation target that pays a bonus.
   const [tierSnap, setTierSnap] = useState(0);
-  const maxFoundRef = useRef(0);
+  const [proofSeed] = useState(isProofSeed);
+  // Proof aces are already home: seed the XP high-water mark so the
+  // screenshot state pays no foundation XP on mount.
+  const maxFoundRef = useRef(proofSeed ? 4 : 0);
   const targetPaidRef = useRef(false);
   const suggestedDraw = (tier: number): 1 | 3 => (tier >= 6 ? 3 : tier >= 3 && rnd(2) === 0 ? 3 : 1);
   const target = Math.min(52, 26 + tierSnap * 3);
-  const [st, setSt] = useState<SolState>(dealSolitaire);
+  const [st, setSt] = useState<SolState>(() => (proofSeed ? proofSolitaire() : dealSolitaire()));
   const [sel, setSel] = useState<Sel>(null);
   const [history, setHistory] = useState<SolState[]>([]);
   const [drawMode, setDrawMode] = useState<1 | 3>(1);
@@ -1465,7 +1832,7 @@ export function SolitaireGame() {
   const flyPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const flyArc = useRef(new Animated.Value(0)).current;
   const flyAnimRef = useRef<Animated.CompositeAnimation | null>(null);
-  const geometryRef = useRef({ offUp: 22, cardW: 48, cardH: 66 });
+  const geometryRef = useRef({ offUp: 42, offDown: 22, cardW: 53, cardH: 102, stockW: 73, stockH: 115, foundW: 73, foundH: 115, wasteW: 80, wasteH: 126 });
   const rootRef = useRef<View>(null);
   const rootPageRef = useRef({ x: 0, y: 0 });
   const foundRefs = useRef<(View | null)[]>([]);
@@ -1545,13 +1912,18 @@ export function SolitaireGame() {
     if (!origin || !rect || flyRef.current) { commit(); return; }
     const pile = stRef.current.tab[col];
     const topOff = kind === 'tab' && pile.length
-      ? pile.reduce((a, c) => a + (c.up ? geometryRef.current.offUp : 8), 0)
+      ? pile.reduce((a, c) => a + (c.up ? geometryRef.current.offUp : geometryRef.current.offDown), 0)
       : 0;
     const to = { x: rect.x - rootPageRef.current.x, y: rect.y - rootPageRef.current.y + topOff };
     flyRef.current = true;
     flyPos.setValue({ x: 0, y: 0 });
     flyArc.setValue(0);
-    setFly({ sel: src, cards, from: { ...origin }, offUp: geometryRef.current.offUp });
+    const g = geometryRef.current;
+    setFly({
+      sel: src, cards, from: { ...origin }, offUp: g.offUp,
+      w: src.src === 'waste' ? g.wasteW : src.src === 'found' ? g.foundW : g.cardW,
+      h: src.src === 'waste' ? g.wasteH : src.src === 'found' ? g.foundH : g.cardH,
+    });
     const dist = Math.hypot(to.x - origin.x, to.y - origin.y);
     const duration = Math.max(220, Math.min(380, 200 + dist * 0.45));
     const anim = Animated.parallel([
@@ -1599,10 +1971,10 @@ export function SolitaireGame() {
 
   const foundCount = st.found.reduce((a, p) => a + p.length, 0);
   const won = foundCount === 52;
-  /** Sparkle at a foundation slot (top row, columns 3-6 of 7). Fired
+  /** Sparkle at a foundation slot (top row, aces are slots 2-5 of 5). Fired
       before the success sound so it replaces the central generic sparkle. */
   const foundationBurst = (f: number, count = 16) =>
-    burst('sparkle', { x: 0.04 + 0.92 * ((f + 3.5) / 7), y: 0.24, count, power: 0.65 });
+    burst('sparkle', { x: 0.04 + 0.92 * ((f + 1.5) / 5), y: 0.3, count, power: 0.65 });
 
   // XP on a foundation high-water mark: undo + re-send cannot farm it.
   useEffect(() => {
@@ -1618,7 +1990,7 @@ export function SolitaireGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foundCount]);
   useEffect(() => {
-    if (lvl.tier > 0 && tierSnap === 0 && st.moves === 0) newGame(undefined, lvl.tier);
+    if (!proofSeed && lvl.tier > 0 && tierSnap === 0 && st.moves === 0) newGame(undefined, lvl.tier);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lvl.tier]);
   useEffect(() => {
@@ -1867,45 +2239,108 @@ export function SolitaireGame() {
     }
   };
 
-  const gap = 6;
-  const cardW = Math.floor((bw - gap * 6) / 7);
-  // Chrome: pills 52 + hint 20 + actions 48 + gaps. Split what's left between
-  // the top row and the tableau; shrink card height, then fan offsets, so a
-  // long column compresses instead of scrolling.
-  const cardsAvail = avail - (compact ? 202 : 218); // +42 reserves LevelBar
-  const maxLen = Math.max(1, ...st.tab.map((p) => p.length));
-  const maxDown = Math.max(0, ...st.tab.map((p) => p.filter((c) => !c.up).length));
-  let cardH = Math.round(cardW * 1.38);
-  let tabAvail = cardsAvail - cardH - gap;
-  const offDown = 8;
-  let offUp = maxLen > 1 ? Math.floor((tabAvail - cardH - maxDown * offDown) / Math.max(1, maxLen - 1 - maxDown)) : 22;
-  offUp = Math.max(11, Math.min(22, offUp));
-  if (cardH + (maxLen - 1) * offUp > tabAvail) {
-    cardH = Math.max(46, tabAvail - (maxLen - 1) * offUp);
-    tabAvail = cardsAvail - cardH - gap;
+  // Layout (render 10): the tableau is the hero. Stock + 4 foundations
+  // sit at render scale (~1.18x a tableau card, not 1.4x) with wide
+  // render-like spacing between them; the waste floats tilted in a
+  // shallow band below (the render's flying K, overlapping the
+  // tableau's top edge); tableau cards run the full 393 width at a
+  // boxier 1.62x ratio and the fan spacing scales up (caps 38/76) so
+  // columns fill the height instead of leaving a pale empty middle.
+  // At 393x852: solW 391, tableau 54x87, stock/aces 64x91,
+  // waste hero 72x102 in a 78px band, tableau ~405px tall.
+  const solW = bw + 14; // reclaim the shell's side padding, near full-bleed
+  const gap = 8;
+  const cardW = Math.floor((solW - 6 * 2) / 7);
+  const cardH = Math.round(cardW * 1.62);
+  const stockW = Math.round(cardW * 1.18);
+  const foundW = stockW;
+  const stockH = Math.round(stockW * 1.42);
+  const foundH = stockH;
+  const wasteW = Math.round(stockW * 1.12);
+  const wasteH = Math.round(wasteW * 1.42);
+  const gapBandH = wasteH - 24; // hero waste overlaps band + tableau edge a touch
+  const breathMin = 4;
+  // Reserved: root top pad 6 + root gaps ~30 + top row + gap band +
+  // fixed hint slot 20 + bottom pill row 54.
+  const tabAvail = Math.max(cardH + 40, avail - (46 + stockH + gapBandH + 20 + 54)); // +spacer/bottom pad
+  const baseDown = 26;
+  const baseUp = 50;
+  let offDown = baseDown;
+  let offUp = baseUp;
+  const pileFan = (pile: Card[], d: number, u: number) =>
+    pile.slice(0, -1).reduce((a, c) => a + (c.up ? u : d), 0);
+  const longestFan = Math.max(0, ...st.tab.map((p) => pileFan(p, offDown, offUp)));
+  if (longestFan > 0 && cardH + longestFan < tabAvail) {
+    // Fan fills toward the tableau height, capped so strips stay card
+    // strips (face-up cap still shows rank+suit+centre, never detached).
+    const scale = (tabAvail - cardH) / longestFan;
+    offDown = Math.min(38, Math.round(baseDown * scale));
+    offUp = Math.min(76, Math.round(baseUp * scale));
+  } else if (cardH + longestFan > tabAvail && longestFan > 0) {
+    // Compress fan strips proportionally on very long piles (floors keep
+    // rank/suit readable); cardH itself never shrinks.
+    const ratio = Math.max(0, (tabAvail - cardH) / longestFan);
+    offDown = Math.max(10, Math.floor(baseDown * ratio));
+    offUp = Math.max(24, Math.floor(baseUp * ratio));
   }
   const colHeight = (pile: Card[]) =>
     pile.length === 0 ? cardH : cardH + pile.slice(0, -1).reduce((a, c) => a + (c.up ? offUp : offDown), 0);
   const tabH = Math.max(cardH, ...st.tab.map(colHeight));
-  geometryRef.current = { offUp, cardW, cardH };
+  geometryRef.current = { offUp, offDown, cardW, cardH, stockW, stockH, foundW, foundH, wasteW, wasteH };
 
   const isSelected = (src: string, col: number, idx: number) =>
     !!sel && sel.src === src && sel.col === col && idx >= sel.idx;
 
-  const renderCard = (card: Card, selected: boolean, onPress?: () => void) => {
+  const renderCard = (card: Card, selected: boolean, onPress?: () => void, w: number = cardW, h: number = cardH) => {
     const red = isRed(card);
-    const ink = red ? '#E11D48' : '#111827';
+    const ink = red ? '#DE1F2D' : '#191919';
+    // Corner index like the render: rank over a small suit, top-left
+    // and rotated bottom-right. Sized off card width so stock/waste/
+    // foundation scale the same way; the whole index fits inside the
+    // face-up fan strip, so a buried card still reads rank+suit.
+    // Round-3: normal pip sizes — round-2's 0.28w corner / 0.52-0.64w
+    // centre suits were huge blobs swallowing the card face.
+    const rankFont = card.rank === 10 ? w * 0.27 : w * 0.34;
+    const corner = (pos: object) => (
+      <View pointerEvents="none" style={[{ position: 'absolute', alignItems: 'center' }, pos]}>
+        <Text style={[styles.cardRank, { color: ink, fontSize: rankFont, lineHeight: rankFont * 1.02 }]}>{RANKS[card.rank]}</Text>
+        <SuitMark suit={card.suit} size={w * 0.2} color={ink} />
+      </View>
+    );
+    const court = card.rank > 10;
     const inner = card.up ? (
-      <View pointerEvents="none" style={[styles.cardFace, { width: cardW, height: cardH }, selected && styles.cardSel]}>
-        <Text style={[styles.cardRank, { color: ink, fontSize: cardW * 0.34 }]}>{RANKS[card.rank]}</Text>
-        <SuitMark suit={card.suit} size={cardW * 0.42} color={ink} />
+      <View pointerEvents="none" style={[styles.cardFace, { width: w, height: h }, selected && styles.cardSel]}>
+        {corner({ left: 3, top: 2 })}
+        {court ? (
+          // Court cards: full ornate illustrated portrait (K/Q/J by
+          // rank, red/black by suit colour) filling a gold-framed
+          // plate, like the render's hero king.
+          <View style={{
+            position: 'absolute', left: w * 0.1, top: h * 0.07, width: w * 0.8, height: h * 0.86,
+            backgroundColor: '#FFF7E0', borderWidth: 1.6, borderColor: V.goldLine, borderRadius: 6,
+            overflow: 'hidden',
+          }}>
+            <Image source={COURT_SPRITES[`${card.rank}-${red ? 'red' : 'black'}`]} style={{ width: '100%', height: '100%' }} resizeMode="stretch" fadeDuration={0} />
+          </View>
+        ) : (
+          // One centre suit at normal card-pip size (aces a touch
+          // larger, like the render), clear of both corner indices.
+          <View style={{
+            position: 'absolute',
+            left: (w - w * (card.rank === 1 ? 0.46 : 0.4)) / 2,
+            top: h * (card.rank === 1 ? 0.36 : 0.4),
+          }}>
+            <SuitMark suit={card.suit} size={w * (card.rank === 1 ? 0.46 : 0.4)} color={ink} />
+          </View>
+        )}
+        {corner({ right: 3, bottom: 2, transform: [{ rotate: '180deg' }] })}
       </View>
     ) : (
-      <View pointerEvents="none" style={[styles.cardBack, { width: cardW, height: cardH }, selected && styles.cardSel]}>
-        <View style={{
-          width: cardW * 0.34, height: cardW * 0.34, backgroundColor: C.gold2,
-          borderRadius: 3, transform: [{ rotate: '45deg' }],
-        }} />
+      // Ornate teal/gold fleur card-back sprite (independent asset);
+      // its medallion peak shows in the face-down tableau strip.
+      <View pointerEvents="none" style={[{ width: w, height: h, borderRadius: 9, overflow: 'hidden' }, selected && styles.cardSel]}>
+        <Image source={CARD_BACK_SPRITE} style={{ width: w, height: h }} resizeMode="stretch" fadeDuration={0} />
+        <Gloss radius={8} />
       </View>
     );
     return onPress ? (
@@ -2076,7 +2511,11 @@ export function SolitaireGame() {
         dragScale.stopAnimation();
         Animated.spring(dragScale, { toValue: 1.06, stiffness: 320, damping: 21, mass: 0.7, useNativeDriver: true }).start();
         setSel(null);
-        setDrag({ sel: d.sel, cards: d.cards, origin: d.originLocal, offUp });
+        setDrag({
+          sel: d.sel, cards: d.cards, origin: d.originLocal, offUp,
+          w: d.sel.src === 'waste' ? wasteW : d.sel.src === 'found' ? foundW : cardW,
+          h: d.sel.src === 'waste' ? wasteH : d.sel.src === 'found' ? foundH : cardH,
+        });
         buzz('light');
       } else {
         dragPos.setValue({ x: gs.dx, y: gs.dy });
@@ -2124,9 +2563,9 @@ export function SolitaireGame() {
     }
     return pan;
   };
-  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void) => {
+  const renderDraggable = (src: NonNullable<Sel>, card: Card, tapFn: () => void, w: number = cardW, h: number = cardH) => {
     const key = keyOf(src);
-    const art = renderCard(card, isSelected(src.src, src.col, src.idx));
+    const art = renderCard(card, isSelected(src.src, src.col, src.idx), undefined, w, h);
     return (
       <View
         key={card.id}
@@ -2134,7 +2573,7 @@ export function SolitaireGame() {
         onLayout={() => measureNode(key)}
         accessible accessibilityRole="button" onAccessibilityTap={tapFn}
         accessibilityLabel={`${RANKS[card.rank]} of ${SUIT_NAMES[card.suit]}`}
-        style={{ width: cardW, height: cardH, opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
+        style={{ width: w, height: h, opacity: isDragged(src.src, src.col, src.idx) ? 0 : 1 }}
         {...getPan(key)}>
         {art}
       </View>
@@ -2142,13 +2581,13 @@ export function SolitaireGame() {
   };
   /** Faint ring on every legal target while dragging; strong green/red on
       the hovered one. */
-  const targetHighlight = (kind: 'found' | 'tab', col: number, top = 0) => {
+  const targetHighlight = (kind: 'found' | 'tab', col: number, top = 0, w: number = cardW, h: number = cardH) => {
     if (!drag || isSource(kind, col, drag.sel)) return null;
     const isHover = !!hover && hover.kind === kind && hover.col === col;
     if (!isHover && !targetValid(kind, col, drag.cards, drag.sel)) return null;
     return (
       <View pointerEvents="none" style={{
-        position: 'absolute', left: -2, top: top - 2, width: cardW + 4, height: cardH + 4,
+        position: 'absolute', left: -2, top: top - 2, width: w + 4, height: h + 4,
         borderRadius: 9, borderWidth: isHover ? 3 : 2, zIndex: 4,
         borderColor: isHover ? (hover.valid ? V.green : V.red) : 'rgba(34,197,94,0.55)',
         backgroundColor: isHover ? (hover.valid ? 'rgba(34,197,94,0.18)' : 'rgba(244,63,94,0.18)') : 'transparent',
@@ -2157,89 +2596,146 @@ export function SolitaireGame() {
   };
 
   const wasteTop = st.waste[st.waste.length - 1];
+  // Render K sits centre-right (left ~44% of width), tilted clockwise,
+  // overlapping the gap band's top edge — not detached at the far right.
+  const wasteLeft = Math.round(solW * 0.44);
 
   return (
-    <View ref={rootRef} onLayout={measureTargets} style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
-      <LevelBar gameId="solitaire" />
-      <Row>
-        <Pill label="MOVES" value={st.moves} />
-        <Pill label="FOUNDATION" value={`${foundCount}/52`} />
-        <Pill label="STOCK" value={st.stock.length} />
-      </Row>
-
-      {/* Top row: stock, waste, spacer, 4 foundations */}
-      <View style={{ flexDirection: 'row', gap, width: bw, justifyContent: 'space-between', position: 'relative' }}>
+    <View ref={rootRef} onLayout={measureTargets} style={[styles.root, { width: solW, gap: 6, flex: 1, paddingTop: 6 }]}>
+      {/* Mint wash over the scenery's huge empty teal circle: soft
+          render-like backdrop (cream blobs + sparkle dots) so the
+          cards, not the circle, are the hero. */}
+      <View pointerEvents="none" style={{
+        position: 'absolute', left: -8, right: -8, top: -8, bottom: -16,
+        borderRadius: 30, backgroundColor: 'rgba(206,243,226,0.92)', overflow: 'hidden',
+      }}>
+        <View style={{ position: 'absolute', left: -70, top: 90, width: 230, height: 230, borderRadius: 115, backgroundColor: 'rgba(255,248,220,0.55)' }} />
+        <View style={{ position: 'absolute', right: -80, top: 300, width: 260, height: 260, borderRadius: 130, backgroundColor: 'rgba(186,236,220,0.6)' }} />
+        <View style={{ position: 'absolute', left: -50, bottom: -70, width: 240, height: 240, borderRadius: 120, backgroundColor: 'rgba(255,244,205,0.5)' }} />
+        {[[36, 150], [330, 190], [70, 430], [350, 520], [180, 120], [300, 640]].map(([x, y], i) => (
+          <View key={i} style={{
+            position: 'absolute', left: x, top: y, width: 7, height: 7,
+            backgroundColor: 'rgba(232,179,61,0.75)', transform: [{ rotate: '45deg' }],
+          }} />
+        ))}
+      </View>
+      {/* Top row: stock + 4 foundations (render), large slots directly
+          under the shell pills. The waste card floats hero-size in
+          the gap band below, not cramped in here. */}
+      <View style={{ flexDirection: 'row', gap, width: solW, height: foundH, flexShrink: 0, justifyContent: 'space-between', position: 'relative' }}>
         {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
-        <Pressable accessibilityRole="button" accessibilityLabel={st.stock.length ? 'Draw from stock' : 'Recycle waste into stock'} onPress={drawStock}>
+        <Pressable accessibilityRole="button" accessibilityLabel={st.stock.length ? 'Draw from stock' : 'Recycle waste into stock'} onPress={drawStock}
+          style={{ width: stockW, height: stockH, position: 'relative' }}>
           {st.stock.length ? (
-            // Plain back, no keyed entrance: the next stock card is
-            // identical art, and remounting it faded/shrank the pile on
-            // every draw.
-            renderCard(st.stock[st.stock.length - 1], false)
+            // Stacked deck like the render: offset backs peek right/
+            // down behind the top card, inside a dashed hero outline.
+            // No keyed entrance: remounting faded/shrank the pile.
+            <View pointerEvents="none" style={{
+              width: stockW, height: stockH, position: 'relative',
+              borderWidth: 2, borderStyle: 'dashed', borderColor: 'rgba(255,255,255,0.85)', borderRadius: 12,
+            }}>
+              {st.stock.length > 2 ? (
+                <View style={{ position: 'absolute', left: 5, top: 5, opacity: 0.75 }}>
+                  {renderCard(st.stock[st.stock.length - 1], false, undefined, stockW - 8, stockH - 8)}
+                </View>
+              ) : null}
+              {st.stock.length > 1 ? (
+                <View style={{ position: 'absolute', left: 2.5, top: 2.5, opacity: 0.9 }}>
+                  {renderCard(st.stock[st.stock.length - 1], false, undefined, stockW - 5, stockH - 5)}
+                </View>
+              ) : null}
+              <View style={{ position: 'absolute', left: 0, top: 0 }}>
+                {renderCard(st.stock[st.stock.length - 1], false, undefined, stockW - 2, stockH - 2)}
+              </View>
+            </View>
           ) : (
-            <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
-              <RecycleMark size={cardW * 0.44} color="#A5F3FC" />
+            <View pointerEvents="none" style={[styles.cardSlot, { width: stockW, height: stockH }]}>
+              <RecycleMark size={stockW * 0.44} color={V.tealDeep} />
             </View>
           )}
         </Pressable>
-        <View style={{ width: cardW, height: cardH }}>
-          {wasteTop ? (
-            <>
-              {/* Fan the last drawn cards into the spacer so Draw 3 is readable;
-                  only the top card is tappable. */}
-              {st.waste.slice(-3, -1).map((c, k, arr) => {
-                const offset = (arr.length - k) * 13;
-                const drawnAt = drawnIds.indexOf(c.id);
-                return (
-                  <GlideX key={c.id} offset={offset}
-                    fromX={drawnAt >= 0 ? -cardW - gap : offset - 13}
-                    delay={drawnAt >= 0 ? drawnAt * 90 : 0}>
-                    <FlipCard up width={cardW} height={cardH} mountFlip={drawnAt >= 0}
-                      delay={drawnAt >= 0 ? drawnAt * 90 + 60 : 0}
-                      back={renderCard({ ...c, up: false }, false)}
-                      front={renderCard(c, false)} />
-                  </GlideX>
-                );
-              })}
-              <EnterAnim key={wasteTop.id} animate={drawnIds.includes(wasteTop.id)}
-                fade={false} fromX={-cardW - gap} fromY={0} scaleFrom={0.97}
-                delay={Math.max(0, drawnIds.length - 1) * 90}>
-                <FlipCard up width={cardW} height={cardH}
-                  mountFlip={drawnIds.includes(wasteTop.id)}
-                  delay={Math.max(0, drawnIds.length - 1) * 90 + 60}
-                  onFlipDone={() => setDrawnIds([])}
-                  back={renderCard({ ...wasteTop, up: false }, false)}
-                  front={renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
-                    tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop))} />
-              </EnterAnim>
-            </>
-          ) : (
-            <View style={[styles.cardSlot, { width: cardW, height: cardH }]} />
-          )}
-        </View>
-        <View style={{ width: cardW }} />
         {st.found.map((pile, f) => {
           const top = pile[pile.length - 1];
           return (
             <View key={f} ref={(v) => { foundRefs.current[f] = v; }} onLayout={measureTargets}
-              style={{ width: cardW, height: cardH, position: 'relative' }}>
+              style={{ width: foundW, height: foundH, position: 'relative' }}>
               {top ? (
-                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f))
+                renderDraggable({ src: 'found', col: f, idx: pile.length - 1 }, top, () => tapFoundation(f), foundW, foundH)
               ) : (
                 <Pressable accessibilityRole="button" accessibilityLabel={`Foundation ${SUIT_NAMES[f]}`} onPress={() => tapFoundation(f)}>
-                  <View pointerEvents="none" style={[styles.cardSlot, { width: cardW, height: cardH }]}>
-                    <SuitMark suit={f} size={cardW * 0.44} color={f === 1 || f === 2 ? 'rgba(242,96,76,0.7)' : C.muted} />
+                  <View pointerEvents="none" style={[styles.cardSlot, { width: foundW, height: foundH }]}>
+                    {/* Empty foundation reads as a ghost Ace, same proportions
+                        as a real card face: corner index + medium centre suit. */}
+                    <View style={{ position: 'absolute', left: 3, top: 1, flexDirection: 'row', alignItems: 'center', gap: 1 }}>
+                      <Text style={{
+                        fontFamily: FONT2, fontSize: foundW * 0.34, lineHeight: foundW * 0.34,
+                        color: f === 1 || f === 2 ? 'rgba(222,31,45,0.55)' : 'rgba(25,25,25,0.45)',
+                      }}>A</Text>
+                      <SuitMark suit={f} size={foundW * 0.2} color={f === 1 || f === 2 ? 'rgba(222,31,45,0.55)' : 'rgba(25,25,25,0.45)'} />
+                    </View>
+                    <View style={{ position: 'absolute', left: (foundW - foundW * 0.44) / 2, top: foundH * 0.4 }}>
+                      <SuitMark suit={f} size={foundW * 0.44} color={f === 1 || f === 2 ? 'rgba(222,31,45,0.4)' : 'rgba(25,25,25,0.32)'} />
+                    </View>
                   </View>
                 </Pressable>
               )}
-              {targetHighlight('found', f)}
+              {targetHighlight('found', f, 0, foundW, foundH)}
             </View>
           );
         })}
       </View>
 
-      {/* Tableau */}
-      <View style={{ flexDirection: 'row', gap, width: bw, height: tabH }}>
+      {/* Gap band (render): clear space under stock/aces where the
+          waste card floats hero-size and tilted — the render's K —
+          before the tableau starts lower down. Fixed height so
+          drawing never shifts the tableau. */}
+      <View style={{ width: solW, height: gapBandH, flexShrink: 0, position: 'relative', zIndex: 5 }}>
+        <View style={{ position: 'absolute', left: wasteLeft, top: -14, width: wasteW, height: wasteH, transform: [{ rotate: '9deg' }], zIndex: 5 }}>
+          {wasteTop ? (
+            <>
+              {/* Last drawn cards peek a few px behind the waste top,
+                  behind the hero waste card; only the top card is tappable. */}
+              {st.waste.slice(-3, -1).map((c, k, arr) => {
+                const offset = -(arr.length - k) * 7;
+                const drawnAt = drawnIds.indexOf(c.id);
+                return (
+                  <GlideX key={c.id} offset={offset}
+                    fromX={drawnAt >= 0 ? -wasteLeft : offset + 7}
+                    delay={drawnAt >= 0 ? drawnAt * 90 : 0}>
+                    <FlipCard up width={wasteW} height={wasteH} mountFlip={drawnAt >= 0}
+                      delay={drawnAt >= 0 ? drawnAt * 90 + 60 : 0}
+                      back={renderCard({ ...c, up: false }, false, undefined, wasteW, wasteH)}
+                      front={renderCard(c, false, undefined, wasteW, wasteH)} />
+                  </GlideX>
+                );
+              })}
+              <EnterAnim key={wasteTop.id} animate={drawnIds.includes(wasteTop.id)}
+                fade={false} fromX={-wasteLeft} fromY={-gapBandH} scaleFrom={0.97}
+                delay={Math.max(0, drawnIds.length - 1) * 90}>
+                <FlipCard up width={wasteW} height={wasteH}
+                  mountFlip={drawnIds.includes(wasteTop.id)}
+                  delay={Math.max(0, drawnIds.length - 1) * 90 + 60}
+                  onFlipDone={() => setDrawnIds([])}
+                  back={renderCard({ ...wasteTop, up: false }, false, undefined, wasteW, wasteH)}
+                  front={renderDraggable({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop, () =>
+                    tapCard({ src: 'waste', col: 0, idx: st.waste.length - 1 }, wasteTop), wasteW, wasteH)} />
+              </EnterAnim>
+            </>
+          ) : (
+            <View />
+          )}
+        </View>
+        {/* AUTO / Draw quieted into a tiny translucent overlay at the
+            band's right edge — the bottom row stays the render's
+            three Hint/Undo/New pills at full width. */}
+        {!won ? (
+          <View style={{ position: 'absolute', right: 2, top: 2, gap: 4, zIndex: 6 }}>
+            <SolMiniChip label="AUTO" onPress={auto} />
+            <SolMiniChip label={`Draw ${drawMode}`} on={drawMode === 3} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
+          </View>
+        ) : null}
+      </View>
+      <View style={{ flexDirection: 'row', gap: 2, width: solW, height: tabH, flexShrink: 0, justifyContent: 'center', position: 'relative' }}>
         {st.tab.map((pile, col) => {
           let y = 0;
           const tops = pile.map((c) => {
@@ -2249,7 +2745,7 @@ export function SolitaireGame() {
           });
           return (
             <View key={col} ref={(v) => { tabRefs.current[col] = v; }} onLayout={measureTargets}
-              style={{ width: cardW, height: tabH, position: 'relative' }}>
+              style={{ width: cardW, height: tabH, flexShrink: 0, position: 'relative' }}>
               {/* Whole column is the drop target, not just the empty slot:
                   tapping anywhere below the pile moves the selection there. */}
               <Pressable
@@ -2281,10 +2777,18 @@ export function SolitaireGame() {
         })}
       </View>
 
-      <Text style={styles.hint} numberOfLines={1}>
-        {won ? 'Every card home! Tap Next Level to keep going'
-          : hintMsg || (drag ? 'Drop on a green target' : sel ? 'Now tap a column or foundation' : `Target ${target} home · drag or tap · double-tap = home`)}
-      </Text>
+      {/* Any leftover height sits BELOW the piles (render: varied pile
+          ends, then air, then pills) — never as an empty middle band
+          between the waste King and the tableau. */}
+      <View style={{ flex: 1, minHeight: breathMin }} />
+      {/* Fixed-height hint slot: appearing/disappearing text never shifts
+          the tableau or the anchored pills. */}
+      <View style={{ height: 20, justifyContent: 'center' }}>
+        <Text style={[styles.hint, { color: '#0B5563', fontFamily: FONT2 }]} numberOfLines={1}>
+          {won ? 'Every card home! Tap Next Level to keep going'
+            : hintMsg || (drag ? 'Drop on a green target' : sel ? 'Now tap a column or foundation' : '')}
+        </Text>
+      </View>
       <View style={styles.actionRow}>
         {won ? (
           <>
@@ -2292,44 +2796,43 @@ export function SolitaireGame() {
             <ActionBtn label="New Game" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
           </>
         ) : (
-          <>
-            <ActionBtn label="Undo" disabled={!history.length} onPress={undo} />
-            <ActionBtn label="Hint" onPress={useHint} />
-            <ActionBtn label="AUTO" tone="purple" onPress={auto} />
-            <ActionBtn label={`Draw ${drawMode}`} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
-            <ActionBtn label="New" tone="gold" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
-          </>
+          <View style={[styles.actionRow, { alignItems: 'center' }]}>
+            {/* Render bottom row: three full-width Hint/Undo/New pills.
+                AUTO and Draw live in the gap-band overlay above. */}
+            <ActionBtn label="Hint" icon={<SolBtnIcon kind="hint" />} onPress={useHint} />
+            <ActionBtn label="Undo" icon={<SolBtnIcon kind="undo" />} disabled={!history.length} onPress={undo} />
+            <ActionBtn label="New" icon={<SolBtnIcon kind="new" />} onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
+          </View>
         )}
       </View>
       {splash}
       {fly ? (
         <Animated.View pointerEvents="none" style={{
-          position: 'absolute', left: fly.from.x, top: fly.from.y, width: cardW,
-          height: cardH + (fly.cards.length - 1) * fly.offUp, zIndex: 59, elevation: 11, opacity: 0.98,
+          position: 'absolute', left: fly.from.x, top: fly.from.y, width: fly.w,
+          height: fly.h + (fly.cards.length - 1) * fly.offUp, zIndex: 59, elevation: 11, opacity: 0.98,
           transform: [
             { translateX: flyPos.x },
             { translateY: flyPos.y },
             { translateY: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, -18, 0] }) },
             { scale: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 1.07, 1] }) },
-            { rotate: flyArc.interpolate({ inputRange: [0, 0.5, 1], outputRange: ['0deg', '-1.6deg', '0deg'] }) },
           ],
         }}>
           {fly.cards.map((c, i) => (
-            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * fly.offUp, width: cardW, height: cardH }}>
-              {renderCard(c, false)}
+            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * fly.offUp, width: fly.w, height: fly.h }}>
+              {renderCard(c, false, undefined, fly.w, fly.h)}
             </View>
           ))}
         </Animated.View>
       ) : null}
       {drag ? (
         <Animated.View pointerEvents="none" style={{
-          position: 'absolute', left: drag.origin.x, top: drag.origin.y, width: cardW,
-          height: cardH + (drag.cards.length - 1) * drag.offUp, zIndex: 60, elevation: 12, opacity: 0.98,
+          position: 'absolute', left: drag.origin.x, top: drag.origin.y, width: drag.w,
+          height: drag.h + (drag.cards.length - 1) * drag.offUp, zIndex: 60, elevation: 12, opacity: 0.98,
           transform: [{ translateX: dragPos.x }, { translateY: dragPos.y }, { scale: dragScale }],
         }}>
           {drag.cards.map((c, i) => (
-            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * drag.offUp, width: cardW, height: cardH }}>
-              {renderCard(c, false)}
+            <View key={c.id} pointerEvents="none" style={{ position: 'absolute', left: 0, top: i * drag.offUp, width: drag.w, height: drag.h }}>
+              {renderCard(c, false, undefined, drag.w, drag.h)}
             </View>
           ))}
         </Animated.View>
@@ -2393,25 +2896,30 @@ function pickWord(tier: number, exclude?: string): string {
 /** One guess tile. On scoring it flips (rotateX to edge-on, colour swaps
     at the midpoint, flips back), staggered left-to-right; a winning row
     then bounces tile by tile. Typing pops the letter via Pop. */
-function WordTile({ tile, ch, state, index, bounce }: {
+function WordTile({ tile, ch, state, index, bounce, settled }: {
   tile: number; ch: string; state?: LetterState; index: number; bounce?: boolean;
+  /** Proof-seeded rows render already scored: no flip, letter + colour
+      visible from the first frame (round-2 proof caught column 4
+      edge-on/blank mid-flip in every seeded row). */
+  settled?: boolean;
 }) {
-  const flip = useRef(new Animated.Value(0)).current;
+  const flip = useRef(new Animated.Value(settled ? 1 : 0)).current;
   const hop = useRef(new Animated.Value(0)).current;
-  const [revealed, setRevealed] = useState(false);
+  const [revealed, setRevealed] = useState(!!settled);
   useEffect(() => {
+    if (settled) { flip.stopAnimation(); flip.setValue(1); setRevealed(true); return; }
     if (!state) { flip.stopAnimation(); setRevealed(false); flip.setValue(0); return; }
     const delay = index * 150;
     let anim: Animated.CompositeAnimation | null = null;
     const t1 = setTimeout(() => {
       anim = Animated.timing(flip, { toValue: 1, duration: 460, easing: Easing.inOut(Easing.cubic), useNativeDriver: true });
-      anim.start();
+      anim.start(({ finished }) => { if (finished) flip.setValue(1); });
     }, delay);
     const t2 = setTimeout(() => setRevealed(true), delay + 230);
     // Stop the timing too: clearing only the timeouts let a flip started
     // before New Game keep running on the fresh empty tile.
     return () => { clearTimeout(t1); clearTimeout(t2); anim?.stop(); };
-  }, [state, index, flip]);
+  }, [state, index, flip, settled]);
   useEffect(() => {
     if (!bounce) return;
     hop.setValue(0);
@@ -2424,13 +2932,14 @@ function WordTile({ tile, ch, state, index, bounce }: {
     return () => anim.stop();
   }, [bounce, index, hop]);
   const bg = revealed && state
-    ? (state === 'hit' ? V.green : state === 'near' ? V.gold : 'rgba(2,32,44,0.65)')
-    : 'rgba(21,94,117,0.45)';
+    ? (state === 'hit' ? '#12B76A' : state === 'near' ? '#FFB800' : '#A8B3C2')
+    : '#FFF7E0';
   return (
     <Animated.View style={{
-      width: tile, height: tile, borderRadius: 10, alignItems: 'center', justifyContent: 'center',
-      backgroundColor: bg, borderWidth: 2,
-      borderColor: ch && !state ? V.gold : 'rgba(34,211,238,0.4)',
+      width: tile, height: tile, borderRadius: 15, alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+      backgroundColor: bg, borderWidth: 2, borderBottomWidth: 5,
+      borderColor: revealed && state ? (state === 'hit' ? '#0E9F5A' : state === 'near' ? '#E8A100' : '#94A3B8') : ch ? V.goldLine : '#B9A8F5',
+      borderBottomColor: revealed && state ? (state === 'hit' ? '#077A43' : state === 'near' ? '#B97A00' : '#7C8DA6') : ch ? '#C98A00' : '#9B86E8',
       transform: [
         { perspective: 650 },
         { translateY: hop },
@@ -2438,11 +2947,12 @@ function WordTile({ tile, ch, state, index, bounce }: {
         { scale: flip.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1, 0.94, 1] }) },
       ],
     }}>
+      <Gloss radius={12} strong={!!(revealed && state)} />
       {ch ? (
         <Pop dep={`${index}-${ch}`} scaleFrom={0.55}>
           <Text style={{
-            fontFamily: FONT2, fontSize: tile * 0.5,
-            color: revealed && state === 'near' ? C.ink : C.cream,
+            fontFamily: FONT2, fontSize: tile * 0.58,
+            color: revealed && state ? '#FFFFFF' : V.ink,
           }}>{ch}</Text>
         </Pop>
       ) : null}
@@ -2452,18 +2962,21 @@ function WordTile({ tile, ch, state, index, bounce }: {
 
 export function WordGame() {
   const { bw, avail, compact } = useLayout();
+  const [proofSeed] = useState(isProofSeed);
   const lvl = useLevel('word');
   const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   const [tierSnap, setTierSnap] = useState(0);
-  const knownHitRef = useRef<Set<number>>(new Set());
-  const knownNearRef = useRef<Set<string>>(new Set());
+  // Proof guesses already discovered these: seed the XP high-water marks.
+  const knownHitRef = useRef<Set<number>>(new Set(proofSeed ? [0, 1, 2, 3, 4] : []));
+  const knownNearRef = useRef<Set<string>>(new Set(proofSeed ? ['N'] : []));
   const [diff, setDiff] = useState<WordDiff>('Normal');
   const maxTries = WORD_TRIES[diff];
-  const [target, setTarget] = useState(() => WORDS[rnd(WORDS.length)]);
-  const [guesses, setGuesses] = useState<string[]>([]);
+  // Proof: PLANE with CRANE/STORM/PLANT scored (hit/near/miss mix).
+  const [target, setTarget] = useState(() => (proofSeed ? 'PLANE' : WORDS[rnd(WORDS.length)]));
+  const [guesses, setGuesses] = useState<string[]>(() => (proofSeed ? ['CRANE', 'STORM', 'PLANT'] : []));
   const [current, setCurrent] = useState('');
-  const [message, setMessage] = useState('Green = right spot, gold = wrong spot. Find the hidden word.');
+  const [message, setMessage] = useState('');
   const [hintText, setHintText] = useState<string | null>(null);
   const shake = useRef(new Animated.Value(0)).current;
   const shakeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
@@ -2476,7 +2989,7 @@ export function WordGame() {
   // Keyboard colours and the result overlay used to update in the same
   // commit as the guess, spoiling/covering the staggered tile flip.
   // Hold both until the flip (4*150ms stagger + 460ms) has played.
-  const [keysShown, setKeysShown] = useState(0);
+  const [keysShown, setKeysShown] = useState(proofSeed ? 3 : 0); // proof keyboard colours show at once
   const [overShown, setOverShown] = useState(false);
   useEffect(() => {
     if (guesses.length === 0) { setKeysShown(0); return; }
@@ -2502,7 +3015,7 @@ export function WordGame() {
   }, [guesses, target, keysShown]);
 
   useEffect(() => {
-    if (lvl.tier > 0 && tierSnap === 0 && guesses.length === 0 && current === '') newGame(diff, lvl.tier);
+    if (!proofSeed && lvl.tier > 0 && tierSnap === 0 && guesses.length === 0 && current === '') newGame(diff, lvl.tier);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lvl.tier]);
   const newGame = (d: WordDiff = diff, tier: number = lvl.tier) => {
@@ -2515,7 +3028,7 @@ export function WordGame() {
     setGuesses([]);
     setCurrent('');
     setHintText(null);
-    setMessage('Green = right spot, gold = wrong spot. Find the hidden word.');
+    setMessage('');
   };
 
   const nextLevel = async () => {
@@ -2589,7 +3102,7 @@ export function WordGame() {
         buzz('error');
         playGameSound('word', 'error');
       } else {
-        setMessage(`${maxTries - next.length} ${maxTries - next.length === 1 ? 'try' : 'tries'} left.`);
+        setMessage(''); // tries left already reads in the stat strip
         buzz('light');
         playGameSound('word', newHit ? 'success' : 'move');
       }
@@ -2598,27 +3111,28 @@ export function WordGame() {
     if (current.length < 5) { playGameSound('word', 'tap'); setCurrent((c) => c + k); }
   };
 
-  const keyH = compact ? 46 : 52;
+  // Bigger tiles/keys fill the height the removed stat + difficulty
+  // rows freed; difficulty/try ride the board edge instead.
+  const keyH = compact ? 40 : 46;
   const tile = Math.max(
     25,
-    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 384 : 420)) / maxTries)), // LevelBar reserve, keys trimmed
+    Math.min(66, Math.floor((bw - 44) / 5), Math.floor((avail - (compact ? 324 : 336)) / maxTries)),
   );
-  const tileBg = (s?: LetterState) => (s === 'hit' ? V.green : s === 'near' ? V.gold : s === 'miss' ? 'rgba(2,32,44,0.65)' : 'transparent');
+  const tileBg = (s?: LetterState) => (s === 'hit' ? '#12B76A' : s === 'near' ? '#FFB800' : s === 'miss' ? '#A8B3C2' : '#FFF9EA');
 
-  const nextDiff: WordDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
-      <LevelBar gameId="word" />
-      <Row>
-        <Pill label="TRY" value={`${Math.min(guesses.length + (over ? 0 : 1), maxTries)}/${maxTries}`} />
-        <Pill label="MODE" value={`${diff}·${maxTries}`} />
-        <Pill label="HINT" value={hintText ?? '—'} />
-      </Row>
+    <View style={[styles.root, { width: bw, gap: compact ? 6 : 8, flex: 1 }]}>
 
       {/* No overflow clip here: the winning row bounces above the board and
           the current row shakes sideways; BoardTexture self-clips instead. */}
-      <View style={{ gap: 6, position: 'relative', borderRadius: 16 }}>
+      <View style={{ gap: 6, position: 'relative', marginTop: 12, borderRadius: 20, padding: 10, backgroundColor: 'rgba(255,255,255,0.55)', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.9)' }}>
         <BoardTexture radius={16} />
+        <EdgePill side="left" label={`Try ${Math.min(guesses.length + (over ? 0 : 1), maxTries)}/${maxTries}${hintText ? ` · ${hintText}` : ''}`} />
+        <EdgePill side="right" on label={`${diff} ›`}
+          onPress={() => {
+            const next: WordDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
+            playGameSound('word', 'tap'); newGame(next);
+          }} />
         {overShown && won ? <Overlay text={`Solved in ${guesses.length}! The word was ${target}`} tone="gold" /> : null}
         {overShown && lost ? <Overlay text={`The word was ${target}`} tone="red" /> : null}
         {Array.from({ length: maxTries }, (_, row) => {
@@ -2632,6 +3146,7 @@ export function WordGame() {
                 return (
                   <WordTile key={i} tile={tile} ch={ch} index={i}
                     state={scored ? scored[i] : undefined}
+                    settled={proofSeed && row < 3}
                     bounce={won && row === guesses.length - 1} />
                 );
               })}
@@ -2645,15 +3160,18 @@ export function WordGame() {
         })}
       </View>
 
-      <Text style={styles.hint} numberOfLines={1}>{message}</Text>
+      {/* Fixed slim message slot: text appearing never shifts the keys. */}
+      <View style={{ height: 18, justifyContent: 'center' }}>
+        {message ? <Text style={[styles.hint, { color: '#0B5563', fontFamily: FONT2 }]} numberOfLines={1}>{message}</Text> : null}
+      </View>
 
-      <View style={{ gap: 6, width: bw }}>
+      <View style={{ gap: 5, width: bw, padding: 8, borderRadius: 20, backgroundColor: '#FFF8E8', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.95)', borderBottomWidth: 4, borderBottomColor: 'rgba(11,85,99,0.22)' }}>
         {KEY_ROWS.map((rowStr, r) => (
           <View key={r} style={{ flexDirection: 'row', gap: 4, justifyContent: 'center' }}>
             {r === 2 ? (
               <Pressable accessibilityRole="button" accessibilityLabel="Enter guess" onPress={() => pressKey('ENTER')} hitSlop={{ top: 3, bottom: 3 }}
-                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: V.tealVivid }, pressed && { transform: [{ scale: 0.94 }] }]}>
-                <Text style={[styles.keyText, { fontSize: 12 }]}>ENTER</Text>
+                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: '#FFF9EA', borderColor: V.goldLine, borderBottomColor: '#D8C9A3' }, pressed && { transform: [{ scale: 0.94 }] }]}>
+                <Text style={[styles.keyText, { fontSize: 12, color: '#0B5563' }]}>ENTER</Text>
               </Pressable>
             ) : null}
             {rowStr.split('').map((k, ki) => {
@@ -2663,23 +3181,25 @@ export function WordGame() {
                   key={k}
                   accessibilityRole="button" accessibilityLabel={`Letter ${k}`}
                   onPress={() => pressKey(k)} hitSlop={{ top: 3, bottom: 3 }}
-                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: s ? tileBg(s) : V.keyBg }, s === 'miss' && { opacity: 0.5 }, pressed && { transform: [{ scale: 0.92 }] }]}>
+                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: s ? tileBg(s) : '#FFF9EA', borderColor: s ? tileBg(s) : '#E4DCC8', borderBottomColor: s === 'hit' ? '#077A43' : s === 'near' ? '#B97A00' : s === 'miss' ? '#7C8DA6' : '#D8C9A3' }, pressed && { transform: [{ scale: 0.92 }] }]}>
+                  <Gloss radius={11} strong={!!s} />
                   <Pop dep={`${k}-${s ?? 'x'}`} delay={ki * 10} scaleFrom={0.6}>
-                    <Text style={[styles.keyText, s === 'near' && { color: C.ink }]}>{k}</Text>
+                    <Text style={[styles.keyText, s ? { color: '#FFFFFF' } : null]}>{k}</Text>
                   </Pop>
                 </Pressable>
               );
             })}
             {r === 2 ? (
               <Pressable accessibilityRole="button" accessibilityLabel="Delete letter" onPress={() => pressKey('DEL')} hitSlop={{ top: 3, bottom: 3 }}
-                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: V.red }, pressed && { transform: [{ scale: 0.94 }] }]}>
-                <Text style={[styles.keyText, { fontSize: 12 }]}>DEL</Text>
+                style={({ pressed }) => [styles.key, styles.keyWide, { height: keyH, backgroundColor: '#FFF9EA', borderColor: '#F2A9BC', borderBottomColor: '#D8C9A3' }, pressed && { transform: [{ scale: 0.94 }] }]}>
+                <Text style={[styles.keyText, { fontSize: 12, color: '#BE123C' }]}>DEL</Text>
               </Pressable>
             ) : null}
           </View>
         ))}
       </View>
 
+      <View style={{ flex: 1, minHeight: 2 }} />
       <View style={styles.actionRow}>
         {over ? (
           won ? (
@@ -2695,7 +3215,6 @@ export function WordGame() {
           )
         ) : (
           <>
-        <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
         <ActionBtn
           label="Hint"
           disabled={!!hintText || over || tierSnap >= 8}
@@ -2757,31 +3276,203 @@ function pickHangman(tier: number, exclude?: string): [string, string] {
   const pool = HANGMAN_WORDS.filter(([w]) =>
     tier >= 6 ? w.length >= 8 || rare(w) : tier >= 3 ? w.length >= 7 : true,
   );
-  let e = pool[rnd(pool.length)];
-  if (e[0] === exclude) e = pool[(pool.indexOf(e) + 1) % pool.length];
-  return e;
+  const choices = pool.length > 1 && exclude ? pool.filter(([w]) => w !== exclude) : pool;
+  return choices[rnd(choices.length)];
+}
+
+/** OLD classic hangman (Jad): NO fox. A jointed wooden guy builds part
+ *  by part per wrong guess — 1 head, 2 body, 3 left arm, 4 right arm,
+ *  5 left leg, 6 right leg — hanging from a full wooden gallows that is
+ *  present from the start, in the bright theme. Parts are mapped from
+ *  the miss budget so the man is complete exactly on the final miss on
+ *  Easy (8), Normal (6) and Hard (4) alike. */
+function hangmanParts(wrong: number, maxWrong: number, lost: boolean): number {
+  if (wrong <= 0) return 0;
+  if (lost) return 6;
+  return Math.min(5, Math.ceil((wrong / maxWrong) * 6));
+}
+
+function WoodenMan({ parts, mood, cx, top, scale }: {
+  parts: number; mood: 'happy' | 'worried' | 'sad' | 'won'; cx: number; top: number; scale: number;
+}) {
+  const wood = '#D99A55', woodL = '#F0BE82', woodD = '#9A6526';
+  const limb = (x: number, y: number, len: number, deg: number, wdt = 17) => (
+    <View style={{
+      position: 'absolute', left: x - wdt / 2, top: y, width: wdt, height: len, borderRadius: wdt / 2,
+      backgroundColor: wood, borderWidth: 2.5, borderColor: woodD, overflow: 'hidden',
+      transformOrigin: '50% 0%', transform: [{ rotate: `${deg}deg` }],
+    }}>
+      <View pointerEvents="none" style={{ position: 'absolute', left: 2, top: 3, bottom: 3, width: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.5)' }} />
+      <View pointerEvents="none" style={{ position: 'absolute', left: wdt - 6, top: 6, bottom: 6, width: 2, borderRadius: 1, backgroundColor: 'rgba(122,74,20,0.45)' }} />
+    </View>
+  );
+  const joint = (x: number, y: number, d = 19) => (
+    <View style={{
+      position: 'absolute', left: x - d / 2, top: y - d / 2, width: d, height: d, borderRadius: d / 2,
+      backgroundColor: woodL, borderWidth: 2.5, borderColor: woodD, zIndex: 3,
+    }}>
+      <View style={{ position: 'absolute', left: d / 2 - 3, top: d / 2 - 3, width: 6, height: 6, borderRadius: 3, backgroundColor: woodD }} />
+    </View>
+  );
+  const headD = 62, headY = top, neckY = top + headD - 4;
+  const torsoY = neckY + 10, torsoH = 72, hipY = torsoY + torsoH;
+  const shoulderY = torsoY + 16;
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, right: 0, bottom: 0, zIndex: 3 }}>
+      {/* 5/6: legs (behind torso bottom) */}
+      {parts >= 5 ? <EnterAnim fromY={14} style={{ position: 'absolute', left: 0, top: 0, right: 0, bottom: 0 }}>{limb(cx - 15, hipY - 6, 68, 17, 19)}{joint(cx - 15, hipY - 2)}</EnterAnim> : null}
+      {parts >= 6 ? <EnterAnim fromY={14} style={{ position: 'absolute', left: 0, top: 0, right: 0, bottom: 0 }}>{limb(cx + 15, hipY - 6, 68, -17, 19)}{joint(cx + 15, hipY - 2)}</EnterAnim> : null}
+      {/* feet */}
+      {parts >= 5 ? <View style={{ position: 'absolute', left: cx - 15 - 24 - 14, top: hipY + 56, width: 34, height: 15, borderRadius: 7, backgroundColor: '#E85D4D', borderWidth: 2.5, borderColor: '#B93A2E' }} /> : null}
+      {parts >= 6 ? <View style={{ position: 'absolute', left: cx + 15 + 24 - 14, top: hipY + 56, width: 34, height: 15, borderRadius: 7, backgroundColor: '#E85D4D', borderWidth: 2.5, borderColor: '#B93A2E' }} /> : null}
+      {/* 2: body — painted teal wooden torso with grain + gold buttons */}
+      {parts >= 2 ? (
+        <EnterAnim fromY={16} style={{ position: 'absolute', left: cx - 34, top: torsoY, width: 68, height: torsoH }}>
+          <View style={{
+            width: 68, height: torsoH, borderRadius: 24, backgroundColor: '#0AA79B',
+            borderWidth: 3, borderColor: '#07776E', overflow: 'hidden',
+          }}>
+            <View pointerEvents="none" style={{ position: 'absolute', left: 7, top: 5, bottom: 5, width: 9, borderRadius: 5, backgroundColor: 'rgba(255,255,255,0.4)' }} />
+            <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 18, backgroundColor: '#FFC93C', borderTopWidth: 3, borderTopColor: '#D99A06' }} />
+            {[18, 38].map((y) => (
+              <View key={y} style={{ position: 'absolute', left: 29, top: y, width: 10, height: 10, borderRadius: 5, backgroundColor: '#FFC93C', borderWidth: 2, borderColor: '#C98A00' }} />
+            ))}
+          </View>
+        </EnterAnim>
+      ) : null}
+      {/* 3/4: arms */}
+      {parts >= 3 ? <EnterAnim fromX={-14} style={{ position: 'absolute', left: 0, top: 0, right: 0, bottom: 0 }}>{limb(cx - 32, shoulderY, 64, 42)}{joint(cx - 32, shoulderY + 2)}</EnterAnim> : null}
+      {parts >= 4 ? <EnterAnim fromX={14} style={{ position: 'absolute', left: 0, top: 0, right: 0, bottom: 0 }}>{limb(cx + 32, shoulderY, 64, -42)}{joint(cx + 32, shoulderY + 2)}</EnterAnim> : null}
+      {/* hands */}
+      {parts >= 3 ? joint(cx - 32 - 43, shoulderY + 48, 21) : null}
+      {parts >= 4 ? joint(cx + 32 + 43, shoulderY + 48, 21) : null}
+      {/* neck peg */}
+      {parts >= 2 ? <View style={{ position: 'absolute', left: cx - 8, top: neckY - 2, width: 16, height: 18, borderRadius: 5, backgroundColor: wood, borderWidth: 2.5, borderColor: woodD }} /> : null}
+      {/* 1: head — round wooden head, painted face */}
+      {parts >= 1 ? (
+        <EnterAnim fromY={-16} style={{ position: 'absolute', left: cx - headD / 2, top: headY, width: headD, height: headD }}>
+          <View style={{
+            width: headD, height: headD, borderRadius: headD / 2, backgroundColor: woodL,
+            borderWidth: 3.5, borderColor: woodD, overflow: 'hidden',
+          }}>
+            <View pointerEvents="none" style={{ position: 'absolute', left: 9, top: 6, width: 22, height: 12, borderRadius: 7, backgroundColor: 'rgba(255,255,255,0.65)', transform: [{ rotate: '-18deg' }] }} />
+            <View pointerEvents="none" style={{ position: 'absolute', left: 8, right: 10, top: 14, height: 2, borderRadius: 1, backgroundColor: 'rgba(154,101,38,0.4)', transform: [{ rotate: '-6deg' }] }} />
+            {/* hair tuft */}
+            <View style={{ position: 'absolute', left: 21, top: -2, width: 20, height: 14, borderRadius: 8, backgroundColor: '#8A5A24' }} />
+            {/* eyes */}
+            {mood === 'sad' ? [14, 36].map((x) => (
+              <View key={x} style={{ position: 'absolute', left: x, top: 30, width: 13, height: 13 }}>
+                <View style={{ position: 'absolute', left: 0, top: 5, width: 13, height: 3.5, borderRadius: 2, backgroundColor: '#4A2E10', transform: [{ rotate: '45deg' }] }} />
+                <View style={{ position: 'absolute', left: 0, top: 5, width: 13, height: 3.5, borderRadius: 2, backgroundColor: '#4A2E10', transform: [{ rotate: '-45deg' }] }} />
+              </View>
+            )) : [17, 37].map((x) => (
+              <View key={x} style={{ position: 'absolute', left: x, top: 29, width: 9, height: 12, borderRadius: 5, backgroundColor: '#33200C' }}>
+                <View style={{ position: 'absolute', left: 2, top: 2, width: 3, height: 3, borderRadius: 2, backgroundColor: '#FFFFFF' }} />
+              </View>
+            ))}
+            {/* brows when worried */}
+            {mood === 'worried' ? (
+              <>
+                <View style={{ position: 'absolute', left: 17, top: 23, width: 15, height: 4, borderRadius: 2, backgroundColor: '#6B4315', transform: [{ rotate: '22deg' }] }} />
+                <View style={{ position: 'absolute', right: 17, top: 23, width: 15, height: 4, borderRadius: 2, backgroundColor: '#6B4315', transform: [{ rotate: '-22deg' }] }} />
+              </>
+            ) : null}
+            {/* nose + cheeks */}
+            <View style={{ position: 'absolute', left: 27, top: 34, width: 8, height: 8, borderRadius: 4, backgroundColor: wood, borderWidth: 1.5, borderColor: woodD }} />
+            <View style={{ position: 'absolute', left: 10, top: 38, width: 13, height: 8, borderRadius: 5, backgroundColor: 'rgba(255,125,156,0.75)' }} />
+            <View style={{ position: 'absolute', right: 10, top: 38, width: 13, height: 8, borderRadius: 5, backgroundColor: 'rgba(255,125,156,0.75)' }} />
+            {/* mouth */}
+            {mood === 'sad' || mood === 'worried' ? (
+              <View style={{ position: 'absolute', left: 21, top: 48, width: 20, height: 11, borderTopWidth: 3.5, borderTopColor: '#6B4315', borderRadius: 10 }} />
+            ) : (
+              <View style={{ position: 'absolute', left: 21, top: 42, width: 20, height: 12, borderBottomWidth: 3.5, borderBottomColor: '#6B4315', borderRadius: 10 }} />
+            )}
+          </View>
+        </EnterAnim>
+      ) : null}
+      {/* party hat on a win */}
+      {mood === 'won' && parts >= 1 ? (
+        <View style={{ position: 'absolute', left: cx - 21, top: headY - 42, transform: [{ rotate: '10deg' }] }}>
+          <View style={{
+            width: 0, height: 0, borderLeftWidth: 21, borderRightWidth: 21, borderBottomWidth: 46,
+            borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: '#0AA79B',
+          }} />
+          <View style={{ position: 'absolute', left: -13, top: 26, width: 26, height: 7, borderRadius: 4, backgroundColor: '#FFC93C' }} />
+          <View style={{ position: 'absolute', left: -8, top: -13, width: 16, height: 16, borderRadius: 8, backgroundColor: '#FF7D9C' }} />
+        </View>
+      ) : null}
+      {scale ? null : null}
+    </View>
+  );
+}
+
+/** Full wooden gallows, always present (old classic), bright theme. */
+function Gallows({ w, h, manCx, beamY }: { w: number; h: number; manCx: number; beamY: number }) {
+  const wood = '#B7793C', woodD = '#8A5A24';
+  const postX = Math.max(30, manCx - 132);
+  const baseY = h - 46;
+  const plank = (style: object) => (
+    <View style={[{ borderRadius: 7, backgroundColor: wood, borderWidth: 2.5, borderColor: woodD, overflow: 'hidden' }, style]}>
+      <View pointerEvents="none" style={{ position: 'absolute', left: 3, right: 3, top: 2, height: 3, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.45)' }} />
+      <View pointerEvents="none" style={{ position: 'absolute', left: 6, right: 10, bottom: 4, height: 2, borderRadius: 1, backgroundColor: 'rgba(90,50,10,0.4)' }} />
+    </View>
+  );
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0, top: 0, width: w, height: h, zIndex: 2 }}>
+      {/* base platform */}
+      <View style={{ position: 'absolute', left: postX - 34, top: baseY, width: 150, height: 17 }}>{plank({ width: 150, height: 17 })}</View>
+      {/* upright post */}
+      <View style={{ position: 'absolute', left: postX, top: beamY, width: 17, height: baseY - beamY + 8 }}>{plank({ width: 17, height: baseY - beamY + 8 })}</View>
+      {/* top beam over the man */}
+      <View style={{ position: 'absolute', left: postX - 10, top: beamY - 16, width: manCx - postX + 44, height: 17 }}>{plank({ width: manCx - postX + 44, height: 17 })}</View>
+      {/* diagonal brace */}
+      <View style={{ position: 'absolute', left: postX + 14, top: beamY + 18, width: 12, height: 78, transform: [{ rotate: '42deg' }] }}>
+        {plank({ width: 12, height: 78 })}
+      </View>
+      {/* rope from beam to the man's head */}
+      <View style={{ position: 'absolute', left: manCx - 3.5, top: beamY + 1, width: 7, height: 34, borderRadius: 4, backgroundColor: '#E8B33D', borderWidth: 1.5, borderColor: '#B97F06' }} />
+      <View style={{ position: 'absolute', left: manCx - 11, top: beamY + 30, width: 22, height: 14, borderRadius: 8, borderWidth: 5, borderColor: '#E8B33D' }} />
+      {/* gold joint */}
+      <View style={{ position: 'absolute', left: postX - 1, top: beamY - 18, width: 19, height: 19, borderRadius: 10, backgroundColor: '#F2C14E', borderWidth: 2, borderColor: '#C98A00' }} />
+    </View>
+  );
 }
 
 export function HangmanGame() {
   const { bw, avail, compact } = useLayout();
+  const [proofSeed] = useState(isProofSeed);
   const lvl = useLevel('hangman');
   const adv = useAdvance(lvl);
   const { noteSolve, splash } = useMotivation();
   const [tierSnap, setTierSnap] = useState(0);
   const [diff, setDiff] = useState<HangDiff>('Normal');
   const maxWrong = HANG_WRONG[diff];
-  const [entry, setEntry] = useState<[string, string]>(() => HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)]);
-  const [guessed, setGuessed] = useState<string[]>([]);
+  // Proof: TREASURE showing _REA_URE; &wrong=N (0-6) seeds N misses so
+  // every wooden-man stage can be screenshot-proved. Web proof only.
+  const proofWrong = (() => {
+    if (!proofSeed) return 4;
+    try {
+      const loc: any = (globalThis as any).location;
+      const m = /[?&#]wrong=(\d)/.exec(`${loc?.search ?? ''}${loc?.hash ?? ''}`);
+      return m ? Math.max(0, Math.min(6, Number(m[1]))) : 4;
+    } catch { return 4; }
+  })();
+  const proofGuessed = proofWrong === 0 ? [] : ['R', 'E', 'A', 'U', ...['O', 'I', 'N', 'L', 'P', 'M'].slice(0, proofWrong)];
+  const [entry, setEntry] = useState<[string, string]>(() =>
+    proofSeed ? ['TREASURE', 'Adventure'] : HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)]);
+  const [guessed, setGuessed] = useState<string[]>(() => (proofSeed ? proofGuessed : []));
   const [hintUsed, setHintUsed] = useState(false);
   const scoredRef = useRef(false);
+  const guessedRef = useRef<string[]>(proofSeed ? proofGuessed : []);
+  const overRef = useRef(false);
+  const hintRef = useRef(false);
   const streakRef = useRef(0); // consecutive correct letters, for the streak burst
   const word = entry[0];
   const wrong = guessed.filter((g) => !word.includes(g)).length;
   const won = word.split('').every((ch) => guessed.includes(ch));
-  const lost = wrong >= maxWrong;
+  const lost = !won && wrong >= maxWrong; // a solved word can never also lose
   const over = won || lost;
-  // The figure always has 6 parts; map the wrong-guess budget onto them.
-  const stage = wrong === 0 ? 0 : Math.ceil((wrong / maxWrong) * 6);
+  const parts = hangmanParts(wrong, maxWrong, lost);
   useEffect(() => { setTension(wrong===maxWrong-1 ? 0.9 : 0); return () => setTension(0); }, [wrong, maxWrong]);
 
   useEffect(() => {
@@ -2798,7 +3489,10 @@ export function HangmanGame() {
   }, [won, lost]);
 
   useEffect(() => {
-    if (lvl.tier > 0 && tierSnap === 0 && guessed.length === 0) newGame(diff, lvl.tier);
+    if (!proofSeed && lvl.tier > 0 && tierSnap === 0) {
+      if (guessedRef.current.length === 0) newGame(diff, lvl.tier);
+      else setTierSnap(lvl.tier);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lvl.tier]);
   const newGame = (d: HangDiff = diff, tier: number = lvl.tier) => {
@@ -2807,6 +3501,9 @@ export function HangmanGame() {
     setDiff(d);
     setEntry(e);
     setGuessed([]);
+    guessedRef.current = [];
+    overRef.current = false;
+    hintRef.current = false;
     setHintUsed(false);
     scoredRef.current = false;
     streakRef.current = 0;
@@ -2822,18 +3519,26 @@ export function HangmanGame() {
   const retry = () => { playGameSound('hangman', 'tap'); newGame(diff, tierSnap); };
 
   const useHint = () => {
-    if (over || hintUsed || tierSnap >= 7) return; // no hint at high tiers
-    const hidden = [...new Set(word.split(''))].filter((ch) => !guessed.includes(ch));
+    if (over || overRef.current || hintUsed || hintRef.current || tierSnap >= 7) return; // no hint at high tiers
+    const hidden = [...new Set(word.split(''))].filter((ch) => !guessedRef.current.includes(ch));
     if (!hidden.length) return;
+    hintRef.current = true;
     setHintUsed(true);
-    setGuessed((g) => [...g, hidden[rnd(hidden.length)]]);
+    const next = [...guessedRef.current, hidden[rnd(hidden.length)]];
+    guessedRef.current = next;
+    if (word.split('').every((ch) => next.includes(ch))) overRef.current = true;
+    setGuessed(next);
     buzz('success');
     playGameSound('hangman', 'success');
   };
 
   const guess = (k: string) => {
-    if (over || guessed.includes(k)) return;
-    setGuessed((g) => [...g, k]);
+    if (over || overRef.current || guessedRef.current.includes(k)) return;
+    const next = [...guessedRef.current, k];
+    guessedRef.current = next;
+    const nextWrong = next.filter((g) => !word.includes(g)).length;
+    if (nextWrong >= maxWrong || word.split('').every((ch) => next.includes(ch))) overRef.current = true;
+    setGuessed(next);
     if (word.includes(k)) {
       buzz('light');
       streakRef.current += 1;
@@ -2853,13 +3558,11 @@ export function HangmanGame() {
     }
   };
 
-  const wood = '#FDE68A';
-  const body = V.gold;
   const sway = useRef(new Animated.Value(0)).current;
   const prevStageRef = useRef(0);
   useEffect(() => {
-    if (stage <= prevStageRef.current) { prevStageRef.current = stage; return; }
-    prevStageRef.current = stage;
+    if (wrong <= prevStageRef.current) { prevStageRef.current = wrong; return; }
+    prevStageRef.current = wrong;
     sway.setValue(0);
     const anim = Animated.sequence([
       Animated.timing(sway, { toValue: 1, duration: 160, easing: Easing.out(Easing.quad), useNativeDriver: true }),
@@ -2867,100 +3570,173 @@ export function HangmanGame() {
     ]);
     anim.start();
     return () => anim.stop();
-  }, [stage, sway]);
-  const keyH = compact ? 46 : 52;
-  // Gallows is drawn at 200x196 and scaled to whatever height is left after
-  // pills + blanks + hint + keyboard + actions, so it never pushes keys off.
-  const gallowsH = Math.max(88, Math.min(196, avail - (compact ? 408 : 438))); // LevelBar reserve, keys trimmed
-  const gScale = gallowsH / 196;
-  const nextDiff: HangDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
+  }, [wrong, sway]);
+  const keyH = compact ? 40 : 48;
+  // Gallows scene is the hero, height-aware so short phones shrink
+  // the scene instead of losing the keyboard.
+  const sceneH = Math.max(190, Math.min(392, avail - (compact ? 306 : 318)));
+  const manCx = bw / 2 + 46;
+  const beamY = 54;
+  const manTop = beamY + 38; // head top, under the rope loop
+  const mood = won ? 'won' : lost ? 'sad' : wrong >= Math.ceil(maxWrong / 2) ? 'worried' : 'happy';
+  const tileW = Math.min(56, Math.floor((bw - (word.length - 1) * 4) / word.length));
 
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
-      <LevelBar gameId="hangman" />
-      <Row>
-        <Pill label="CATEGORY" value={entry[1]} />
-        <Pill label="WRONG" value={`${wrong}/${maxWrong}`} />
-        <Pill label="MODE" value={`${diff}·${maxWrong}`} />
-      </Row>
+    <View style={[styles.root, { width: bw, gap: 6, flex: 1 }]}>
 
-      {/* Gallows + figure, drawn with Views, scaled to fit the screen.
-          No overflow clip: the result banner is wider than this container
-          and must spill out; BoardTexture self-clips to its radius. */}
-      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative', borderRadius: 16 }}>
-        <BoardTexture radius={16} />
-        {won ? <Overlay text={`You saved him! The word was ${word}`} tone="gold" /> : null}
-        {lost ? <Overlay text={`Out of chances. The word was ${word}`} tone="red" /> : null}
-      <View style={{ width: 200, height: 196, position: 'absolute', left: -100 * (1 - gScale), top: -98 * (1 - gScale), transform: [{ scale: gScale }] }}>
-        <View style={{ position: 'absolute', left: 20, bottom: 0, width: 130, height: 7, borderRadius: 4, backgroundColor: wood }} />
-        <View style={{ position: 'absolute', left: 38, bottom: 0, width: 7, height: 188, borderRadius: 4, backgroundColor: wood }} />
-        <View style={{ position: 'absolute', left: 38, top: 0, width: 112, height: 7, borderRadius: 4, backgroundColor: wood }} />
-        <View style={{ position: 'absolute', left: 38, top: 26, width: 44, height: 6, borderRadius: 3, backgroundColor: wood, transform: [{ rotate: '-38deg' }] }} />
-        <View style={{ position: 'absolute', left: 140, top: 0, width: 4, height: 30, backgroundColor: C.muted }} />
-        <Animated.View style={{
-          position: 'absolute', left: 0, top: 0, width: 200, height: 196,
-          transformOrigin: '142px 28px',
-          transform: [{ rotate: sway.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '3.2deg'] }) }],
+      {/* Wooden man on the gallows under bunting + hearts, drawn with Views.
+          Wrong guesses add his parts: head, body, arms, legs. */}
+      <View style={{ width: bw, height: sceneH, position: 'relative', borderRadius: 22, backgroundColor: '#BDEBFF', overflow: 'hidden', borderWidth: 2, borderColor: 'rgba(255,255,255,0.9)' }}>
+        <BoardTexture radius={22} />
+        {/* Quiet small overlay: category + wrong count + difficulty
+            cycle, floating on the scene corner instead of the old
+            category strip + difficulty chip rows. */}
+        <View style={{
+          position: 'absolute', left: 8, top: 46, zIndex: 4, flexDirection: 'row', alignItems: 'center', gap: 6,
+          backgroundColor: 'rgba(255,255,255,0.78)', borderRadius: 999, borderWidth: 1.2,
+          borderColor: 'rgba(255,255,255,0.95)', paddingVertical: 3, paddingLeft: 10, paddingRight: 4,
         }}>
-        {stage >= 1 ? (
-          <EnterAnim fromY={-8} scaleFrom={0.3} style={{ position: 'absolute', left: 122, top: 30, width: 40, height: 40 }}>
-            <View style={{ flex: 1, borderRadius: 20, borderWidth: 5, borderColor: body }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 2 ? (
-          <EnterAnim fromY={-14} scaleFrom={0.35} style={{ position: 'absolute', left: 139, top: 70, width: 6, height: 52, transformOrigin: '50% 0%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 3 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 88, width: 40, height: 6, transformOrigin: '100% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '32deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 4 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 88, width: 40, height: 6, transformOrigin: '0% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-32deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 5 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 138, width: 42, height: 6, transformOrigin: '100% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-38deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 6 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 138, width: 42, height: 6, transformOrigin: '0% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '38deg' }] }} />
-          </EnterAnim>
-        ) : null}
+          <Text numberOfLines={1} style={{ fontFamily: FONT2, fontSize: 10.5, color: '#0B5563' }}>
+            {entry[1]}
+          </Text>
+          <Pressable accessibilityRole="button" accessibilityLabel={`Difficulty ${diff}, tap to change`}
+            hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+            onPress={() => {
+              const next: HangDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
+              playGameSound('hangman', 'tap'); newGame(next, tierSnap);
+            }}
+            style={({ pressed }) => [{
+              backgroundColor: '#078271', borderRadius: 999, paddingVertical: 3, paddingHorizontal: 9,
+            }, pressed && { opacity: 0.75 }]}>
+            <Text numberOfLines={1} style={{ fontFamily: FONT2, fontSize: 10.5, color: '#FFFFFF' }}>{`${diff} ›`}</Text>
+          </Pressable>
+        </View>
+        <View pointerEvents="none" style={{ position: 'absolute', left: 16, top: 34, width: 72, height: 24, borderRadius: 12, backgroundColor: '#FFFFFF', opacity: 0.95 }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: 38, top: 24, width: 42, height: 28, borderRadius: 14, backgroundColor: '#FFFFFF', opacity: 0.95 }} />
+        <View pointerEvents="none" style={{ position: 'absolute', right: 20, top: 52, width: 60, height: 20, borderRadius: 10, backgroundColor: '#FFFFFF', opacity: 0.85 }} />
+        {/* hills */}
+        <View pointerEvents="none" style={{ position: 'absolute', left: -56, bottom: -58, width: 210, height: 118, borderRadius: 100, backgroundColor: '#9FE3BC' }} />
+        <View pointerEvents="none" style={{ position: 'absolute', right: -62, bottom: -64, width: 230, height: 128, borderRadius: 110, backgroundColor: '#7ED6A5' }} />
+        {/* bunting poles + bows */}
+        {[8, bw - 14].map((left) => (
+          <View key={left} pointerEvents="none" style={{ position: 'absolute', left, top: 58, width: 7, height: sceneH * 0.48, borderRadius: 3, backgroundColor: '#B7793C' }}>
+            <View style={{ position: 'absolute', left: -9, top: -4, width: 0, height: 0, borderTopWidth: 7, borderBottomWidth: 7, borderRightWidth: 11, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderRightColor: '#0AA79B' }} />
+            <View style={{ position: 'absolute', left: 4, top: -4, width: 0, height: 0, borderTopWidth: 7, borderBottomWidth: 7, borderLeftWidth: 11, borderTopColor: 'transparent', borderBottomColor: 'transparent', borderLeftColor: '#0AA79B' }} />
+          </View>
+        ))}
+        {/* sagging bunting rising to the hearts */}
+        {Array.from({ length: 10 }, (_, i) => {
+          const t = i / 9;
+          const col = ['#FF9F68', '#7ED6A5', '#FFF3DC'][i % 3];
+          return (
+            <View key={i} pointerEvents="none" style={{
+              position: 'absolute', left: 14 + t * (bw - 52), top: 66 - Math.sin(t * Math.PI) * 18,
+              width: 0, height: 0, borderLeftWidth: 13, borderRightWidth: 13, borderTopWidth: 23,
+              borderLeftColor: 'transparent', borderRightColor: 'transparent', borderTopColor: col,
+              transform: [{ rotate: `${(0.5 - t) * 26}deg` }],
+            }} />
+          );
+        })}
+        {/* hearts = chances left, glossy pink with a white outline.
+            Round-3: smaller and tight to the top so the whole row
+            stays visible clear above the gallows beam. */}
+        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 6, flexDirection: 'row', justifyContent: 'center', gap: 7, zIndex: 3 }}>
+          {Array.from({ length: maxWrong }, (_, i) => {
+            const alive = i < maxWrong - wrong;
+            return (
+              <Pop key={i} dep={`${i}-${alive}`} scaleFrom={0.4}>
+                <View style={{ width: 32, height: 32 }}>
+                  <View style={{ position: 'absolute', left: -2.5, top: -2.5 }}><SuitMark suit={1} size={37} color="#FFFFFF" /></View>
+                  <SuitMark suit={1} size={32} color={alive ? '#F43F8E' : 'rgba(255,255,255,0.55)'} />
+                  {alive ? <View style={{ position: 'absolute', left: 6, top: 5, width: 8, height: 5, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.85)' }} /> : (
+                    <>
+                      <View style={{ position: 'absolute', left: 7, top: 14, width: 18, height: 4, borderRadius: 2, backgroundColor: '#E83E5B', transform: [{ rotate: '45deg' }] }} />
+                      <View style={{ position: 'absolute', left: 7, top: 14, width: 18, height: 4, borderRadius: 2, backgroundColor: '#E83E5B', transform: [{ rotate: '-45deg' }] }} />
+                    </>
+                  )}
+                </View>
+              </Pop>
+            );
+          })}
+        </View>
+        {/* Elliptical ground platform under the gallows: wide flat
+            ovals stacked teal base / gold band / cream cap, each
+            narrower than the one below, with a pale top-surface
+            ellipse inset on the cap so it reads as a round podium
+            seen from slightly above — not round-2's stepped bars. */}
+        <View pointerEvents="none" style={{ position: 'absolute', left: bw / 2 - 152, bottom: 6, width: 304, height: 34, borderRadius: 17, backgroundColor: '#0AA79B' }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: bw / 2 - 146, bottom: 16, width: 292, height: 34, borderRadius: 17, backgroundColor: '#F2C14E' }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: bw / 2 - 140, bottom: 26, width: 280, height: 38, borderRadius: 19, backgroundColor: '#FFF3DC' }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: bw / 2 - 128, bottom: 38, width: 256, height: 28, borderRadius: 14, backgroundColor: '#FFFBF0' }} />
+        {/* soft contact shadow grounding the gallows */}
+        <View pointerEvents="none" style={{ position: 'absolute', left: bw / 2 - 72, bottom: 44, width: 144, height: 18, borderRadius: 9, backgroundColor: 'rgba(11,85,99,0.18)' }} />
+        {/* flowers on the grass */}
+        {['#FF8FAB', '#FFD93C', '#FFFFFF', '#FF8FAB', '#FFFFFF', '#FFD93C'].map((col, i) => (
+          <View key={i} pointerEvents="none" style={{ position: 'absolute', left: 18 + i * ((bw - 44) / 5), bottom: 10 + (i % 2) * 8, width: 8, height: 8, borderRadius: 4, backgroundColor: col }} />
+        ))}
+        {/* the wooden man, parts per wrong guess, swaying on each miss */}
+        <Animated.View style={{
+          position: 'absolute', left: 0, top: 0, right: 0, bottom: 0,
+          transformOrigin: `${manCx}px ${beamY}px`,
+          transform: [{ rotate: sway.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '2.4deg'] }) }],
+        }}>
+          <WoodenMan parts={parts} mood={mood} cx={manCx} top={manTop} scale={1} />
         </Animated.View>
-      </View>
+        <Gallows w={bw} h={sceneH} manCx={manCx} beamY={beamY} />
+        {/* stage indicator: misses spent / total, on the pedestal front */}
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: 0, right: 0, bottom: 5, zIndex: 5,
+          flexDirection: 'row', justifyContent: 'center',
+        }}>
+          <View style={{
+            flexDirection: 'row', alignItems: 'center', gap: 5,
+            backgroundColor: 'rgba(11,59,74,0.88)', borderRadius: 999,
+            borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.9)',
+            paddingVertical: 4, paddingHorizontal: 10,
+          }}>
+            <Text numberOfLines={1} style={{ fontFamily: FONT2, fontSize: 10.5, color: '#FFFFFF' }}>
+              {won ? 'You win!' : lost ? 'Out of guesses!' : wrong === 0 ? 'Guess the word' : `Parts ${parts}/6`}
+            </Text>
+            {Array.from({ length: maxWrong }, (_, i) => (
+              <View key={i} style={{
+                width: 13, height: 7, borderRadius: 4,
+                backgroundColor: i < wrong ? '#E83E5B' : 'rgba(255,255,255,0.35)',
+                borderWidth: 1, borderColor: 'rgba(255,255,255,0.7)',
+              }} />
+            ))}
+          </View>
+        </View>
+        {won ? <Overlay text={`You win! The word was ${word}`} tone="gold" /> : null}
+        {lost ? <Overlay text={`The word was ${word}`} tone="red" /> : null}
       </View>
 
-      {/* Word blanks */}
-      <View style={{ flexDirection: 'row', gap: 5, flexWrap: 'wrap', justifyContent: 'center', maxWidth: bw }}>
+      {/* Word blanks: chunky cream letter tiles */}
+      <View style={{ flexDirection: 'row', gap: 4, flexWrap: 'wrap', justifyContent: 'center', maxWidth: bw }}>
         {word.split('').map((ch, i) => {
           const show = guessed.includes(ch) || lost;
           const missed = lost && !guessed.includes(ch);
           return (
-            <View key={i} style={{ width: Math.min(30,Math.floor((bw-10)/word.length)-5), alignItems: 'center' }}>
-              <View style={{ height: 36, justifyContent: 'center' }}>
-                {show ? (
-                  <Pop dep={`${word}-${i}-${ch}`} delay={i * 70} flip>
-                    <Text style={{ fontFamily: FONT2, fontSize: 26, color: missed ? '#FB7185' : '#FFFFFF' }}>{ch}</Text>
-                  </Pop>
-                ) : null}
-              </View>
-              <View style={{ width: Math.min(28,Math.floor((bw-10)/word.length)-7), height: 4, borderRadius: 2, backgroundColor: show ? V.cyanBright : V.gold }} />
+            <View key={i} style={{
+              width: tileW, height: 62, justifyContent: 'center', alignItems: 'center', overflow: 'hidden',
+              backgroundColor: show && !missed ? '#E6FFFA' : '#FFF7E0',
+              borderWidth: 2, borderColor: show ? V.goldLine : '#F2D492',
+              borderBottomWidth: 5, borderBottomColor: show && !missed ? '#0AA79B' : '#E8B33D',
+              borderRadius: 13,
+            }}>
+              <Gloss radius={12} strong />
+              {show ? (
+                <Pop dep={`${word}-${i}-${ch}`} delay={i * 70} flip>
+                  <Text style={{ fontFamily: FONT2, fontSize: Math.min(40, tileW * 0.78), color: missed ? '#E11D48' : '#0B5563' }}>{ch}</Text>
+                </Pop>
+              ) : (
+                <View style={{ width: tileW * 0.52, height: 6, borderRadius: 3, backgroundColor: '#0B5563', marginTop: 28 }} />
+              )}
             </View>
           );
         })}
       </View>
 
-      <Text style={styles.hint} numberOfLines={1}>
-        {won ? 'You saved him! Tap Next Level to keep going' : lost ? 'Out of chances — tap Retry for another word' : `Guess a letter — ${maxWrong - wrong} wrong ${maxWrong - wrong === 1 ? 'guess' : 'guesses'} left`}
-      </Text>
-
-      <View style={{ gap: 6, width: bw }}>
+      <View style={{ gap: 5, width: bw, padding: 8, borderRadius: 20, backgroundColor: '#FFF8E8', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.95)', borderBottomWidth: 4, borderBottomColor: 'rgba(11,85,99,0.22)' }}>
         {KEY_ROWS.map((rowStr, r) => (
           <View key={r} style={{ flexDirection: 'row', gap: 4, justifyContent: 'center' }}>
             {rowStr.split('').map((k) => {
@@ -2969,12 +3745,15 @@ export function HangmanGame() {
               return (
                 <Pressable
                   key={k}
-                  accessibilityRole="button" accessibilityLabel={`Letter ${k}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={good ? `Letter ${k}, correct` : used ? `Letter ${k}, wrong` : `Letter ${k}`}
+                  accessibilityState={{ disabled: used || over, selected: good }}
                   disabled={used || over}
                   onPress={() => guess(k)} hitSlop={{ top: 3, bottom: 3 }}
-                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: good ? V.green : used ? 'rgba(244,63,94,0.6)' : V.keyBg }, used && { opacity: 0.7 }, pressed && { transform: [{ scale: 0.92 }] }]}>
+                  style={({ pressed }) => [styles.key, { height: keyH, backgroundColor: good ? V.tealVivid : used ? '#FFE4E6' : '#FFFBF0', borderColor: good ? V.goldLine : used ? '#FECDD3' : '#E4DCC8', borderBottomColor: good ? '#C98A00' : used ? '#F2A9BC' : '#D8C9A3', borderWidth: good ? 2.5 : 1.5 }, pressed && { transform: [{ scale: 0.92 }] }]}>
+                  <Gloss radius={11} strong={good} />
                   <Pop dep={`${k}-${used ? (good ? 'g' : 'b') : 'x'}`} scaleFrom={0.6}>
-                    <Text style={styles.keyText}>{k}</Text>
+                    <Text style={[styles.keyText, good ? { color: '#FFFFFF' } : used ? { color: '#BE123C' } : null]}>{k}</Text>
                   </Pop>
                 </Pressable>
               );
@@ -2983,6 +3762,7 @@ export function HangmanGame() {
         ))}
       </View>
 
+      <View style={{ flex: 1, minHeight: 2 }} />
       <View style={styles.actionRow}>
         {won ? (
           <>
@@ -2996,7 +3776,6 @@ export function HangmanGame() {
           </>
         ) : (
           <>
-            <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
             <ActionBtn label="Hint" disabled={hintUsed || tierSnap >= 7} onPress={useHint} />
             <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
           </>
@@ -3010,36 +3789,50 @@ export function HangmanGame() {
 /* ---------------- Shared styles ---------------- */
 
 const styles = StyleSheet.create({
-  root: { alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 4, position: 'relative' },
-  hint: { fontFamily: FONT, color: '#CFFAFE', fontSize: 13, textAlign: 'center', paddingHorizontal: 8 },
-  chipRow: { flexDirection: 'row', gap: 6, justifyContent: 'center', width: '100%' },
+  root: { alignSelf: 'center', alignItems: 'center', gap: 8, paddingVertical: 2, position: 'relative' },
+  hint: { fontFamily: FONT, color: C.cream, fontSize: 12.5, textAlign: 'center', paddingHorizontal: 8 },
+  statStrip: {
+    flexDirection: 'row', width: '100%', alignItems: 'center',
+    backgroundColor: 'rgba(255,255,255,0.78)', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.95)',
+    borderBottomWidth: 3, borderBottomColor: 'rgba(11,85,99,0.25)', borderRadius: 999,
+    paddingVertical: 4, paddingHorizontal: 6, ...shadow,
+  },
+  statCell: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 },
+  statCellDiv: { borderLeftWidth: 1.5, borderLeftColor: 'rgba(11,85,99,0.16)' },
+  statLabel: { fontFamily: FONT, color: '#5B7C8C', fontSize: 9, letterSpacing: 0.6 },
+  statValue: { fontFamily: FONT2, color: '#0B5563', fontSize: 15 },
+  chipRow: { flexDirection: 'row', gap: 5, justifyContent: 'center', alignItems: 'center', width: '100%' },
   chip: {
-    flex: 1,
-    minHeight: 44,
+    minHeight: 26,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: '#155E75',
-    borderWidth: 1.5,
-    borderColor: 'rgba(34,211,238,0.45)',
+    backgroundColor: 'rgba(255,255,255,0.62)',
+    borderWidth: 1,
+    borderBottomWidth: 2,
+    borderColor: 'rgba(7,130,113,0.38)',
+    borderBottomColor: 'rgba(7,130,113,0.45)',
     borderRadius: 999,
-    paddingHorizontal: 4,
-    ...shadow,
+    paddingHorizontal: 11,
+    paddingVertical: 3,
   },
-  chipOn: { backgroundColor: '#FBBF24', borderColor: '#FDE68A' },
-  chipText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 13 },
+  chipOn: { backgroundColor: '#078271', borderColor: '#078271', borderBottomColor: '#055F52' },
+  chipText: { fontFamily: FONT2, color: '#38606E', fontSize: 11.5, lineHeight: 14 },
   actionRow: { flexDirection: 'row', gap: 8, width: '100%' },
   actionBtn: {
     flex: 1,
-    minHeight: 48,
+    minHeight: 54,
+    flexDirection: 'row',
+    gap: 6,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.35)',
+    borderRadius: 999,
+    borderWidth: 2,
+    borderBottomWidth: 5,
+    borderColor: '#E8B33D',
     paddingHorizontal: 4,
     ...shadow,
   },
-  actionBtnText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 14 },
+  actionBtnText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 15 },
   overlay: {
     position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5,
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12,
@@ -3047,77 +3840,87 @@ const styles = StyleSheet.create({
   sudokuBoard: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    backgroundColor: '#0B3B4A',
-    borderWidth: 3,
-    borderColor: '#FBBF24',
-    borderRadius: 12,
+    backgroundColor: '#FFF9EC',
+    borderWidth: 4,
+    borderColor: '#E8B33D',
+    borderRadius: 20,
     overflow: 'hidden',
     ...shadow,
   },
   padRow: { flexDirection: 'row', gap: 5, width: '100%', justifyContent: 'center' },
   padKey: {
     flex: 1,
-    height: 56,
-    backgroundColor: '#0E7490',
+    height: 68,
+    backgroundColor: '#0AA79B',
     borderWidth: 1.5,
-    borderColor: 'rgba(34,211,238,0.55)',
-    borderRadius: 10,
+    borderColor: 'rgba(255,255,255,0.65)',
+    borderRadius: 15,
+    borderBottomWidth: 5,
+    borderBottomColor: 'rgba(11,59,74,0.35)',
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
     ...shadow,
   },
-  padKeyText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 20 },
-  padKeySub: { fontFamily: FONT, color: '#A5F3FC', fontSize: 9 },
+  padKeyText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 33, lineHeight: 36 },
+  padKeySub: { fontFamily: FONT, color: '#FFFFFF', fontSize: 9 },
   mineBoard: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    backgroundColor: '#0B3B4A',
-    borderWidth: 3,
-    borderColor: '#FBBF24',
-    borderRadius: 12,
+    backgroundColor: '#A9E8C8',
+    borderWidth: 5,
+    borderColor: '#5FD3A5',
+    borderRadius: 22,
     overflow: 'hidden',
     ...shadow,
   },
   cardFace: {
     backgroundColor: '#FFFFFF',
-    borderRadius: 7,
-    borderWidth: 1.5,
-    borderColor: 'rgba(8,50,58,0.35)',
-    paddingLeft: 4,
-    paddingTop: 2,
+    borderRadius: 8,
+    borderWidth: 1.2,
+    borderBottomWidth: 2.5,
+    borderColor: '#D7E3E0',
+    borderBottomColor: '#B9CFC9',
+    overflow: 'hidden',
     ...shadow,
   },
   cardBack: {
-    backgroundColor: '#7C3AED',
-    borderRadius: 7,
-    borderWidth: 2,
-    borderColor: '#FBBF24',
+    backgroundColor: '#079B8C',
+    borderRadius: 9,
+    borderWidth: 2.5,
+    borderBottomWidth: 4,
+    borderColor: '#FFFFFF',
+    borderBottomColor: '#E8B33D',
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
     ...shadow,
   },
-  cardSel: { borderColor: '#FBBF24', borderWidth: 3, backgroundColor: '#FEF3C7' },
+  cardSel: { borderColor: '#E8B33D', borderWidth: 3, backgroundColor: '#FFF3C4' },
   cardRank: { fontFamily: FONT2, lineHeight: 20 },
   cardSlot: {
-    borderRadius: 7,
-    borderWidth: 2,
+    borderRadius: 10,
+    borderWidth: 2.5,
     borderStyle: 'dashed',
-    borderColor: 'rgba(34,211,238,0.55)',
-    backgroundColor: 'rgba(21,94,117,0.4)',
+    borderColor: 'rgba(7,130,113,0.55)',
+    backgroundColor: '#FFF8E8',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  slotText: { fontFamily: FONT2, color: '#A5F3FC', fontSize: 18 },
+  slotText: { fontFamily: FONT2, color: 'rgba(7,130,113,0.5)', fontSize: 20 },
   key: {
     flex: 1,
     height: 52,
-    borderRadius: 9,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1.5,
-    borderColor: 'rgba(34,211,238,0.4)',
+    borderBottomWidth: 4,
+    overflow: 'hidden',
+    borderColor: '#D8D2F2',
+    backgroundColor: '#FFFFFF',
     ...shadow,
   },
   keyWide: { flex: 1.6 },
-  keyText: { fontFamily: FONT2, color: '#FFFFFF', fontSize: 16 },
+  keyText: { fontFamily: FONT2, color: '#0B5563', fontSize: 19 },
 });

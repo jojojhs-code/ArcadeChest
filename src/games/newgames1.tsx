@@ -1,20 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, PanResponder, Pressable, Text, useWindowDimensions, View } from 'react-native';
+import { Animated, Easing, Image, PanResponder, Pressable, Text, useWindowDimensions, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { C, FONT, FONT2 } from '../theme';
-import { Banner, Btn, Pill, Row, playGameSound } from '../ui';
+import { Banner, Btn, Row, buzz, interstitialPlacementForLabel, playGameSound } from '../ui';
+import { showInterstitialAdAsync } from '../ads';
 import { setTension } from '../juice';
-import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
-import { Icon, Mark, TriMark, type MarkKind } from '../icons';
-import { BoardTexture, GlassShine, burst } from '../fx';
+import { tierForLevel, useLevel, useMotivation } from '../progress';
+import { Icon, RotateMark, TriMark, type MarkKind } from '../icons';
+import { burst } from '../fx';
 
 /* ------------------------------------------------------------------ */
 /* Shared helpers                                                      */
 /* ------------------------------------------------------------------ */
 
 const shadow = {
-  shadowColor: '#000', shadowOpacity: 0.28, shadowRadius: 8,
+  shadowColor: '#7A5A2E', shadowOpacity: 0.20, shadowRadius: 8,
   shadowOffset: { width: 0, height: 4 }, elevation: 5,
 } as const;
 
@@ -53,7 +54,7 @@ function Sheen({ opacity = 0.16 }: { opacity?: number }) {
   return (
     <LinearGradient
       pointerEvents="none"
-      colors={[`rgba(255,255,255,${opacity})`, 'rgba(255,255,255,0)', 'rgba(0,0,0,0.14)']}
+      colors={[`rgba(255,255,255,${opacity})`, 'rgba(255,255,255,0)', 'rgba(11,124,134,0.07)']}
       locations={[0, 0.42, 1]}
       start={{ x: 0, y: 0 }} end={{ x: 0.7, y: 1 }}
       style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}
@@ -90,10 +91,109 @@ function Screw({ size = 7, style }: { size?: number; style?: object }) {
   );
 }
 
-const wrap = { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 8, paddingVertical: 4 } as const;
-const hintText = { fontFamily: FONT, color: C.muted, fontSize: 13, textAlign: 'center', paddingHorizontal: 6 } as const;
-const msgSlot = { height: 38, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' } as const;
+const wrap = { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 6, paddingVertical: 2 } as const;
+const hintText = { fontFamily: FONT, color: C.muted, fontSize: 11.5, textAlign: 'center', paddingHorizontal: 6 } as const;
+const msgSlot = { height: 27, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' } as const;
 const msgText = { fontFamily: FONT, color: C.cream, fontSize: 15, textAlign: 'center' } as const;
+
+/**
+ * Proof/screenshot seed (?proof=1 on web): each game below opens in a
+ * real mid-game state staged like its bright render (Bolt stacks
+ * nearly sorted, Pet Queens placed + X notes
+ * with rivals + orbs) instead of a fresh/empty board. Mechanics,
+ * ads, persistence untouched; native builds never set it. Evaluated
+ * per mount (useState(isProofSeed)), NOT once at module load: the
+ * screenshot harness can add ?proof=1 after the bundle has loaded
+ * (SPA navigation from the hub), and a module-level const then stays
+ * false forever — round-1 shots showed fresh/empty boards and the
+ * load/save + award/advance are guarded so a proof run can neither
+ * be overwritten by a resume/load nor pollute saved progress.
+ */
+function isProofSeed(): boolean {
+  try {
+    const loc = (globalThis as { location?: { search?: string; hash?: string; href?: string } }).location;
+    const url = `${loc?.search ?? ''} ${loc?.hash ?? ''} ${loc?.href ?? ''}`;
+    return /[?&#]proof=(?:1|true)\b/.test(url);
+  } catch { return false; }
+}
+
+/** Compact one-line stats bar (replaces the tall Pill row so the
+ *  board is the hero, like the renders). Same values. */
+function StatBar({ items }: { items: { label: string; value: string | number }[] }) {
+  return (
+    <View style={{
+      flexDirection: 'row', alignSelf: 'stretch', height: 27, borderRadius: 999,
+      backgroundColor: 'rgba(255,255,255,0.72)', borderWidth: 1.4, borderColor: 'rgba(18,181,165,0.45)',
+      borderBottomWidth: 2.5, borderBottomColor: 'rgba(11,124,134,0.4)',
+      alignItems: 'center', overflow: 'hidden',
+      shadowColor: '#0B7C86', shadowOpacity: 0.18, shadowRadius: 5,
+      shadowOffset: { width: 0, height: 2 }, elevation: 3,
+    }}>
+      {items.map((it, i) => (
+        <View key={it.label} style={{
+          flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5,
+          borderLeftWidth: i === 0 ? 0 : 1, borderLeftColor: 'rgba(11,124,134,0.18)',
+        }}>
+          <Text style={{ fontFamily: FONT, fontSize: 10, letterSpacing: 0.6, color: C.muted }}>{it.label}</Text>
+          <Text style={{ fontFamily: FONT, fontSize: 13.5, color: C.cream }}>{it.value}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** Slim pill button with the exact Btn ad behaviour (placement is
+ *  derived from the same label), for one-row compact controls. */
+function SlimBtn({ label, gold, disabled, onPress }: {
+  label: string; gold?: boolean; disabled?: boolean; onPress: () => void;
+}) {
+  const sc = useRef(new Animated.Value(1)).current;
+  return (
+    <Pressable
+      disabled={disabled}
+      accessibilityRole="button" accessibilityLabel={label}
+      onPress={() => {
+        buzz(); onPress();
+        const placement = interstitialPlacementForLabel(label);
+        if (!placement) return;
+        if (placement === 'interstitialPowers') {
+          setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+        } else {
+          void showInterstitialAdAsync(placement);
+        }
+      }}
+      onPressIn={() => Animated.spring(sc, { toValue: 0.94, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
+      onPressOut={() => Animated.spring(sc, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start()}
+      style={{ flex: 1 }}
+    >
+      <Animated.View style={{
+        height: 44, borderRadius: 999, overflow: 'hidden',
+        alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4,
+        backgroundColor: gold ? '#FFC93C' : '#12B5A5',
+        borderWidth: 2.2, borderColor: gold ? '#FFE9A8' : '#7FE8D8',
+        borderBottomWidth: 4, borderBottomColor: gold ? '#B57E06' : '#0B7C86',
+        opacity: disabled ? 0.45 : 1,
+        shadowColor: '#0B7C86', shadowOpacity: 0.3, shadowRadius: 6,
+        shadowOffset: { width: 0, height: 3 }, elevation: 4,
+        transform: [{ scale: sc }],
+      }}>
+        <LinearGradient pointerEvents="none"
+          colors={gold ? ['#FFE9A8', '#FFC93C', '#E8A90C'] : ['#3ED6C8', '#12B5A5', '#0E9C8F']}
+          start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: '8%', right: '8%', top: 3, height: 11,
+          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.5)',
+        }} />
+        <Text numberOfLines={1} style={{
+          fontFamily: FONT, fontSize: 14.5, color: gold ? '#7A5200' : '#FFFFFF',
+          textShadowColor: gold ? 'transparent' : 'rgba(4,40,48,0.35)',
+          textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2,
+        }}>{label}</Text>
+      </Animated.View>
+    </Pressable>
+  );
+}
 
 /* ================================================================== */
 /* 1. BOLT SORT — nuts & bolts colour sort                             */
@@ -102,27 +202,28 @@ const msgText = { fontFamily: FONT, color: C.cream, fontSize: 15, textAlign: 'ce
 const NUT_CAP = 4; // nuts per bolt
 /** Faceted enamel-over-metal palette: deep / body / light / rim per colour. */
 const NUT_COLORS: { deep: string; dark: string; body: string; light: string; edge: string; mark: MarkKind }[] = [
-  { deep: '#8F1D12', dark: '#D63A2A', body: '#FF5A4E', light: '#FF9A8A', edge: '#FFC4B8', mark: 'dot' },
-  { deep: '#8A4A00', dark: '#E07B0C', body: '#FF9F2E', light: '#FFC46B', edge: '#FFDFA8', mark: 'tri' },
-  { deep: '#8A6D00', dark: '#E0B400', body: '#FFD93C', light: '#FFEC8A', edge: '#FFF3B0', mark: 'star' },
-  { deep: '#0B5C33', dark: '#1DA85E', body: '#3DDC84', light: '#8BF0B4', edge: '#BFF7D4', mark: 'square' },
-  { deep: '#065E6E', dark: '#0EA5C4', body: '#22D3EE', light: '#7DEAF7', edge: '#BDF3FB', mark: 'diamond' },
-  { deep: '#1E3A8A', dark: '#335FE0', body: '#4D7CFE', light: '#93B4FF', edge: '#C4D6FF', mark: 'heart' },
-  { deep: '#47168F', dark: '#7A3BE0', body: '#9B5CFF', light: '#C29AFF', edge: '#DEC9FF', mark: 'cross' },
-  { deep: '#8F1450', dark: '#E03A8C', body: '#FF5CAA', light: '#FF9CCB', edge: '#FFCFE4', mark: 'moon' },
-  { deep: '#3F6212', dark: '#65A30D', body: '#A3E635', light: '#D9F99D', edge: '#ECFCCB', mark: 'sparkle' },
+  { deep: '#9E2B1E', dark: '#E04A38', body: '#FF6B57', light: '#FFA08F', edge: '#FFCDBD', mark: 'dot' },
+  { deep: '#076B66', dark: '#0E9C8F', body: '#17C3B2', light: '#6FE8D8', edge: '#B8F5EC', mark: 'tri' },
+  { deep: '#96690A', dark: '#E8A90C', body: '#FFC93C', light: '#FFDF7E', edge: '#FFF0B8', mark: 'star' },
+  { deep: '#5B3FA8', dark: '#8B6FE8', body: '#B79CFF', light: '#D6C6FF', edge: '#EDE5FF', mark: 'square' },
+  { deep: '#A81E63', dark: '#E84A96', body: '#FF7EB6', light: '#FFB3D4', edge: '#FFD9EA', mark: 'diamond' },
+  { deep: '#0B6B45', dark: '#1DBE7E', body: '#3FE0A0', light: '#8FF2C6', edge: '#C9FBE4', mark: 'heart' },
+  { deep: '#9A4A06', dark: '#E87E14', body: '#FF9F2E', light: '#FFC46B', edge: '#FFDFA8', mark: 'cross' },
+  { deep: '#1E4FA8', dark: '#3E7BD9', body: '#5EA8FF', light: '#A8D2FF', edge: '#D6EBFF', mark: 'moon' },
+  { deep: '#4A6B0B', dark: '#84CC16', body: '#A3E635', light: '#D9F99D', edge: '#ECFCCB', mark: 'sparkle' },
   { deep: '#701A75', dark: '#C026D3', body: '#E879F9', light: '#F5D0FE', edge: '#FAE8FF', mark: 'club' },
-  { deep: '#334155', dark: '#64748B', body: '#94A3B8', light: '#CBD5E1', edge: '#E2E8F0', mark: 'spade' },
-  { deep: '#5C3317', dark: '#96502A', body: '#C2703D', light: '#E8A87C', edge: '#F5D3B3', mark: 'x' },
+  { deep: '#3D5A73', dark: '#6E93B5', body: '#9CC4E4', light: '#C9E4F7', edge: '#E6F4FD', mark: 'spade' },
+  { deep: '#7A3B1E', dark: '#B4653A', body: '#DE8A5A', light: '#F2BC96', edge: '#FBE0CC', mark: 'x' },
 ];
 
 /**
- * Level scaling (tier 0..9, +1 tier every 3 levels): 5 colours / 7 bolts
- * at tier 0-1, then 6, 7, 8, 8, 9, 10, 11, up to 12 colours / 14 bolts
- * at tier 9. Bolts are always colours + 2 spares, laid out in two rows
- * (max 7 per row), with nut width derived from the row so 14 bolts fit.
+ * Level scaling (tier 0..9, +1 tier every 3 levels): 4 colours / 6 bolts
+ * at tier 0-1 (the render-15 hero layout: 3 + 3 big stacks), then 5, 6,
+ * 7, 8, 9, 10, 11, up to 12 colours / 14 bolts at tier 9. Bolts are
+ * always colours + 2 spares, laid out in two rows (max 7 per row), with
+ * nut width derived from the row so 14 bolts fit.
  */
-const boltColorsForTier = (tier: number) => Math.min(12, 5 + Math.floor((tier * 7) / 9));
+const boltColorsForTier = (tier: number) => Math.min(12, 4 + Math.floor((tier * 8) / 9));
 
 const topGroup = (peg: number[]): { color: number; count: number } => {
   if (!peg.length) return { color: -1, count: 0 };
@@ -200,50 +301,116 @@ function hasUsefulMove(pegs: number[][]): boolean {
   return false;
 }
 
-/** One slim enamel nut: rounded pill body, thin facet seams, small
- *  threaded centre hole carrying the colour mark. Deliberately much
- *  lighter than the old chunky hex block. */
-function NutPiece({ color, w, h }: { color: number; w: number; h: number }) {
-  const def = NUT_COLORS[color];
-  const bodyH = Math.max(14, h - 5);
-  const hole = clamp(bodyH * 0.58, 11, 20);
+/** Glossy hex-nut sprites (PIL, assets/sprites/newgames): thick
+ *  faceted prism, pale top face with centre hole + rim highlight on
+ *  the stack's top nut, solid top on lower nuts, colour-mark badge
+ *  on the front face. One pair per colour, index-aligned with
+ *  NUT_COLORS. */
+const NUT_SPRITES: [ReturnType<typeof require>, ReturnType<typeof require>][] = [
+  [require('../../assets/sprites/newgames/nut-0.png'), require('../../assets/sprites/newgames/nut-0-solid.png')],
+  [require('../../assets/sprites/newgames/nut-1.png'), require('../../assets/sprites/newgames/nut-1-solid.png')],
+  [require('../../assets/sprites/newgames/nut-2.png'), require('../../assets/sprites/newgames/nut-2-solid.png')],
+  [require('../../assets/sprites/newgames/nut-3.png'), require('../../assets/sprites/newgames/nut-3-solid.png')],
+  [require('../../assets/sprites/newgames/nut-4.png'), require('../../assets/sprites/newgames/nut-4-solid.png')],
+  [require('../../assets/sprites/newgames/nut-5.png'), require('../../assets/sprites/newgames/nut-5-solid.png')],
+  [require('../../assets/sprites/newgames/nut-6.png'), require('../../assets/sprites/newgames/nut-6-solid.png')],
+  [require('../../assets/sprites/newgames/nut-7.png'), require('../../assets/sprites/newgames/nut-7-solid.png')],
+  [require('../../assets/sprites/newgames/nut-8.png'), require('../../assets/sprites/newgames/nut-8-solid.png')],
+  [require('../../assets/sprites/newgames/nut-9.png'), require('../../assets/sprites/newgames/nut-9-solid.png')],
+  [require('../../assets/sprites/newgames/nut-10.png'), require('../../assets/sprites/newgames/nut-10-solid.png')],
+  [require('../../assets/sprites/newgames/nut-11.png'), require('../../assets/sprites/newgames/nut-11-solid.png')],
+];
+const BOLT_SPRITE = require('../../assets/sprites/newgames/bolt.png');
+const WORKSHOP_SPRITE = require('../../assets/sprites/newgames/workshop-shelf.png');
+
+function NutPiece({ color, w, h, top = false }: { color: number; w: number; h: number; top?: boolean }) {
+  const bodyH = Math.max(16, h - 1);
+  // Sprite is drawn a touch wider/taller than the slot so stacked
+  // nuts overlap like render 15's chunky rings (slot geometry, drag
+  // and flight math are unchanged).
   return (
-    <View style={{ width: w, height: bodyH }}>
-      <LinearGradient
-        colors={[def.dark, def.light, def.body, def.body, def.dark]}
-        locations={[0, 0.28, 0.52, 0.8, 1]}
-        start={{ x: 0, y: 0 }} end={{ x: 1, y: 0.4 }}
-        style={{
-          position: 'absolute', left: 0, right: 0, top: 0, bottom: 0,
-          borderRadius: bodyH / 2, overflow: 'hidden',
-          borderWidth: 1.2, borderColor: def.deep,
-          borderTopColor: def.edge, borderBottomColor: def.deep,
-        }}
-      >
-        <View style={{ position: 'absolute', left: '22%', top: 0, bottom: 0, width: 1.2, backgroundColor: 'rgba(0,0,0,0.16)' }} />
-        <View style={{ position: 'absolute', right: '22%', top: 0, bottom: 0, width: 1.2, backgroundColor: 'rgba(0,0,0,0.18)' }} />
-        <View style={{
-          position: 'absolute', left: '12%', top: 1.5, width: '36%', height: '32%',
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-6deg' }],
-        }} />
-        <LinearGradient
-          colors={['rgba(0,0,0,0)', 'rgba(0,0,0,0.26)']}
-          style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '45%' }}
-        />
-      </LinearGradient>
-      <View style={{
-        position: 'absolute', left: w / 2 - hole / 2, top: bodyH / 2 - hole / 2,
-        width: hole, height: hole, borderRadius: 999,
-        backgroundColor: def.deep, borderWidth: 1.2, borderColor: 'rgba(0,0,0,0.4)',
-        alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+    <Image
+      source={NUT_SPRITES[color % NUT_SPRITES.length][top ? 0 : 1]}
+      resizeMode="stretch"
+      style={{ width: w * 1.02, height: bodyH * 1.18, marginTop: -bodyH * 0.09 }}
+    />
+  );
+}
+
+/** Render-15 bottom pill: white Hint/Undo, teal Next. Ad behaviour is
+ *  identical to the shared Btn — the placement is derived from the
+ *  same action label the old buttons carried (adLabel), buzz included. */
+function BoltPill({ label, adLabel, icon, tone, disabled, onPress }: {
+  label: string; adLabel: string; icon: 'hint' | 'undo' | 'next' | 'restart';
+  tone: 'white' | 'teal'; disabled?: boolean; onPress: () => void;
+}) {
+  const s = useRef(new Animated.Value(1)).current;
+  const teal = tone === 'teal';
+  return (
+    <Pressable
+      disabled={disabled}
+      accessibilityRole="button" accessibilityLabel={label}
+      onPress={() => {
+        buzz(); onPress();
+        const placement = interstitialPlacementForLabel(adLabel);
+        if (!placement) return;
+        if (placement === 'interstitialPowers') {
+          setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+        } else {
+          void showInterstitialAdAsync(placement);
+        }
+      }}
+      onPressIn={() => Animated.spring(s, { toValue: 0.94, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
+      onPressOut={() => Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 30, bounciness: 10 }).start()}
+      style={{ flex: 1 }}
+    >
+      <Animated.View style={{
+        height: 52, borderRadius: 999, overflow: 'hidden',
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7,
+        backgroundColor: teal ? '#12B5A5' : '#FFFFFF',
+        borderWidth: 2.5, borderColor: teal ? '#7FE8D8' : '#12B5A5',
+        borderBottomWidth: 4.5, borderBottomColor: teal ? '#0B7C86' : '#0E9C8F',
+        opacity: disabled ? 0.45 : 1,
+        shadowColor: '#0B7C86', shadowOpacity: 0.3, shadowRadius: 7,
+        shadowOffset: { width: 0, height: 4 }, elevation: 5,
+        transform: [{ scale: s }],
       }}>
-        <View style={{
-          position: 'absolute', left: '10%', top: '5%', width: '48%', height: '32%',
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.35)',
+        <LinearGradient pointerEvents="none"
+          colors={teal ? ['#3ED6C8', '#12B5A5', '#0E9C8F'] : ['#FFFFFF', '#FFF9EC', '#FFEFD2']}
+          start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: '8%', right: '8%', top: 3, height: 13,
+          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)',
         }} />
-        <Mark kind={def.mark} size={Math.max(6, hole * 0.54)} color="#FFF9E6" bg={def.deep} />
-      </View>
-    </View>
+        {icon === 'hint' && (
+          <View pointerEvents="none" style={{ width: 22, height: 26, alignItems: 'center' }}>
+            <View style={{
+              width: 20, height: 20, borderRadius: 999, backgroundColor: '#FFD93C',
+              borderWidth: 1.6, borderColor: '#D99A06', overflow: 'hidden',
+            }}>
+              <View style={{ position: 'absolute', left: 3, top: 2, width: 7, height: 5, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.9)' }} />
+            </View>
+            <View style={{ width: 9, height: 5, borderRadius: 2, backgroundColor: '#0E9C8F', marginTop: -2 }} />
+          </View>
+        )}
+        {icon === 'undo' && <RotateMark dir="left" size={21} color="#0E9C8F" />}
+        {icon === 'restart' && <RotateMark dir="right" size={15} color="#0E9C8F" />}
+        <Text style={{
+          fontFamily: FONT, fontSize: 17, color: teal ? '#FFFFFF' : '#0B7C86',
+          textShadowColor: teal ? 'rgba(4,40,48,0.35)' : 'transparent',
+          textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2,
+        }}>{label}</Text>
+        {icon === 'next' && (
+          <View pointerEvents="none" style={{
+            width: 26, height: 26, borderRadius: 999, borderWidth: 2.2, borderColor: '#FFFFFF',
+            alignItems: 'center', justifyContent: 'center',
+          }}>
+            <TriMark dir="right" size={12} color="#FFFFFF" />
+          </View>
+        )}
+      </Animated.View>
+    </Pressable>
   );
 }
 
@@ -256,16 +423,22 @@ type BoltFlight = {
 };
 
 export function BoltSortGame() {
+  const [PROOF] = useState(isProofSeed);
   const { tier, award, advance } = useLevel('boltsort');
   const { noteSolve, celebrate, splash } = useMotivation();
-  const avail = useAvail(366);
+  const avail = useAvail(132); // shell header only: stats/msg/restart are quiet overlays, board claims the height
 
-  const [puzzleTier, setPuzzleTier] = useState(tier);
+  const [puzzleTier, setPuzzleTier] = useState(PROOF ? 3 : tier);
   const colors = boltColorsForTier(puzzleTier);
-  const [initial, setInitial] = useState<number[][]>(() => genBoltPuzzle(boltColorsForTier(tier)));
+  // Proof seed: render-15 layout (red/teal/yellow over purple/pink/
+  // green), real mid-sort state — the teal nut sits lifted on the red
+  // stack, one drop from completing both.
+  const [initial, setInitial] = useState<number[][]>(() => (PROOF
+    ? [[0, 0, 0, 1], [1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3], [4, 4, 4, 4], [5, 5, 5, 5]]
+    : genBoltPuzzle(boltColorsForTier(tier))));
   const [pegs, setPegs] = useState<number[][]>(initial);
-  const [sel, setSel] = useState<number | null>(null);
-  const [moves, setMoves] = useState(0);
+  const [sel, setSel] = useState<number | null>(PROOF ? 0 : null);
+  const [moves, setMoves] = useState(PROOF ? 11 : 0);
   const [history, setHistory] = useState<number[][][]>([]);
   const [won, setWon] = useState(false);
   const [msg, setMsg] = useState('Tap or drag a bolt’s top nuts onto a matching colour.');
@@ -325,7 +498,7 @@ export function BoltSortGame() {
   // Level may load async after mount: if the player hasn't touched the
   // board yet and the real tier differs, deal a correctly-sized puzzle.
   useEffect(() => {
-    if (tier !== puzzleTier && moves === 0 && history.length === 0 && !won) newPuzzle(tier);
+    if (!PROOF && tier !== puzzleTier && moves === 0 && history.length === 0 && !won) newPuzzle(tier);
   }, [tier, puzzleTier, moves, history.length, won, newPuzzle]);
 
   useEffect(() => () => {
@@ -348,12 +521,12 @@ export function BoltSortGame() {
   /** Solved -> Next Level: advance the persistent level, then deal a
    *  fresh puzzle at the new level's tier (more colours over time). */
   const nextLevel = useCallback(async () => {
-    if (advancingRef.current || flightRef.current) return;
+    if (PROOF || advancingRef.current || flightRef.current) return; // proof: never advance saved level
     advancingRef.current = true;
     playGameSound('boltsort', 'flip');
     const level = await advance();
     newPuzzle(Math.min(9, Math.floor((level - 1) / 3)));
-  }, [advance, newPuzzle]);
+  }, [advance, newPuzzle, PROOF]);
 
   const restart = () => {
     if (flightRef.current) return;
@@ -375,27 +548,43 @@ export function BoltSortGame() {
   };
 
   /* ---- geometry (shared by rendering, flight and drag) ---- */
-  const perRow = Math.ceil(pegs.length / 2);
+  // 6 bolts = the render-15 hero layout (3 + 3); denser boards split evenly.
+  const perRow = pegs.length <= 6 ? 3 : Math.ceil(pegs.length / 2);
   const rows = [pegs.slice(0, perRow), pegs.slice(perRow)];
-  const rowGap = perRow >= 6 ? 6 : 9;
-  const nutW = clamp(Math.floor((avail.w - 16 - (perRow - 1) * rowGap) / perRow) - 8, 24, perRow <= 3 ? 72 : 58);
-  const nutH = clamp(Math.min(Math.floor((avail.h - 118) / (2 * NUT_CAP)), Math.floor(nutW * 0.6)), 20, 33);
+  const rowGap = perRow >= 6 ? 5 : perRow === 3 ? 14 : 8;
+  // Render 15, no framed grid: the board bleeds edge-to-edge, a
+  // workshop scenery band sits above the top row, each row stands on
+  // its own shelf plank, and the screw tips stand tall (~1 nut) proud
+  // of a full stack. Stats/msg/restart are quiet overlays in the
+  // scenery band, so the height they used to take goes to bigger nuts.
+  // On 393x852: ~100x54 nuts, 58pt exposed screw, 72pt scenery band.
+  const boardW = avail.width; // full-bleed, no frame
+  const topBand = perRow <= 3 ? clamp(Math.round(avail.height * 0.085), 44, 76) : 30;
+  const shelfGap = perRow <= 3 ? 26 : 16; // plank + air between rows
+  const headroom = perRow <= 3 ? 58 : 34; // tall exposed screw + lift-off
+  const widthCap = clamp(Math.floor((Math.min(boardW, 500) - 12 - (perRow - 1) * rowGap) / perRow) - 10, 26, perRow <= 3 ? 104 : perRow <= 4 ? 86 : 62);
+  // Height budget: board (band + 2 bays + shelf gap + bench lip) plus
+  // the 52pt pill row must fit avail.h (screen minus shell header).
+  const nutHFit = clamp(Math.floor((avail.h - 58 - topBand - shelfGap - 14 - 2 * headroom) / (2 * NUT_CAP)), 20, 62);
+  const nutW = clamp(Math.min(widthCap, Math.floor(nutHFit / 0.54)), 26, 104);
+  const nutH = clamp(Math.min(nutHFit, Math.floor(nutW * 0.62)), 20, 62);
   const bayW = nutW + 8;
-  const bayH = nutH * NUT_CAP + 30; // headroom for the lift-off
-  const rowH = bayH + 4 + 18;
+  const bayH = nutH * NUT_CAP + headroom;
+  const boardH = topBand + bayH * 2 + shelfGap + 14;
   const pegCenter = useCallback((idx: number, posFromBottom: number) => {
     const row = Math.floor(idx / perRow);
     const col = idx % perRow;
     const rowCount = row === 0 ? perRow : pegsRef.current.length - perRow;
     const rowW = rowCount * bayW + (rowCount - 1) * rowGap;
     // Coordinates are relative to the inner board view (inside the
-    // gradient's 8px padding), where the flight/drag overlays live.
-    const startX = (avail.w - 16 - rowW) / 2;
+    // gradient's 6px side padding, below the scenery band), where the
+    // flight/drag overlays live.
+    const startX = (boardW - 12 - rowW) / 2;
     return {
       x: startX + col * (bayW + rowGap) + bayW / 2,
-      y: row * (rowH + 8) + bayH - 8 - nutH * (posFromBottom + 0.5),
+      y: topBand + row * (bayH + shelfGap) + bayH - 10 - nutH * (posFromBottom + 0.5),
     };
-  }, [perRow, bayW, rowGap, avail.w, rowH, bayH, nutH]);
+  }, [perRow, bayW, rowGap, boardW, topBand, shelfGap, bayH, nutH]);
 
   const commitMove = useCallback((f: BoltFlight) => {
     const cur = pegsRef.current;
@@ -416,7 +605,7 @@ export function BoltSortGame() {
       if (!winAwarded.current) {
         winAwarded.current = true;
         const par = colors * 8;
-        award(20 + colors * 6 + clamp(par - newMoves, 0, 20));
+        if (!PROOF) award(20 + colors * 6 + clamp(par - newMoves, 0, 20));
       }
       setMsg(`Sorted in ${newMoves} moves! Next Level for a harder board.`);
     } else if (isCompletePeg(next[f.to])) {
@@ -426,7 +615,7 @@ export function BoltSortGame() {
       const def = NUT_COLORS[f.color];
       const c = pegCenter(f.to, NUT_CAP - 1);
       const bp = boardPageRef.current;
-      const bx = bp.x ? bp.x + c.x : (avail.width - avail.w) / 2 + 8 + c.x;
+      const bx = bp.x ? bp.x + c.x : 6 + c.x;
       const by = bp.y ? bp.y + c.y : avail.height * 0.42;
       burst('sparkle', {
         x: clamp(bx / avail.width, 0.05, 0.95), y: clamp(by / avail.height, 0.05, 0.95),
@@ -434,13 +623,13 @@ export function BoltSortGame() {
       });
       playGameSound('boltsort', 'success');
       noteSolve();
-      if (!awardedColors.current.has(f.color)) { awardedColors.current.add(f.color); award(4); }
+      if (!awardedColors.current.has(f.color)) { awardedColors.current.add(f.color); if (!PROOF) award(4); }
       setMsg('One bolt finished! Keep going.');
     } else {
       playGameSound('boltsort', 'drop');
       setMsg(hasUsefulMove(next) ? '' : 'No useful moves left — Undo or Restart!');
     }
-  }, [award, celebrate, colors, noteSolve, pegCenter, avail.width, avail.height, avail.w]);
+  }, [award, celebrate, colors, noteSolve, pegCenter, avail.width, avail.height, avail.w, PROOF]);
 
   /** Validate, then fly the top group along one continuous eased arc
    *  to the destination (native-driver progress; the board state only
@@ -516,6 +705,39 @@ export function BoltSortGame() {
       setDragFrom(null);
     }
   }, []);
+
+  /** Hint: lift the source bolt of a useful move and name the target. */
+  const hint = () => {
+    if (won || flightRef.current) return;
+    cancelDragReturn();
+    const cur = pegsRef.current;
+    // Prefer stacking onto a matching colour; else uncover to a spare.
+    let best: { from: number; to: number } | null = null;
+    for (let from = 0; from < cur.length && !best; from++) {
+      const g = topGroup(cur[from]);
+      if (!g.count || isCompletePeg(cur[from])) continue;
+      for (let to = 0; to < cur.length; to++) {
+        if (to === from || cur[to].length >= NUT_CAP) continue;
+        if (cur[to].length && cur[to][cur[to].length - 1] === g.color) { best = { from, to }; break; }
+      }
+    }
+    if (!best) {
+      for (let from = 0; from < cur.length && !best; from++) {
+        const g = topGroup(cur[from]);
+        if (!g.count || isCompletePeg(cur[from]) || cur[from].length === g.count) continue;
+        const to = cur.findIndex((peg, j) => j !== from && peg.length === 0);
+        if (to >= 0) best = { from, to };
+      }
+    }
+    if (!best) {
+      playGameSound('boltsort', 'error');
+      setMsg(hasUsefulMove(cur) ? 'No hint right now — try a spare bolt.' : 'No useful moves left — Undo or Restart!');
+      return;
+    }
+    setSel(best.from);
+    playGameSound('boltsort', 'tap');
+    setMsg(`Hint: move bolt ${best.from + 1} onto bolt ${best.to + 1}.`);
+  };
 
   const tapPeg = (i: number) => {
     if (won || flightRef.current) return;
@@ -649,7 +871,8 @@ export function BoltSortGame() {
     const liftAnim = liftAnims[idx] ?? liftAnims[0];
     const hiddenTop = Math.max(flyingFrom, draggingFrom);
     const slots = Array.from({ length: NUT_CAP }, (_, s) => peg[NUT_CAP - 1 - s]);
-    const rodH = nutH * NUT_CAP + 16;
+    const rodH = bayH - 14; // tall screw: tip stands ~1 nut proud of a full stack (render 15)
+    const rodW = clamp(nutW * 0.34, 13, 34);
     return (
       <View
         key={idx}
@@ -660,55 +883,60 @@ export function BoltSortGame() {
       >
         <View style={{
           width: bayW, height: bayH, alignItems: 'center', justifyContent: 'flex-end',
-          borderRadius: 19, paddingBottom: 8,
-          backgroundColor: complete
-            ? 'rgba(255,201,60,0.13)'
-            : selected ? 'rgba(255,224,130,0.14)' : 'rgba(255,255,255,0.035)',
-          borderWidth: 1.5,
-          borderColor: complete ? 'rgba(255,201,60,0.8)' : selected ? '#FFE082' : 'rgba(255,255,255,0.09)',
-          shadowColor: selected || complete ? C.gold : '#000',
-          shadowOpacity: selected ? 0.55 : complete ? 0.4 : 0,
-          shadowRadius: selected ? 10 : 6,
-          shadowOffset: { width: 0, height: 0 }, elevation: selected ? 6 : 0,
+          paddingBottom: 10,
         }}>
+          {(selected || complete) && (
+            <View pointerEvents="none" style={{
+              position: 'absolute', left: -2, right: -2, top: 14, bottom: 0, borderRadius: 999,
+              backgroundColor: complete ? 'rgba(255,201,60,0.20)' : 'rgba(255,224,130,0.34)',
+              borderWidth: 1.6, borderColor: complete ? 'rgba(232,169,12,0.65)' : 'rgba(255,176,32,0.8)',
+            }} />
+          )}
           <AnimatedLinearGradient
             pointerEvents="none"
-            colors={['rgba(255,224,130,0.4)', 'rgba(255,201,60,0.05)']}
+            colors={['rgba(255,201,60,0.45)', 'rgba(255,201,60,0.06)']}
             style={{
               position: 'absolute', left: bayW * 0.2, right: bayW * 0.2,
               top: 0, bottom: 0, borderRadius: 16, opacity: liftAnim,
             }}
           />
-          {/* slim threaded rod */}
-          <View pointerEvents="none" style={{
-            position: 'absolute', bottom: 6, left: (bayW - 6) / 2, width: 6, height: rodH, zIndex: 1,
-          }}>
-            <LinearGradient
-              colors={['#47626B', '#C9DEE4', '#F4FBFC', '#8FB3BC', '#3D565F']}
-              locations={[0, 0.32, 0.5, 0.74, 1]}
-              start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
-              style={{ position: 'absolute', left: 0, right: 0, top: 3, bottom: 0, borderRadius: 3 }}
-            />
-            {Array.from({ length: Math.floor(rodH / 8) }, (_, t) => (
-              <View key={t} style={{
-                position: 'absolute', left: -1, top: 6 + t * 8, width: 8, height: 1.6, borderRadius: 1,
-                backgroundColor: 'rgba(38,66,74,0.5)', transform: [{ rotate: '-18deg' }],
-              }} />
-            ))}
-            <View style={{
-              position: 'absolute', top: 0, left: 0.5, width: 5, height: 5, borderRadius: 999,
-              backgroundColor: '#EAF4F6', borderWidth: 1, borderColor: '#7FA3AD',
-            }} />
-          </View>
-          <LinearGradient
-            pointerEvents="none"
-            colors={['#E8F4F6', '#8FB3BC', '#4E6A72']}
-            start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }}
+          {/* BIG threaded bolt sprite: pointed tip, glossy thread */}
+          <Image
+            source={BOLT_SPRITE}
+            resizeMode="stretch"
             style={{
-              position: 'absolute', bottom: 3, left: bayW / 2 - nutW * 0.27, width: nutW * 0.54, height: 7,
-              borderRadius: 999, borderWidth: 1, borderColor: 'rgba(6,50,58,0.45)', zIndex: 1,
+              position: 'absolute', bottom: 8, left: (bayW - rodW) / 2,
+              width: rodW, height: rodH, zIndex: 1,
             }}
           />
+          {/* gold disc base + ground shadow */}
+          <View pointerEvents="none" style={{
+            position: 'absolute', bottom: -1, left: bayW / 2 - nutW * 0.57, width: nutW * 1.14, height: 15,
+            borderRadius: 999, backgroundColor: 'rgba(90,55,20,0.30)', zIndex: 0,
+          }} />
+          <LinearGradient
+            pointerEvents="none"
+            colors={['#FFF0B8', '#FFC93C', '#D99A06', '#A87408']}
+            locations={[0, 0.35, 0.75, 1]}
+            start={{ x: 0, y: 0 }} end={{ x: 0.25, y: 1 }}
+            style={{
+              position: 'absolute', bottom: 2, left: bayW / 2 - nutW * 0.57, width: nutW * 1.14, height: 22,
+              borderRadius: 999, borderWidth: 1.4, borderColor: 'rgba(150,105,10,0.75)',
+              borderTopColor: '#FFF6CF', borderBottomWidth: 3.5, borderBottomColor: '#8A5F06',
+              zIndex: 1, alignItems: 'center', justifyContent: 'flex-end', overflow: 'hidden',
+            }}
+          >
+            <View pointerEvents="none" style={{
+              position: 'absolute', left: '7%', right: '7%', top: 1.5, height: 6,
+              borderRadius: 999, backgroundColor: 'rgba(255,252,230,0.85)',
+            }} />
+            <Text numberOfLines={1} style={{
+              fontFamily: FONT, fontSize: 8.5, lineHeight: 10, letterSpacing: 0.5,
+              color: complete ? '#7A5200' : 'rgba(122,82,0,0.75)',
+            }}>
+              {complete ? 'DONE' : peg.length === 0 ? 'SPARE' : `${peg.length}/${NUT_CAP}`}
+            </Text>
+          </LinearGradient>
           {slots.map((color, s) => {
             const posFromBottom = NUT_CAP - 1 - s;
             if (color === undefined || posFromBottom >= peg.length - hiddenTop) {
@@ -717,10 +945,9 @@ export function BoltSortGame() {
                 <View key={s} style={{ height: nutH, width: nutW, alignItems: 'center', justifyContent: 'center', zIndex: 2 }}>
                   {isNext && (
                     <View style={{
-                      width: nutW * 0.8, height: nutH - 8, borderRadius: 999,
-                      borderWidth: 1.4, borderStyle: 'dashed',
-                      borderColor: 'rgba(255,255,255,0.32)',
-                      backgroundColor: 'rgba(255,255,255,0.04)',
+                      width: nutW * 0.66, height: nutH * 0.52, borderRadius: 999,
+                      borderWidth: 1.5, borderStyle: 'dashed', borderColor: 'rgba(11,124,134,0.4)',
+                      backgroundColor: 'rgba(214,244,228,0.3)',
                     }} />
                   )}
                 </View>
@@ -738,13 +965,13 @@ export function BoltSortGame() {
                   { translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [0, -(15 + liftIndex * 2)] }) },
                   { scale: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.07] }) },
                 ] : [{ translateY: 0 }, { scale: 1 }],
-                shadowColor: inTopGroup && selected ? C.gold : '#000',
+                shadowColor: inTopGroup && selected ? C.gold : '#7A5A2E',
                 shadowOpacity: inTopGroup && selected ? 0.65 : 0.35,
                 shadowRadius: inTopGroup && selected ? 10 : 3,
                 shadowOffset: { width: 0, height: inTopGroup && selected ? 7 : 2 },
                 elevation: inTopGroup && selected ? 8 : 3,
               }}>
-                <NutPiece color={color} w={nutW} h={nutH} />
+                <NutPiece color={color} w={nutW} h={nutH} top={posFromBottom === peg.length - hiddenTop - 1} />
                 {complete && s === 0 && <Sparkle size={14} style={{ position: 'absolute', right: -3, top: -7 }} />}
                 {inTopGroup && liftIndex === g.count - 1 && (
                   <Animated.View pointerEvents="none" style={{ position: 'absolute', right: -2, top: -6, opacity: liftAnim }}>
@@ -754,6 +981,20 @@ export function BoltSortGame() {
               </Animated.View>
             );
           })}
+          {/* bolt tip emerging through the top nut's hole (the rod
+              itself sits behind the stack); hidden while the top
+              group is lifted/dragging/flying, when the hole is empty */}
+          {peg.length > 0 && !selected && dragFrom !== idx && !(flight && flight.from === idx) && (
+            <View pointerEvents="none" style={{
+              position: 'absolute', zIndex: 3, overflow: 'hidden',
+              left: (bayW - rodW) / 2, width: rodW,
+              bottom: 10 + nutH * (peg.length - 0.5),
+              height: Math.max(0, bayH - 10 - nutH * (peg.length - 0.5)),
+            }}>
+              <Image source={BOLT_SPRITE} resizeMode="stretch"
+                style={{ width: rodW, height: rodH }} />
+            </View>
+          )}
           <Animated.View pointerEvents="none" style={{
             position: 'absolute', top: 2, zIndex: 5,
             opacity: dragFrom === idx ? 0 : liftAnim,
@@ -761,20 +1002,6 @@ export function BoltSortGame() {
           }}>
             <TriMark dir="down" size={13} color={C.gold} />
           </Animated.View>
-        </View>
-        {/* slim base label */}
-        <View style={{
-          marginTop: 4, width: nutW + 2, height: 18, borderRadius: 999,
-          alignItems: 'center', justifyContent: 'center',
-          backgroundColor: complete ? C.gold : 'rgba(255,255,255,0.08)',
-          borderWidth: 1, borderColor: complete ? '#FFF3B0' : 'rgba(255,255,255,0.14)',
-        }}>
-          <Text numberOfLines={1} style={{
-            fontFamily: FONT, fontSize: nutW < 36 ? 8.5 : 10, letterSpacing: nutW < 40 ? 0 : 0.6,
-            color: complete ? C.ink : C.muted,
-          }}>
-            {complete ? 'DONE' : peg.length === 0 ? 'SPARE' : `${peg.length}/${NUT_CAP}`}
-          </Text>
         </View>
       </View>
     );
@@ -839,7 +1066,7 @@ export function BoltSortGame() {
           <Animated.View pointerEvents="none" style={{
             position: 'absolute', left: 0, top: 0,
             width: nutW * 0.72, height: 8, borderRadius: 999, zIndex: 18,
-            backgroundColor: '#000', opacity: interp(shOp),
+            backgroundColor: '#3D6B5E', opacity: interp(shOp),
             transform: [
               { translateX: interp(shXs) }, { translateY: interp(shYs) },
               { scaleX: interp(shScale) },
@@ -853,10 +1080,10 @@ export function BoltSortGame() {
               { rotate: flightAnim.interpolate({ inputRange: input, outputRange: rots }) },
               { scaleX: interp(sxs) }, { scaleY: interp(sys) },
             ],
-            shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 9,
+            shadowColor: '#7A5A2E', shadowOpacity: 0.38, shadowRadius: 9,
             shadowOffset: { width: 0, height: 9 }, elevation: 10,
           }}>
-            <NutPiece color={flight.color} w={nutW} h={nutH} />
+            <NutPiece color={flight.color} w={nutW} h={nutH} top />
           </Animated.View>
         </React.Fragment>
       );
@@ -884,40 +1111,88 @@ export function BoltSortGame() {
           { rotate: dragTilt.interpolate({ inputRange: [-16, 16], outputRange: ['-16deg', '16deg'] }) },
           { scale: dragScale },
         ],
-        shadowColor: '#000', shadowOpacity: 0.55, shadowRadius: 10,
+        shadowColor: '#7A5A2E', shadowOpacity: 0.4, shadowRadius: 10,
         shadowOffset: { width: 0, height: 12 }, elevation: 12,
       }}>
-        <NutPiece color={g.color} w={nutW} h={nutH} />
+        <NutPiece color={g.color} w={nutW} h={nutH} top />
       </Animated.View>
     ));
   };
 
   return (
     <View style={wrap}>
-      <LevelBar gameId="boltsort" />
-      <Row>
-        <Pill label="MOVES" value={moves} />
-        <Pill label="SORTED" value={`${sortedCount}/${colors}`} />
-        <Pill label="COLOURS" value={colors} />
-      </Row>
+      {/* No frame, no stats row (render 15): full-bleed workshop —
+          pegboard/shelves scenery above, each row of tall pegs
+          standing on its own shelf plank, bench below. Stats, the
+          message and Restart are quiet overlays in the scenery band. */}
       <LinearGradient
-        colors={['#0E5A6B', '#083C49', '#052A33']}
-        start={{ x: 0, y: 0 }} end={{ x: 0.85, y: 1 }}
-        style={{
-          width: avail.w, borderWidth: 1.5, borderColor: 'rgba(255,224,130,0.4)',
-          borderTopColor: 'rgba(255,243,176,0.65)', borderBottomColor: 'rgba(0,0,0,0.5)',
-          borderRadius: 26, padding: 8, overflow: 'hidden',
-          shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 12,
-          shadowOffset: { width: 0, height: 6 }, elevation: 8,
-        }}
+        colors={['rgba(158,228,198,0.98)', 'rgba(196,242,220,0.96)', 'rgba(255,243,220,0.98)', 'rgba(255,231,190,0.99)']}
+        locations={[0, 0.4, 0.7, 1]}
+        start={{ x: 0, y: 0 }} end={{ x: 0.3, y: 1 }}
+        style={{ width: boardW, paddingHorizontal: 6, overflow: 'hidden' }}
       >
+        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}>
+          {/* workshop scenery sprite: pegboard, wrenches, plant
+              shelves, boxes, blueprint — tall, behind/above the top
+              row so the room reads with depth, not a flat grid */}
+          <Image
+            source={WORKSHOP_SPRITE}
+            resizeMode="stretch"
+            style={{
+              position: 'absolute', left: 0, right: 0, top: 0,
+              width: boardW, height: Math.min(boardH * 0.6, 440), opacity: 0.97,
+            }}
+          />
+          {/* window light falling across the bench */}
+          <LinearGradient
+            colors={['rgba(255,255,255,0.35)', 'rgba(255,255,255,0)', 'rgba(146,110,64,0.10)']}
+            locations={[0, 0.45, 1]}
+            start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }}
+            style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}
+          />
+          {/* shelf planks under each row: thick wood front face,
+              lit top edge, grain lines, brackets, drop shadow */}
+          {[topBand + bayH - 5, topBand + bayH * 2 + shelfGap - 5].map((top, i) => (
+            <View key={'plank' + i} style={{ position: 'absolute', left: -6, right: -6, top }}>
+              <LinearGradient
+                colors={['#F6D29A', '#E3AC62', '#B97E3C', '#96652A']}
+                locations={[0, 0.28, 0.72, 1]}
+                start={{ x: 0, y: 0 }} end={{ x: 0.15, y: 1 }}
+                style={{
+                  height: 17,
+                  borderTopWidth: 2, borderTopColor: 'rgba(255,248,225,0.95)',
+                  borderBottomWidth: 3, borderBottomColor: 'rgba(102,68,24,0.65)',
+                  shadowColor: '#7A5A2E', shadowOpacity: 0.4, shadowRadius: 6,
+                  shadowOffset: { width: 0, height: 5 }, elevation: 6,
+                  overflow: 'hidden',
+                }}
+              >
+                {[5, 10].map((gy) => (
+                  <View key={gy} style={{
+                    position: 'absolute', left: 0, right: 0, top: gy, height: 1.2,
+                    backgroundColor: 'rgba(122,82,30,0.28)',
+                  }} />
+                ))}
+                <View style={{
+                  position: 'absolute', left: '6%', right: '6%', top: 1, height: 4,
+                  borderRadius: 999, backgroundColor: 'rgba(255,252,235,0.75)',
+                }} />
+              </LinearGradient>
+              {i === 0 && (['10%', '47%', '84%'] as const).map((left) => (
+                <View key={left} style={{
+                  position: 'absolute', left, top: 17, width: 10, height: 9,
+                  backgroundColor: 'rgba(122,82,30,0.55)', borderBottomLeftRadius: 3, borderBottomRightRadius: 3,
+                }} />
+              ))}
+            </View>
+          ))}
+        </View>
         <View
           ref={boardRef} collapsable={false}
           onLayout={() => boardRef.current?.measureInWindow((x, y) => { boardPageRef.current = { x, y }; })}
+          style={{ height: boardH }}
         >
-          <BoardTexture radius={18} />
-          <Sheen opacity={0.1} />
-          <View style={{ gap: 8 }}>
+          <View style={{ paddingTop: topBand, gap: shelfGap }}>
             {rows.map((row, r) => (
               <View key={r} style={{ flexDirection: 'row', justifyContent: 'center', gap: rowGap }}>
                 {row.map((peg, j) => renderPeg(peg, r * perRow + j))}
@@ -926,25 +1201,61 @@ export function BoltSortGame() {
           </View>
           {renderFlight()}
           {renderDrag()}
-          <GlassShine radius={18} />
+        </View>
+        {/* quiet overlays in the scenery band (were the stats row,
+            message slot and Restart link below the board) */}
+        <Pressable
+          accessibilityRole="button" accessibilityLabel="Restart"
+          onPress={() => {
+            buzz(); restart();
+            const placement = interstitialPlacementForLabel('Restart');
+            if (placement) void showInterstitialAdAsync(placement);
+          }}
+          hitSlop={6}
+          style={{
+            position: 'absolute', top: 8, left: 12, zIndex: 30,
+            paddingVertical: 4, paddingHorizontal: 11, borderRadius: 999,
+            backgroundColor: 'rgba(255,255,255,0.82)',
+            borderWidth: 1.2, borderColor: 'rgba(18,165,150,0.4)',
+          }}
+        >
+          <Text style={{ fontFamily: FONT, fontSize: 11.5, color: '#0B7C86' }}>Restart</Text>
+        </Pressable>
+        <View pointerEvents="none" style={{
+          position: 'absolute', top: 8, right: 12, zIndex: 30,
+          paddingVertical: 4, paddingHorizontal: 11, borderRadius: 999,
+          backgroundColor: 'rgba(255,255,255,0.82)',
+          borderWidth: 1.2, borderColor: 'rgba(18,165,150,0.4)',
+        }}>
+          <Text style={{ fontFamily: FONT, fontSize: 11.5, color: '#0B4A57' }}>
+            {`Moves ${moves} · Sorted ${sortedCount}/${colors}`}
+          </Text>
+        </View>
+        <View pointerEvents="none" style={{
+          position: 'absolute', top: 40, left: 16, right: 16, zIndex: 30, alignItems: 'center',
+        }}>
+          {won ? <Banner text={`Sorted in ${moves} moves!`} /> : msg ? (
+            <View style={{
+              paddingVertical: 4, paddingHorizontal: 13, borderRadius: 999,
+              backgroundColor: 'rgba(255,251,240,0.88)',
+              borderWidth: 1.2, borderColor: 'rgba(217,154,6,0.4)',
+            }}>
+              <Text numberOfLines={2} style={{ fontFamily: FONT, fontSize: 12.5, color: C.cream, textAlign: 'center' }}>{msg}</Text>
+            </View>
+          ) : null}
         </View>
       </LinearGradient>
-      <View style={msgSlot}>
-        {won ? <Banner text={`Sorted in ${moves} moves!`} /> : msg ? <Text style={msgText}>{msg}</Text> : null}
+      {/* render-15 bottom pills */}
+      <View style={{ flexDirection: 'row', gap: 8, alignSelf: 'stretch', paddingHorizontal: 2 }}>
+        <BoltPill label="Hint" adLabel="Hint" icon="hint" tone="white" onPress={hint} />
+        <BoltPill label="Undo" adLabel="Undo" icon="undo" tone="white" disabled={!history.length} onPress={undo} />
+        <BoltPill
+          label={won ? 'Next Level' : 'Next'}
+          adLabel={won ? 'Next Level' : 'New puzzle'}
+          icon="next" tone="teal"
+          onPress={won ? nextLevel : () => newPuzzle(tier)}
+        />
       </View>
-      <Row>
-        <Btn small label="Undo" onPress={undo} disabled={!history.length} />
-        <Btn small label="Restart" onPress={restart} />
-        {won ? (
-          <>
-            <Btn small label="New" onPress={() => newPuzzle(tier)} />
-            <Btn small gold label="Next Level" onPress={nextLevel} />
-          </>
-        ) : (
-          <Btn small gold label="New puzzle" onPress={() => newPuzzle(tier)} />
-        )}
-      </Row>
-      <Text style={hintText}>{'Top nuts lift together — tap a destination or drag them there.'}</Text>
       {splash}
     </View>
   );
@@ -954,18 +1265,20 @@ export function BoltSortGame() {
 /* 2. PET QUEENS — one pet per row / column / colour, never touching   */
 /* ================================================================== */
 
-/** Jewel-pastel region palettes: [light, base, deep] for gradient cells. */
+/** Pastel region palettes (render 16): [light, base, deep] — all three
+ * stops stay soft lavender/peach/pink/mint/sky/yellow so no cell reads
+ * as a saturated orange/pink block; the gradient only adds gloss. */
 const REGION_COLORS: [string, string, string][] = [
-  ['#FFD3E0', '#FF9FBC', '#E56B93'],
-  ['#FFE3B8', '#FFBE78', '#E08F3E'],
-  ['#FFF3B0', '#FFE066', '#D9AE1F'],
-  ['#C9F5D8', '#8FE3AC', '#3FAE6A'],
-  ['#BFF2E8', '#6FDCC9', '#25A58E'],
-  ['#C4E2FF', '#82BFFF', '#3E7BD9'],
-  ['#E2D6FF', '#B79CFF', '#7A55D9'],
-  ['#FFCDBD', '#FF9D8A', '#DE5F45'],
-  ['#ECFCCB', '#C6F07A', '#84CC16'],
-  ['#F0DCC4', '#D2A679', '#A9713F'],
+  ['#E9E0FC', '#D8C6F7', '#C9AEF0'], // lavender (cat)
+  ['#FDEBD7', '#FBD9B8', '#F7C79B'], // peach (dog)
+  ['#E2F7E8', '#C4EED2', '#A5E2B8'], // mint (bunny)
+  ['#E1F2FD', '#C2E2FA', '#A3D2F5'], // sky (panda)
+  ['#FDE3EE', '#FBC6DA', '#F7A8C4'], // pink (owl)
+  ['#FEF6D8', '#FBEBA9', '#F7DC7E'], // yellow
+  ['#DFF7F1', '#BEEDE3', '#9ADFD2'], // teal
+  ['#FFE9E0', '#FFD2C2', '#FFBBA3'], // coral
+  ['#F2FAD9', '#E2F2B8', '#CFE896'], // lime
+  ['#FAF0DD', '#F0DFC0', '#E4CCA3'], // tan
 ];
 /**
  * Level scaling (tier 0..9, +1 tier every 3 levels): board grows
@@ -1170,252 +1483,46 @@ function queensConflicts(n: number, regions: number[], cells: number[]): Set<num
   return bad;
 }
 
-/** Ten queen coats, matched loosely to the region palette. */
-const PET_FURS = [
-  { light: '#FFF6E8', fur: '#FFE3C2', dark: '#E8B07D', ear: '#FF9FBC', collar: '#E56B93' },
-  { light: '#FFF1DE', fur: '#FFC98A', dark: '#DE8F3E', ear: '#FFB3A7', collar: '#0EA5C4' },
-  { light: '#FFFBEA', fur: '#FFE98A', dark: '#D9AE1F', ear: '#FFC46B', collar: '#7A55D9' },
-  { light: '#F2FFF5', fur: '#C9F5D8', dark: '#6FBF8A', ear: '#FFB3C7', collar: '#E03A8C' },
-  { light: '#EFFFFB', fur: '#A8EBCF', dark: '#4FBFA8', ear: '#FFC9D6', collar: '#D99A06' },
-  { light: '#EFF6FF', fur: '#BFD9F2', dark: '#7FA8D9', ear: '#FFB3C7', collar: '#E56B93' },
-  { light: '#F7F1FF', fur: '#DCCBFF', dark: '#A582E8', ear: '#FFC9D6', collar: '#25A58E' },
-  { light: '#FFF3EC', fur: '#F2C4A7', dark: '#C47F57', ear: '#FF9D8A', collar: '#3E7BD9' },
-  { light: '#FBFFF0', fur: '#E4F5B8', dark: '#A8C256', ear: '#FFB3C7', collar: '#E56B93' },
-  { light: '#FFF8F0', fur: '#E8C39A', dark: '#B07D4F', ear: '#FF9D8A', collar: '#25A58E' },
+/** Cute crowned pet sprites (PIL, assets/sprites/newgames):
+ *  cat / dog / bunny / panda / owl / fox, index-aligned with
+ *  the region palette order, so a region's queen is
+ *  always the same species. Crown + heart gem baked in. */
+const PET_SPRITES = [
+  require('../../assets/sprites/gen-arcade/pet-cat.png'),
+  require('../../assets/sprites/gen-arcade/pet-dog.png'),
+  require('../../assets/sprites/gen-arcade/pet-bunny.png'),
+  require('../../assets/sprites/gen-arcade/pet-panda.png'),
+  require('../../assets/sprites/gen-arcade/pet-owl.png'),
+  require('../../assets/sprites/gen-arcade/pet-fox.png'),
 ];
 
-/**
- * A crowned cat queen drawn entirely from layered Views: gradient fur,
- * inner ears, forehead stripes, glossy lashed eyes, blush, whiskers,
- * muzzle, gold crown with gems, collar and bell, curled tail.
- */
 function PetFace({ size, tinted, variant = 0 }: { size: number; tinted?: boolean; variant?: number }) {
-  const S = size;
-  const coat = PET_FURS[variant % PET_FURS.length];
-  const ink = '#3D2B33';
-  const detailed = S >= 40;
-  const eye = (side: 1 | -1) => (
-    <View key={side} style={{
-      position: 'absolute', top: S * 0.44,
-      left: side < 0 ? S * 0.30 : S * 0.59,
-      width: S * 0.115, height: S * 0.155,
-    }}>
-      {/* eyelash flick */}
-      <View style={{
-        position: 'absolute', top: -S * 0.012,
-        [side < 0 ? 'left' : 'right']: -S * 0.035,
-        width: S * 0.07, height: Math.max(1.6, S * 0.032), borderRadius: 999,
-        backgroundColor: ink, transform: [{ rotate: side < 0 ? '-32deg' : '32deg' }],
-      }} />
-      <LinearGradient
-        colors={['#4A3040', '#1E1218']}
-        start={{ x: 0, y: 0 }} end={{ x: 0.4, y: 1 }}
-        style={{ width: '100%', height: '100%', borderRadius: 999, overflow: 'hidden' }}
-      >
-        <View style={{
-          position: 'absolute', left: '16%', top: '10%', width: '42%', height: '34%',
-          borderRadius: 999, backgroundColor: '#FFFFFF',
-        }} />
-        <View style={{
-          position: 'absolute', right: '14%', bottom: '12%', width: '24%', height: '20%',
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.85)',
-        }} />
-      </LinearGradient>
-      {tinted && (
-        <View style={{
-          position: 'absolute', top: -S * 0.07, left: -S * 0.02, width: S * 0.16,
-          height: Math.max(2, S * 0.04), borderRadius: 999, backgroundColor: '#B3261E',
-          transform: [{ rotate: side < 0 ? '24deg' : '-24deg' }],
-        }} />
-      )}
-    </View>
-  );
-  const ear = (side: 1 | -1) => (
-    <View key={side} style={{
-      position: 'absolute', top: S * 0.10,
-      [side < 0 ? 'left' : 'right']: S * 0.135,
-      width: S * 0.30, height: S * 0.30,
-      transform: [{ rotate: side < 0 ? '-14deg' : '14deg' }],
-    }}>
-      <View style={{
-        position: 'absolute', left: '12%', top: '12%', width: '76%', height: '76%',
-        borderRadius: S * 0.05, backgroundColor: coat.fur,
-        borderWidth: 2, borderColor: ink, transform: [{ rotate: '45deg' }],
-      }} />
-      <View style={{
-        position: 'absolute', left: '30%', top: '30%', width: '40%', height: '40%',
-        borderRadius: S * 0.03, backgroundColor: coat.ear,
-        borderWidth: 1, borderColor: 'rgba(61,43,51,0.35)', transform: [{ rotate: '45deg' }],
-      }} />
-      <View style={{
-        position: 'absolute', left: '42%', top: '38%', width: '16%', height: '16%',
-        borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)',
-      }} />
-    </View>
-  );
-  const whiskers = (side: 1 | -1) => [0, 1].map((i) => (
-    <View key={`${side}-${i}`} style={{
-      position: 'absolute', top: S * (0.60 + i * 0.055),
-      [side < 0 ? 'left' : 'right']: S * 0.015,
-      width: S * 0.20, height: Math.max(1.2, S * 0.026), borderRadius: 999,
-      backgroundColor: 'rgba(61,43,51,0.42)',
-      transform: [{ rotate: `${side * (i === 0 ? -10 : 9)}deg` }],
-    }} />
-  ));
-
+  const S = size; const H = S * 1.22;
   return (
-    <View style={{ width: S, height: S }}>
-      {/* ground shadow */}
-      <View style={{
-        position: 'absolute', left: S * 0.19, bottom: S * 0.005, width: S * 0.62, height: S * 0.12,
-        borderRadius: 999, backgroundColor: 'rgba(61,43,51,0.20)',
-      }} />
-      {/* curled tail */}
-      <View style={{
-        position: 'absolute', right: S * 0.005, bottom: S * 0.05, width: S * 0.34, height: S * 0.34,
-        borderRadius: 999, borderWidth: Math.max(3, S * 0.075), borderColor: coat.dark,
-        borderTopColor: coat.fur, transform: [{ rotate: '24deg' }],
-      }} />
-      {ear(-1)}{ear(1)}
-
-      {/* head */}
-      <LinearGradient
-        colors={[coat.light, coat.fur, coat.dark]}
-        locations={[0, 0.55, 1]}
-        start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-        style={{
-          position: 'absolute', left: S * 0.14, top: S * 0.20, width: S * 0.72, height: S * 0.66,
-          borderRadius: S * 0.36, borderWidth: 2, borderColor: ink, overflow: 'hidden',
-        }}
-      >
-        {/* forehead stripes */}
-        {[-1, 0, 1].map((i) => (
-          <View key={i} style={{
-            position: 'absolute', top: S * 0.015, left: S * 0.325 + i * S * 0.085,
-            width: Math.max(2, S * 0.038), height: S * (i === 0 ? 0.11 : 0.085),
-            borderRadius: 999, backgroundColor: coat.dark, opacity: 0.65,
-            transform: [{ rotate: `${i * 14}deg` }],
+    <View style={{ width: S, height: H }}>
+      <Image
+        source={PET_SPRITES[variant % PET_SPRITES.length]}
+        resizeMode="contain"
+        style={{ width: S, height: H }}
+      />
+      {tinted && (
+        <>
+          <View pointerEvents="none" style={{
+            position: 'absolute', left: S * 0.08, right: S * 0.08, top: H * 0.06, bottom: 0,
+            borderRadius: 999, backgroundColor: 'rgba(255,70,60,0.16)',
           }} />
-        ))}
-        {/* top gloss */}
-        <View style={{
-          position: 'absolute', left: '12%', top: '5%', width: '42%', height: '20%',
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-14deg' }],
-        }} />
-        {/* muzzle */}
-        <View style={{
-          position: 'absolute', left: S * 0.15, bottom: S * 0.015, width: S * 0.42, height: S * 0.30,
-          borderRadius: 999, backgroundColor: 'rgba(255,252,245,0.92)',
-        }} />
-      </LinearGradient>
-      {/* cheek fluff */}
-      {[-1, 1].map((side) => (
-        <View key={side} style={{
-          position: 'absolute', top: S * 0.66,
-          [side < 0 ? 'left' : 'right']: S * 0.085,
-          width: S * 0.20, height: S * 0.20, borderRadius: 999,
-          backgroundColor: coat.fur, borderWidth: 2, borderColor: ink,
-          borderTopColor: 'transparent',
-          [side < 0 ? 'borderRightColor' : 'borderLeftColor']: 'transparent',
-        }} />
-      ))}
-
-      {/* blush */}
-      {[-1, 1].map((side) => (
-        <View key={side} style={{
-          position: 'absolute', top: S * 0.585,
-          [side < 0 ? 'left' : 'right']: S * 0.175,
-          width: S * 0.16, height: S * 0.085, borderRadius: 999,
-          backgroundColor: tinted ? 'rgba(255,80,70,0.55)' : 'rgba(255,120,160,0.5)',
-          transform: [{ rotate: side < 0 ? '-10deg' : '10deg' }],
-        }} />
-      ))}
-      {eye(-1)}{eye(1)}
-      {detailed && whiskers(-1)}
-      {detailed && whiskers(1)}
-
-      {/* nose + mouth */}
-      <View style={{
-        position: 'absolute', left: S * 0.445, top: S * 0.605, width: S * 0.11, height: S * 0.075,
-        borderRadius: 999, backgroundColor: '#FF6B9D', borderWidth: 1, borderColor: 'rgba(122,40,70,0.55)',
-        overflow: 'hidden',
-      }}>
-        <View style={{ position: 'absolute', left: '14%', top: '8%', width: '44%', height: '36%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.75)' }} />
-      </View>
-      {[-1, 1].map((side) => (
-        <View key={side} style={{
-          position: 'absolute', top: S * 0.655,
-          left: side < 0 ? S * 0.385 : S * 0.50,
-          width: S * 0.115, height: S * 0.115, borderRadius: 999,
-          borderWidth: Math.max(1.6, S * 0.034), borderColor: '#7A4350',
-          borderTopColor: 'transparent',
-          [side < 0 ? 'borderLeftColor' : 'borderRightColor']: 'transparent',
-          transform: [{ rotate: side < 0 ? '-18deg' : '18deg' }],
-        }} />
-      ))}
-
-      {/* collar + bell */}
-      <LinearGradient
-        colors={[coat.collar, coat.collar]}
-        style={{
-          position: 'absolute', left: S * 0.30, bottom: S * 0.055, width: S * 0.40, height: S * 0.085,
-          borderRadius: 999, borderWidth: 1.4, borderColor: 'rgba(61,43,51,0.55)', overflow: 'hidden',
-        }}
-      >
-        <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '45%', backgroundColor: 'rgba(255,255,255,0.35)' }} />
-      </LinearGradient>
-      <View style={{
-        position: 'absolute', left: S * 0.445, bottom: S * 0.008, width: S * 0.11, height: S * 0.11,
-        borderRadius: 999, overflow: 'hidden', borderWidth: 1.2, borderColor: '#8A6A10',
-      }}>
-        <LinearGradient colors={['#FFE9A8', '#FFC93C', '#D99A06']} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-        <View style={{ position: 'absolute', left: '12%', top: '10%', width: '36%', height: '28%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.85)' }} />
-        <View style={{ position: 'absolute', left: '18%', right: '18%', bottom: '24%', height: Math.max(1.2, S * 0.024), borderRadius: 999, backgroundColor: 'rgba(138,106,16,0.8)' }} />
-      </View>
-
-      {/* tilted gold crown with gems */}
-      <View style={{
-        position: 'absolute', left: S * 0.285, top: -S * 0.015, width: S * 0.43, height: S * 0.30,
-        transform: [{ rotate: '-8deg' }],
-        shadowColor: '#8A6A10', shadowOpacity: 0.45, shadowRadius: 3,
-        shadowOffset: { width: 0, height: 2 }, elevation: 4,
-      }}>
-        {[-1, 0, 1].map((i) => (
-          <View key={i} style={{
-            position: 'absolute', bottom: S * 0.085,
-            left: S * 0.155 + i * S * 0.125,
-            width: S * (i === 0 ? 0.17 : 0.14), height: S * (i === 0 ? 0.17 : 0.14),
-            borderRadius: S * 0.025, backgroundColor: i === 0 ? '#FFD93C' : '#FFC93C',
-            borderWidth: 1.6, borderColor: '#B57E06', transform: [{ rotate: '45deg' }],
-          }} />
-        ))}
-        {[-1, 0, 1].map((i) => (
-          <View key={`tip${i}`} style={{
-            position: 'absolute', bottom: S * (i === 0 ? 0.245 : 0.205),
-            left: S * 0.215 + i * S * 0.125, width: S * 0.045, height: S * 0.045,
-            borderRadius: 999, backgroundColor: '#FFF3B0', borderWidth: 1, borderColor: '#B57E06',
-          }} />
-        ))}
-        <LinearGradient
-          colors={['#FFE9A8', '#FFC93C', '#D99A06']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.3, y: 1 }}
-          style={{
-            position: 'absolute', left: 0, right: 0, bottom: 0, height: S * 0.115,
-            borderRadius: S * 0.04, borderWidth: 1.6, borderColor: '#B57E06',
-            borderBottomColor: '#8A6A10', overflow: 'hidden',
-            flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: S * 0.07,
-          }}
-        >
-          <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '42%', backgroundColor: 'rgba(255,255,255,0.45)' }} />
-          {['#14D8C4', '#FF4D6D', '#14D8C4'].map((gem, i) => (
-            <View key={i} style={{
-              width: S * (i === 1 ? 0.065 : 0.05), height: S * (i === 1 ? 0.065 : 0.05),
-              borderRadius: 999, backgroundColor: gem, borderWidth: 1, borderColor: 'rgba(61,43,51,0.45)',
+          {[-1, 1].map((side) => (
+            <View key={side} pointerEvents="none" style={{
+              position: 'absolute', top: H * 0.315,
+              left: S * 0.5 + side * S * 0.165 - S * 0.085,
+              width: S * 0.17, height: Math.max(2.2, S * 0.045), borderRadius: 999,
+              backgroundColor: '#B3261E',
+              transform: [{ rotate: side < 0 ? '24deg' : '-24deg' }],
             }} />
           ))}
-        </LinearGradient>
-      </View>
-      <Sparkle size={S * 0.16} style={{ position: 'absolute', right: S * 0.06, top: S * 0.02 }} />
+        </>
+      )}
+      <Sparkle size={S * 0.15} style={{ position: 'absolute', right: S * 0.05, top: H * 0.03 }} />
     </View>
   );
 }
@@ -1453,11 +1560,8 @@ function QueensXMark({ cell }: { cell: number }) {
   }, [enter]);
   return (
     <Animated.View style={{
-      width: cell * 0.58, height: cell * 0.58, borderRadius: 999,
-      backgroundColor: 'rgba(255,252,245,0.38)', borderWidth: 1.4,
-      borderColor: 'rgba(74,46,63,0.20)',
+      width: cell * 0.80, height: cell * 0.80, borderRadius: 999,
       alignItems: 'center', justifyContent: 'center',
-      shadowColor: '#4A2E3F', shadowOpacity: 0.25, shadowRadius: 3,
       shadowOffset: { width: 0, height: 2 }, elevation: 2,
       opacity: enter.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0, 1, 1] }),
       transform: [
@@ -1467,13 +1571,14 @@ function QueensXMark({ cell }: { cell: number }) {
     }}>
       {[45, -45].map((deg) => (
         <View key={deg} style={{
-          position: 'absolute', width: cell * 0.4, height: Math.max(3.5, cell * 0.095),
-          borderRadius: 999, backgroundColor: 'rgba(74,46,63,0.72)',
-          borderTopWidth: 1.2, borderTopColor: 'rgba(255,255,255,0.55)',
+          position: 'absolute', width: cell * 0.62, height: Math.max(5.5, cell * 0.155),
+          borderRadius: 999, backgroundColor: 'rgba(105,85,140,0.52)',
+          borderBottomWidth: 1.6, borderBottomColor: 'rgba(255,255,255,0.55)',
+          borderTopWidth: 1.2, borderTopColor: 'rgba(255,255,255,0.65)',
           transform: [{ rotate: `${deg}deg` }],
         }} />
       ))}
-      <View style={{ width: cell * 0.09, height: cell * 0.09, borderRadius: 999, backgroundColor: 'rgba(255,252,245,0.9)' }} />
+      <View style={{ width: cell * 0.09, height: cell * 0.09, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.75)' }} />
     </Animated.View>
   );
 }
@@ -1529,7 +1634,7 @@ function QueensPetMark({ cell, reg, bad, hinted, won, row }: {
   const ringOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.75, 1] });
   return (
     <Animated.View style={{
-      width: cell * 0.92, height: cell * 0.92,
+      width: cell * 1.52, height: cell * 1.86, marginTop: -cell * 0.52, zIndex: 6,
       opacity: enter.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 1, 1] }),
       transform: [
         { translateX: shake.interpolate({ inputRange: [-1, 1], outputRange: [-cell * 0.07, cell * 0.07] }) },
@@ -1545,15 +1650,15 @@ function QueensPetMark({ cell, reg, bad, hinted, won, row }: {
       {(bad || hinted) && (
         <Animated.View style={{
           position: 'absolute', left: -2, right: -2, top: -2, bottom: -2, borderRadius: 999,
-          borderWidth: 3, borderColor: bad ? C.red : C.gold,
-          backgroundColor: bad ? 'rgba(255,80,70,0.14)' : 'rgba(255,201,60,0.16)',
-          shadowColor: bad ? C.red : C.gold, shadowOpacity: 0.8, shadowRadius: 7,
+          borderWidth: 3, borderColor: bad ? '#E5484D' : '#D99A06',
+          backgroundColor: bad ? 'rgba(255,80,70,0.16)' : 'rgba(255,201,60,0.22)',
+          shadowColor: bad ? '#E5484D' : '#D99A06', shadowOpacity: 0.7, shadowRadius: 7,
           shadowOffset: { width: 0, height: 0 }, elevation: 5,
           opacity: bad ? ringOpacity : 1,
           transform: [{ scale: bad ? ringScale : 1 }],
         }} />
       )}
-      <PetFace size={cell * 0.92} tinted={bad} variant={reg} />
+      <PetFace size={cell * 1.52} tinted={bad} variant={reg} />
       {bad && (
         <Animated.View style={{
           position: 'absolute', right: -1, top: -1, width: Math.max(13, cell * 0.3), height: Math.max(13, cell * 0.3),
@@ -1567,7 +1672,7 @@ function QueensPetMark({ cell, reg, bad, hinted, won, row }: {
       {hinted && !bad && (
         <Sparkle size={cell * 0.3} style={{ position: 'absolute', left: -2, top: -2 }} />
       )}
-      {won && <Sparkle size={cell * 0.34} color="#FFFFFF" style={{ position: 'absolute', right: 0, bottom: cell * 0.08 }} />}
+      {won && <Sparkle size={cell * 0.34} color="#FFC93C" style={{ position: 'absolute', right: 0, bottom: cell * 0.08 }} />}
     </Animated.View>
   );
 }
@@ -1586,47 +1691,68 @@ function QueensGhost({ cell, reg, onDone }: { cell: number; reg: number; onDone:
   }, [exit]);
   return (
     <Animated.View pointerEvents="none" style={{
-      position: 'absolute', left: cell * 0.04, top: cell * 0.04,
-      width: cell * 0.92, height: cell * 0.92,
+      position: 'absolute', left: -cell * 0.26, top: -cell * 0.48,
+      width: cell * 1.52, height: cell * 1.86, zIndex: 6,
       opacity: exit.interpolate({ inputRange: [0, 1], outputRange: [0.95, 0] }),
       transform: [
         { translateY: exit.interpolate({ inputRange: [0, 1], outputRange: [0, cell * 0.16] }) },
         { scale: exit.interpolate({ inputRange: [0, 1], outputRange: [1, 0.55] }) },
       ],
     }}>
-      <PetFace size={cell * 0.92} variant={reg} />
+      <PetFace size={cell * 1.52} variant={reg} />
     </Animated.View>
   );
 }
 
 export function PetQueensGame() {
+  const [PROOF] = useState(isProofSeed);
   const { tier, award, advance } = useLevel('petqueens');
   const { celebrate, splash } = useMotivation();
-  const avail = useAvail(376);
+  const avail = useAvail(290); // compact one-row controls; LevelBar gone (shell pills)
 
-  const [puzzle, setPuzzle] = useState<QueensPuzzle>(() => genQueensPuzzle(queensSizeForTier(tier)));
-  const [puzzleTier, setPuzzleTier] = useState(tier);
-  const [cells, setCells] = useState<number[]>(() => new Array(puzzle.n * puzzle.n).fill(0));
+  // Proof seed: render-16 board — 6x6, cat/dog/bunny/panda/owl/fox
+  // placed on their solution cells, X notes everywhere else (real
+  // cell state: tap to cycle, Undo/Check/Hint all still work).
+  const [puzzle, setPuzzle] = useState<QueensPuzzle>(() => (PROOF ? {
+    n: 6,
+    solution: [1, 4, 0, 3, 5, 2],
+    regions: [
+      0, 0, 0, 1, 1, 1,
+      0, 0, 1, 1, 1, 4,
+      2, 2, 3, 3, 1, 4,
+      2, 2, 3, 3, 4, 4,
+      5, 5, 5, 3, 4, 4,
+      5, 5, 5, 5, 4, 4,
+    ],
+  } : genQueensPuzzle(queensSizeForTier(tier))));
+  const [puzzleTier, setPuzzleTier] = useState(PROOF ? 1 : tier);
+  const [cells, setCells] = useState<number[]>(() => (PROOF
+    ? puzzle.solution.reduce<number[]>((acc, c, r) => { acc[r * puzzle.n + c] = 2; return acc; },
+        new Array(puzzle.n * puzzle.n).fill(1))
+    : new Array(puzzle.n * puzzle.n).fill(0)));
   const [hinted, setHinted] = useState<Set<number>>(new Set());
   const [hintsUsed, setHintsUsed] = useState(0);
   const [mistakes, setMistakes] = useState(0);
-  const [won, setWon] = useState(false);
+  const [won, setWon] = useState(PROOF); // proof board is solved: render-16 Hint/Undo/Next, no Check/Clear
   const [msg, setMsg] = useState('Tap a square: X note, then pet, then clear.');
-  const winAwarded = useRef(false);
+  const winAwarded = useRef(PROOF); // proof: never award
   const advancingRef = useRef(false);
   const touched = useRef(false);
   const [hintTokens, setHintTokens] = useState(0);
   const [ghosts, setGhosts] = useState<{ cell: number; key: number }[]>([]);
+  // Undo snapshots (cells + hint markers) for the render's Undo pill.
+  const [history, setHistory] = useState<{ cells: number[]; hinted: number[] }[]>([]);
   const ghostKey = useRef(0);
   const hintBusyRef = useRef(false);
   const boardFrameRef = useRef<View>(null);
   const boardOriginRef = useRef({ x: 0, y: 0 });
 
   useEffect(() => {
+    if (PROOF) return; // proof: no load may overwrite the staged board/tokens
     let alive = true;
     loadHintTokens().then((v) => { if (alive) setHintTokens(v); });
     return () => { alive = false; };
-  }, []);
+  }, [PROOF]);
 
   const n = puzzle.n;
   const petCount = cells.filter((v) => v === 2).length;
@@ -1638,7 +1764,7 @@ export function PetQueensGame() {
     const p = genQueensPuzzle(queensSizeForTier(t));
     setPuzzle(p); setPuzzleTier(t);
     setCells(new Array(p.n * p.n).fill(0));
-    setGhosts([]);
+    setGhosts([]); setHistory([]);
     setHinted(new Set()); setHintsUsed(0); setMistakes(0); setWon(false);
     setMsg('Tap a square: X note, then pet, then clear.');
     winAwarded.current = false; touched.current = false; advancingRef.current = false;
@@ -1649,16 +1775,16 @@ export function PetQueensGame() {
    *  The win award may already have levelled up; advance() then tops up
    *  to exactly one level total instead of adding a second. */
   const nextLevel = useCallback(async () => {
-    if (advancingRef.current) return;
+    if (PROOF || advancingRef.current) return; // proof: never advance saved level
     advancingRef.current = true;
     playGameSound('petqueens', 'flip');
     const level = await advance();
     newPuzzle(tierForLevel(level));
-  }, [advance, newPuzzle]);
+  }, [advance, newPuzzle, PROOF]);
 
   useEffect(() => {
-    if (tier !== puzzleTier && !touched.current && !won) newPuzzle(tier);
-  }, [tier, puzzleTier, won, newPuzzle]);
+    if (!PROOF && tier !== puzzleTier && !touched.current && !won) newPuzzle(tier);
+  }, [tier, puzzleTier, won, newPuzzle, PROOF]);
 
   const checkWin = useCallback((nextCells: number[], viaCheck: boolean) => {
     const pets = nextCells.filter((v) => v === 2).length;
@@ -1669,7 +1795,7 @@ export function PetQueensGame() {
       celebrate('Purrfect!');
       if (!winAwarded.current) {
         winAwarded.current = true;
-        award(Math.max(12, n * 9 - hintsUsed * 6 - mistakes * 2));
+        if (!PROOF) award(Math.max(12, n * 9 - hintsUsed * 6 - mistakes * 2));
       }
       setMsg('Every pet has her own row, column and colour!');
       return true;
@@ -1682,7 +1808,7 @@ export function PetQueensGame() {
         : `${pets}/${n} pets placed. ${n - pets} still hiding!`);
     }
     return false;
-  }, [n, puzzle, award, hintsUsed, mistakes]);
+  }, [n, puzzle, award, hintsUsed, mistakes, PROOF]);
 
   /** Tiny positioned burst at a cell. Fired before the success sound so
    *  the central generic sparkle is throttled away (no duplicate); a
@@ -1703,9 +1829,24 @@ export function PetQueensGame() {
     });
   };
 
+  const snapshot = () =>
+    setHistory((h) => [...h.slice(-99), { cells: [...cells], hinted: [...hinted] }]);
+  const undo = () => {
+    if (hintBusyRef.current || !history.length) return;
+    const prev = history[history.length - 1];
+    setHistory(history.slice(0, -1));
+    setCells(prev.cells);
+    setHinted(new Set(prev.hinted));
+    setWon(false);
+    touched.current = true;
+    playGameSound('petqueens', 'tap');
+    setMsg('Undone. Fresh eyes!');
+  };
+
   const tapCell = (i: number) => {
     if (won || hintBusyRef.current) return; // hint is placing a pet; don't race it
     touched.current = true;
+    snapshot();
     const next = [...cells];
     next[i] = (next[i] + 1) % 3; // empty -> X -> pet -> empty
     if (cells[i] === 2 && next[i] === 0) {
@@ -1745,17 +1886,18 @@ export function PetQueensGame() {
       if (hintsLeft <= 0) {
         // Free hints exhausted: spend 1 hint token (fresh read, so a hub
         // rewarded-ad claim is honoured), else point at the hub.
-        const tokens = await loadHintTokens();
+        const tokens = PROOF ? 0 : await loadHintTokens(); // proof: no load/save
         setHintTokens(tokens);
         if (tokens <= 0) {
           playGameSound('petqueens', 'error');
           setMsg('No free hints left — get hint tokens in the hub.');
           return;
         }
-        await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
+        if (!PROOF) await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
         setHintTokens(tokens - 1);
       }
       const cell = pick(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 2))));
+      snapshot();
       const next = [...cells];
       next[cell] = 2;
       setCells(next);
@@ -1773,6 +1915,7 @@ export function PetQueensGame() {
   };
 
   const clear = () => {
+    snapshot();
     setGhosts(cells.flatMap((v, i) => (v === 2 ? [{ cell: i, key: ++ghostKey.current }] : [])));
     setCells(new Array(n * n).fill(0));
     setHinted(new Set()); setWon(false);
@@ -1782,28 +1925,25 @@ export function PetQueensGame() {
   // The board frame has a 2px border inside its width, so cells must
   // fit board - 4 or the last column wraps under the board (clipped).
   // Size the frame to the exact cell grid so no dark strip remains.
-  const boardAvail = Math.floor(Math.min(avail.w, avail.h)) - 16;
-  const cell = Math.floor((boardAvail - 4) / n);
-  const board = cell * n + 4;
-  const thick = '#4A2E3F';
-  const thin = 'rgba(74,46,63,0.20)';
+  const boardAvail = Math.floor(Math.min(avail.w + 20, avail.h)); // bleed into shell padding: bigger board
+  const cell = Math.floor((boardAvail - 20) / n); // room for the thick gold frame
+  const board = cell * n + 2;
 
   return (
     <View style={wrap}>
-      <LevelBar gameId="petqueens" />
-      <Row>
-        <Pill label="PETS" value={`${petCount}/${n}`} />
-        <Pill label="HINTS" value={hintsLeft} />
-        <Pill label="CHECKS" value={mistakes} />
-      </Row>
+      <StatBar items={[
+        { label: 'PETS', value: `${petCount}/${n}` },
+        { label: 'HINTS', value: hintsLeft },
+        { label: 'CHECKS', value: mistakes },
+      ]} />
       <LinearGradient
-        colors={['#FFE9A8', '#D99A06', '#0A4A57', '#06323A']}
+        colors={['#FFE9A8', '#F5C542', '#FFF3C4', '#E8B33C']}
         locations={[0, 0.35, 0.75, 1]}
         start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
         style={{
-          width: board + 8, height: board + 8, padding: 4, borderRadius: 23,
-          borderWidth: 2, borderColor: 'rgba(255,243,176,0.85)', borderBottomColor: 'rgba(0,0,0,0.6)',
-          shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 14,
+          width: board + 19, height: board + 19, padding: 7, borderRadius: 26,
+          borderWidth: 2.5, borderColor: '#E8B33C', borderBottomColor: '#B97E10',
+          shadowColor: '#B97E10', shadowOpacity: 0.3, shadowRadius: 14,
           shadowOffset: { width: 0, height: 7 }, elevation: 9,
         }}
       >
@@ -1812,82 +1952,46 @@ export function PetQueensGame() {
           onLayout={() => boardFrameRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; })}
           style={{
             width: board, height: board, flexDirection: 'row', flexWrap: 'wrap',
-            borderRadius: 17, overflow: 'hidden', borderWidth: 2, borderColor: '#4A2E3F',
-            backgroundColor: '#4A2E3F',
+            borderRadius: 19, overflow: 'visible',
           }}
         >
-          <BoardTexture radius={17} />
+          {/* white gap backdrop; overflow visible so crowns spill over the frame */}
+          <View pointerEvents="none" style={{
+            position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 19,
+            backgroundColor: '#FFFFFF', borderWidth: 2, borderColor: '#FFFFFF',
+          }} />
           {cells.map((v, i) => {
             const r = Math.floor(i / n); const c = i % n;
             const reg = puzzle.regions[i];
             const palette = REGION_COLORS[reg % REGION_COLORS.length];
-            const edge = (rr: number, cc: number) =>
-              (rr < 0 || cc < 0 || rr >= n || cc >= n || puzzle.regions[rr * n + cc] !== reg);
             const bad = conflicts.has(i);
-            const motif = reg % 4;
             return (
               <Pressable
                 key={i}
                 onPress={() => tapCell(i)}
-                style={{
-                  width: cell, height: cell, alignItems: 'center', justifyContent: 'center',
-                  borderTopWidth: edge(r - 1, c) ? 2.6 : 0.7, borderTopColor: edge(r - 1, c) ? thick : thin,
-                  borderLeftWidth: edge(r, c - 1) ? 2.6 : 0.7, borderLeftColor: edge(r, c - 1) ? thick : thin,
-                  borderBottomWidth: edge(r + 1, c) ? 2.6 : 0.7, borderBottomColor: edge(r + 1, c) ? thick : thin,
-                  borderRightWidth: edge(r, c + 1) ? 2.6 : 0.7, borderRightColor: edge(r, c + 1) ? thick : thin,
-                }}
+                style={{ width: cell, height: cell, alignItems: 'center', justifyContent: 'center' }}
               >
-                {/* gradient tile with per-region pattern + bevel */}
+                {/* pastel cushion tile, white gap between tiles (render 16) */}
                 <LinearGradient
                   pointerEvents="none"
                   colors={palette}
-                  locations={[0, 0.55, 1]}
-                  start={(r + c) % 2 === 0 ? { x: 0, y: 0 } : { x: 1, y: 0 }}
-                  end={(r + c) % 2 === 0 ? { x: 0.9, y: 1 } : { x: 0.1, y: 1 }}
-                  style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, overflow: 'hidden' }}
+                  locations={[0, 0.5, 1]}
+                  start={{ x: 0.1, y: 0 }} end={{ x: 0.85, y: 1 }}
+                  style={{
+                    position: 'absolute', left: 1.5, right: 1.5, top: 1.5, bottom: 1.5,
+                    borderRadius: Math.max(8, cell * 0.16), overflow: 'hidden',
+                    borderWidth: 1.2, borderColor: 'rgba(255,255,255,0.9)',
+                    borderBottomWidth: 3, borderBottomColor: 'rgba(122,85,120,0.16)',
+                  }}
                 >
-                  {motif === 0 && (
-                    <>
-                      <View style={{ position: 'absolute', left: cell * 0.14, top: cell * 0.14, width: cell * 0.13, height: cell * 0.13, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.38)' }} />
-                      <View style={{ position: 'absolute', right: cell * 0.14, bottom: cell * 0.14, width: cell * 0.13, height: cell * 0.13, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.30)' }} />
-                      <View style={{ position: 'absolute', right: cell * 0.2, top: cell * 0.18, width: cell * 0.07, height: cell * 0.07, borderRadius: 999, backgroundColor: 'rgba(74,46,63,0.16)' }} />
-                    </>
-                  )}
-                  {motif === 1 && (
-                    <View style={{
-                      position: 'absolute', left: cell * 0.24, top: cell * 0.24, width: cell * 0.52, height: cell * 0.52,
-                      borderWidth: 1.6, borderColor: 'rgba(255,255,255,0.34)', borderRadius: cell * 0.08,
-                      transform: [{ rotate: '45deg' }],
-                    }} />
-                  )}
-                  {motif === 2 && [0, 1].map((k) => (
-                    <View key={k} style={{
-                      position: 'absolute', left: -cell * 0.3, top: cell * (0.24 + k * 0.42),
-                      width: cell * 1.6, height: cell * 0.13,
-                      backgroundColor: k === 0 ? 'rgba(255,255,255,0.26)' : 'rgba(74,46,63,0.10)',
-                      transform: [{ rotate: '-24deg' }],
-                    }} />
-                  ))}
-                  {motif === 3 && (
-                    <>
-                      <View style={{
-                        position: 'absolute', right: -cell * 0.18, top: -cell * 0.18, width: cell * 0.56, height: cell * 0.56,
-                        borderRadius: 999, borderWidth: 2, borderColor: 'rgba(255,255,255,0.34)',
-                      }} />
-                      <View style={{
-                        position: 'absolute', left: -cell * 0.14, bottom: -cell * 0.14, width: cell * 0.42, height: cell * 0.42,
-                        borderRadius: 999, borderWidth: 1.6, borderColor: 'rgba(74,46,63,0.14)',
-                      }} />
-                    </>
-                  )}
-                  {/* cushion bevel */}
-                  <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: 2.5, backgroundColor: 'rgba(255,255,255,0.5)' }} />
-                  <View style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: 2.5, backgroundColor: 'rgba(255,255,255,0.32)' }} />
-                  <View style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 3, backgroundColor: 'rgba(74,46,63,0.22)' }} />
+                  {/* cushion gloss: bright top sheen + soft gloss blob,
+                      gentle bottom shade (render 16 cells) */}
+                  <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '38%', backgroundColor: 'rgba(255,255,255,0.28)' }} />
                   <View style={{
-                    position: 'absolute', left: '8%', top: '4%', width: '46%', height: '22%',
-                    borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.30)', transform: [{ rotate: '-12deg' }],
+                    position: 'absolute', left: '7%', top: '4%', width: '54%', height: '24%',
+                    borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.5)', transform: [{ rotate: '-12deg' }],
                   }} />
+                  <View style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: '16%', backgroundColor: 'rgba(122,85,120,0.08)' }} />
                 </LinearGradient>
 
                 {v === 1 && <QueensXMark cell={cell} />}
@@ -1906,1256 +2010,23 @@ export function PetQueensGame() {
               </Pressable>
             );
           })}
-          <GlassShine radius={17} />
         </View>
-        {/* corner gems on the frame */}
-        {[
-          { left: -3, top: -3, color: '#FF4D6D' }, { right: -3, top: -3, color: '#14D8C4' },
-          { left: -3, bottom: -3, color: '#14D8C4' }, { right: -3, bottom: -3, color: '#FF4D6D' },
-        ].map((gem, i) => (
-          <View key={i} pointerEvents="none" style={{
-            position: 'absolute', left: gem.left, right: gem.right, top: gem.top, bottom: gem.bottom,
-            width: 13, height: 13, borderRadius: 3, backgroundColor: gem.color,
-            borderWidth: 1.6, borderColor: '#FFF3B0', transform: [{ rotate: '45deg' }],
-            shadowColor: gem.color, shadowOpacity: 0.8, shadowRadius: 5,
-            shadowOffset: { width: 0, height: 0 }, elevation: 5,
-          }}>
-            <View style={{ position: 'absolute', left: 1.5, top: 1.5, width: 4, height: 4, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.9)' }} />
-          </View>
-        ))}
       </LinearGradient>
       <View style={msgSlot}>
         {won ? <Banner text="Purrfect — all queens placed!" /> : <Text style={msgText}>{msg}</Text>}
       </View>
-      {won ? (
-        <Row>
-          <Btn gold label="Next Level" onPress={nextLevel} />
-          <Btn small label="New" onPress={() => newPuzzle(tier)} />
-        </Row>
-      ) : (
-        <Row>
-          <Btn small label={hintsLeft > 0 ? `Hint (${hintsLeft})` : `Hint·${hintTokens}`} onPress={hint} />
-          <Btn small gold label="Check" onPress={() => checkWin(cells, true)} />
-          <Btn small label="Clear" onPress={clear} />
-          <Btn small label="New" onPress={() => newPuzzle(tier)} />
-        </Row>
-      )}
+      {/* Compact one-row controls (render-16 Hint/Undo/Next plus
+          Check/Clear). Labels are unchanged, so ad placements are
+          identical. Next deals a fresh puzzle mid-game (the old New)
+          and advances the level once won. */}
+      <View style={{ flexDirection: 'row', gap: 7, alignSelf: 'stretch', paddingHorizontal: 2 }}>
+        <SlimBtn label={hintsLeft > 0 ? `Hint (${hintsLeft})` : `Hint·${hintTokens}`} onPress={hint} />
+        <SlimBtn label="Undo" disabled={!history.length} onPress={undo} />
+        <SlimBtn label="Next" onPress={won ? nextLevel : () => newPuzzle(tier)} />
+        {!won && <SlimBtn gold label="Check" onPress={() => checkWin(cells, true)} />}
+        {!won && <SlimBtn label="Clear" onPress={clear} />}
+      </View>
       <Text style={hintText}>One pet per row, column & colour — never touching.</Text>
-      {splash}
-    </View>
-  );
-}
-
-/* ================================================================== */
-/* 3. ARENA SNAKE — smooth arena snake vs AI rivals                    */
-/*                                                                     */
-/* Sim lives entirely in refs: fixed 120Hz timestep accumulated from */
-/* rAF timestamps (display rate never changes game speed), render     */
-/* interpolates prev->curr points + camera at display rate (<=60fps). */
-/* Touch uses pageX/pageY minus the measured board origin — never     */
-/* locationX/Y, which are relative to the deepest touched child      */
-/* (segment/orb) and made steering jump wildly on device (build 5).   */
-/* Build 6 root causes of "not working" on device: (1) the per-frame  */
-/* render tree was hundreds of shadowed/elevated gradient views       */
-/* (every segment/orb) re-laid-out via left/top at 60fps, so frames   */
-/* collapsed and steering felt dead; (2) a >=15ms render gate skipped */
-/* whole 60Hz frames on timestamp jitter (~30fps judder); (3) grid/   */
-/* tick/joystick art lacked pointerEvents="none" and a second finger  */
-/* could hijack/freeze the joystick identifier. Fixes: all art under  */
-/* one pointerEvents="none" layer, plain transform-only segment/orb   */
-/* views with stable orb keys, no per-frame shadows, render gate      */
-/* 11ms, steering from gestureState dx/dy (origin-independent) with   */
-/* the joystick touch looked up by identifier in touches[].           */
-/* ================================================================== */
-
-type Pt = { x: number; y: number };
-type Orb = { id: number; x: number; y: number; r: number; value: number; color: string; light?: string; born?: number };
-let orbSeq = 0; // stable React keys: index keys remounted every orb after one was eaten
-type ArenaSnake = {
-  id: number; name: string; color: string; stripe: string;
-  light: string; dark: string; belly: string;
-  pts: Pt[]; angle: number; targetAngle: number;
-  length: number; alive: boolean; respawnAt: number;
-  thinkAt: number; wander: number; boostUntil: number; bornAt: number;
-};
-
-const ARENA_R = 700;          // circular arena radius (world units)
-const VIEW_W = 560;           // world units across the viewport
-const SEG = 10;               // spacing between body points
-/** Orb gems: [core, light] pairs for gradient + halo rendering. */
-const ORB_COLORS: [string, string][] = [
-  ['#FFD93C', '#FFF3B0'], ['#FF5CAA', '#FFCFE4'], ['#3DDC84', '#BFF7D4'],
-  ['#22D3EE', '#BDF3FB'], ['#FF9F2E', '#FFDFA8'], ['#B79CFF', '#E2D6FF'],
-];
-/** Full shaded coat per snake: body / stripe / light rim / dark rim / belly. */
-const AI_DEFS = [
-  { name: 'Ruby', color: '#FF5A4E', stripe: '#FF8A7A', light: '#FFC4B8', dark: '#B3261E', belly: '#FFE3C2' },
-  { name: 'Violet', color: '#9B5CFF', stripe: '#C09AFF', light: '#DEC9FF', dark: '#5B21B6', belly: '#EDE9FE' },
-  { name: 'Sunny', color: '#FFB020', stripe: '#FFD166', light: '#FFE9A8', dark: '#B45309', belly: '#FFF3D6' },
-  { name: 'Coral', color: '#FF7A59', stripe: '#FFA98F', light: '#FFD3C2', dark: '#C2410C', belly: '#FFE8D6' },
-  { name: 'Sky', color: '#38BDF8', stripe: '#7DD3FC', light: '#BAE6FD', dark: '#0369A1', belly: '#E0F2FE' },
-  { name: 'Mint', color: '#2FE6A8', stripe: '#7CF2C8', light: '#BBF7D0', dark: '#047857', belly: '#ECFDF5' },
-  { name: 'Berry', color: '#E94FA1', stripe: '#F58AC4', light: '#FBCFE8', dark: '#9D174D', belly: '#FCE7F3' },
-  { name: 'Lime', color: '#A3E635', stripe: '#C6F07A', light: '#ECFCCB', dark: '#4D7C0F', belly: '#F7FEE7' },
-  { name: 'Indigo', color: '#6366F1', stripe: '#A5B4FC', light: '#E0E7FF', dark: '#3730A3', belly: '#EEF2FF' },
-  { name: 'Cocoa', color: '#B07D4F', stripe: '#D2A679', light: '#F0DCC4', dark: '#6B4423', belly: '#FBF3E4' },
-];
-
-/**
- * Level scaling (tier 0..9, +1 tier every 3 levels). Rivals grow
- * 4 -> 10, spawn longer, and pull away from the player's speed:
- *   tier:      0    1    2    3    4    5    6    7    8    9
- *   rivals:    4    4    5    6    6    7    8    8    9   10
- *   AI spawn: 15-28 length at tier 0, +2/tier -> 33-46 at tier 9
- *   AI speed: 138 u/s at tier 0 -> 210 u/s at tier 9
- *             (player 138 -> 192 u/s over the same tiers)
- * Capped at 10 rivals and culled/bbox-rejected in sim + render, so
- * the extra snakes stay performance-safe.
- */
-const arenaAiCount = (tier: number) => Math.min(AI_DEFS.length, 4 + Math.floor((tier * 2) / 3));
-const arenaAiSpawnLength = (tier: number) => 15 + rnd(14) + tier * 2;
-const arenaAiRespawnLength = (tier: number) => 15 + rnd(10) + Math.floor(tier * 1.5);
-const PLAYER_DEF = { name: 'You', color: '#14D8C4', stripe: '#4FF0DC', light: '#A7F3EA', dark: '#0B7C74', belly: '#FFF3D6' };
-
-const dist2 = (a: Pt, b: Pt) => { const dx = a.x - b.x; const dy = a.y - b.y; return dx * dx + dy * dy; };
-const snakeRadius = (s: ArenaSnake) => 11 + Math.min(8, s.length / 16);
-function angleTurn(from: number, to: number, maxStep: number): number {
-  let d = (to - from) % (Math.PI * 2);
-  if (d > Math.PI) d -= Math.PI * 2;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return from + clamp(d, -maxStep, maxStep);
-}
-function randomArenaPoint(margin = 60): Pt {
-  const a = Math.random() * Math.PI * 2;
-  const r = Math.sqrt(Math.random()) * (ARENA_R - margin);
-  return { x: Math.cos(a) * r, y: Math.sin(a) * r };
-}
-function makeSnake(id: number, def: { name: string; color: string; stripe: string; light: string; dark: string; belly: string }, head: Pt, angle: number, length: number): ArenaSnake {
-  const pts: Pt[] = [];
-  for (let i = 0; i < Math.floor(length); i++) {
-    pts.push({ x: head.x - Math.cos(angle) * SEG * i, y: head.y - Math.sin(angle) * SEG * i });
-  }
-  return {
-    id, name: def.name, color: def.color, stripe: def.stripe,
-    light: def.light, dark: def.dark, belly: def.belly, pts,
-    angle, targetAngle: angle, length, alive: true, respawnAt: 0,
-    thinkAt: Math.random() * 0.2, wander: angle, boostUntil: 0, bornAt: -10,
-  };
-}
-
-type ArenaWorld = {
-  time: number; snakes: ArenaSnake[]; orbs: Orb[];
-  kills: number; dropTimer: number; milestone: number;
-};
-
-function makeWorld(tier: number): ArenaWorld {
-  const snakes: ArenaSnake[] = [makeSnake(0, PLAYER_DEF, { x: 0, y: 0 }, -Math.PI / 2, 16)];
-  const aiCount = arenaAiCount(tier);
-  for (let i = 0; i < aiCount; i++) {
-    const a = (i / aiCount) * Math.PI * 2 + Math.random() * 0.6;
-    const r = 360 + Math.random() * 180;
-    const head = { x: Math.cos(a) * r, y: Math.sin(a) * r };
-    snakes.push(makeSnake(i + 1, AI_DEFS[i], head, a + Math.PI / 2, arenaAiSpawnLength(tier)));
-  }
-  const orbs: Orb[] = Array.from({ length: 110 + tier * 4 }, () => {
-    const p = randomArenaPoint(40);
-    const [color, light] = pick(ORB_COLORS);
-    return { id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light };
-  });
-  return { time: 0, snakes, orbs, kills: 0, dropTimer: 0, milestone: 0 };
-}
-
-// arena-logic:start
-/**
- * Pure steering/interpolation logic (extracted & unit-tested by
- * tools/test_snake_logic.js — keep this block free of RN imports).
- * joySteer: relative joystick vector -> heading. 10pt dead zone so a
- * resting thumb doesn't spin the snake; pushing past 54pt also boosts,
- * so boost works one-handed without a second finger on the button.
- */
-export function joySteer(dx: number, dy: number): { angle: number; mag: number; boost: boolean } | null {
-  const mag = Math.hypot(dx, dy);
-  if (mag < 10) return null;
-  return { angle: Math.atan2(dy, dx), mag, boost: mag > 54 };
-}
-/** Shortest-path angle lerp (render interpolation of headings). */
-export function lerpAngle(a: number, b: number, t: number): number {
-  let d = (b - a) % (Math.PI * 2);
-  if (d > Math.PI) d -= Math.PI * 2;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return a + d * Math.max(0, Math.min(1, t));
-}
-/** Render points between previous and current sim points. */
-export function interpArenaPts(prev: Pt[], curr: Pt[], alpha: number): Pt[] {
-  const a = Math.max(0, Math.min(1, alpha));
-  return curr.map((c, i) => {
-    const q = prev[Math.min(i, prev.length - 1)] ?? c;
-    return { x: q.x + (c.x - q.x) * a, y: q.y + (c.y - q.y) * a };
-  });
-}
-// arena-logic:end
-
-const MemoLevelBar = React.memo(LevelBar);
-
-export function ArenaSnakeGame() {
-  const { tier, award, advance } = useLevel('arenasnake');
-  const { noteSolve, splash } = useMotivation();
-  const avail = useAvail(368);
-  const board = Math.floor(avail.square);
-  const scale = board / VIEW_W;
-
-  const worldRef = useRef<ArenaWorld>(makeWorld(tier));
-  const worldTierRef = useRef(tier);
-  const tierRef = useRef(tier);
-  tierRef.current = tier;
-  const [status, setStatus] = useState<'ready' | 'playing' | 'paused' | 'over' | 'won'>('ready');
-  const statusRef = useRef(status);
-  const [, setFrame] = useState(0);
-  const [msg, setMsg] = useState('Drag to steer. Eat orbs, grow long, and don’t hit a rival!');
-  const [best, setBest] = useState(0);
-  const [boosting, setBoosting] = useState(false);
-  const boostRef = useRef(false);
-  const btnBoostRef = useRef(false); // BOOST button held
-  const joyBoostRef = useRef(false); // joystick pushed past boost radius
-  const syncBoost = useCallback(() => {
-    const on = btnBoostRef.current || joyBoostRef.current;
-    boostRef.current = on;
-    setBoosting((b) => (b === on ? b : on));
-  }, []);
-  const joyRef = useRef<{ id: string; sx: number; sy: number; cx: number; cy: number } | null>(null);
-  // Measured page-space board origin; touch = pageX/pageY - origin.
-  const boardViewRef = useRef<View>(null);
-  const boardOriginRef = useRef({ x: 0, y: 0 });
-  const measureBoard = useCallback(() => {
-    boardViewRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; });
-  }, []);
-  // Render interpolation: points/headings before this frame's sim steps.
-  const prevPtsRef = useRef<Record<number, Pt[]>>({});
-  const prevAngleRef = useRef<Record<number, number>>({});
-  const alphaRef = useRef(1);
-  // Smoothed camera (lerps toward the interpolated head; null = snap)
-  // and smoothed joystick knob, so neither tracks raw per-frame jitter.
-  const camRef = useRef<Pt | null>(null);
-  const knobRef = useRef<Pt | null>(null);
-  const renderBufRef = useRef<Record<number, Pt[]>>({});
-  // Level goal: reach this length to clear the level. Locked at reset.
-  const [goal, setGoal] = useState(() => 50 + tier * 3);
-  const goalRef = useRef(goal);
-  const goalClearedRef = useRef(false);
-  const awardRef = useRef(award);
-  awardRef.current = award;
-  const deathAwarded = useRef(false);
-  const lastEatSound = useRef(0);
-  const boardRef = useRef(board);
-  boardRef.current = board;
-
-  const setStatusBoth = (s: typeof status) => { statusRef.current = s; setStatus(s); };
-
-  const reset = useCallback((play: boolean, tierOverride?: number) => {
-    const t = tierOverride ?? tierRef.current;
-    worldRef.current = makeWorld(t);
-    worldTierRef.current = t;
-    deathAwarded.current = false;
-    goalClearedRef.current = false;
-    goalRef.current = 50 + t * 3;
-    setGoal(goalRef.current);
-    btnBoostRef.current = false; joyBoostRef.current = false;
-    boostRef.current = false; setBoosting(false);
-    joyRef.current = null;
-    prevPtsRef.current = {}; prevAngleRef.current = {}; alphaRef.current = 1;
-    camRef.current = null; knobRef.current = null; renderBufRef.current = {};
-    setMsg(`Drag to steer · reach length ${goalRef.current} to clear the level!`);
-    setStatusBoth(play ? 'playing' : 'ready');
-    setFrame((f) => f + 1);
-  }, []);
-
-  // Level may load async after mount: rebuild the not-yet-started arena
-  // at the real tier so the rival count/lengths shown are correct.
-  useEffect(() => {
-    if (status === 'ready' && worldTierRef.current !== tier) reset(false);
-  }, [tier, status, reset]);
-
-  /* ---------------- simulation ---------------- */
-
-  /** Positioned burst at a world point (camera-relative). Fired before
-   *  the eat/success sound so the central generic burst is throttled
-   *  away — one small burst at the action, not a duplicate. burst()
-   *  itself throttles small kinds to ~1/650ms, so the sim can call this
-   *  on every eat without flooding the render loop. */
-  const arenaFx = useCallback((
-    p: Pt, kind: 'stars' | 'sparkle', colors: string[], count: number, power: number,
-  ) => {
-    const cam = camRef.current ?? p;
-    const b = boardRef.current;
-    const o = boardOriginRef.current;
-    const sc = b / VIEW_W;
-    const px = (o.x || (avail.width - b) / 2) + b / 2 + (p.x - cam.x) * sc;
-    const py = (o.y || avail.height * 0.44 - b / 2) + b / 2 + (p.y - cam.y) * sc;
-    burst(kind, {
-      x: clamp(px / avail.width, 0.04, 0.96), y: clamp(py / avail.height, 0.04, 0.96),
-      colors, count, power,
-    });
-  }, [avail.width, avail.height]);
-
-  const killSnake = useCallback((w: ArenaWorld, s: ArenaSnake, killer: ArenaSnake | null) => {
-    if (!s.alive) return;
-    s.alive = false;
-    // Body becomes a trail of rich orbs for whoever is nearby.
-    for (let i = 0; i < s.pts.length; i += 2) {
-      w.orbs.push({ id: ++orbSeq, x: s.pts[i].x, y: s.pts[i].y, r: 7, value: 1.5, color: s.color, light: s.light, born: w.time });
-    }
-    if (w.orbs.length > 240) w.orbs.splice(0, w.orbs.length - 240);
-    if (s.id === 0) {
-      btnBoostRef.current = false; joyBoostRef.current = false; boostRef.current = false; setBoosting(false);
-      joyRef.current = null; alphaRef.current = 1;
-      const score = Math.floor(Math.max(0, s.length - 16) * 12) + w.kills * 60;
-      setBest((b) => Math.max(b, score));
-      if (!deathAwarded.current) {
-        deathAwarded.current = true;
-        awardRef.current(Math.min(70, 8 + Math.floor(score / 18) + w.kills * 6));
-      }
-      playGameSound('arenasnake', 'error');
-      setMsg(killer ? `${killer.name} got you! Final score ${score}.` : `You hit the arena wall! Final score ${score}.`);
-      setStatusBoth('over');
-    } else {
-      s.respawnAt = w.time + 2.5;
-      if (killer && killer.id === 0) {
-        w.kills++;
-        awardRef.current(4);
-        arenaFx(s.pts[0], 'sparkle', [s.color, s.light, '#FFF9E6'], 20, 0.9);
-        playGameSound('arenasnake', 'success');
-        noteSolve();
-        setMsg(`${s.name} crashed into you! Scoop up the orbs!`);
-      }
-    }
-  }, [noteSolve, arenaFx]);
-
-  const aiThink = useCallback((w: ArenaWorld, s: ArenaSnake) => {
-    const head = s.pts[0];
-    const fromCenter = Math.hypot(head.x, head.y);
-    // 1) Wall: head back toward the middle, angled like a tangent.
-    if (fromCenter > ARENA_R - 170) {
-      s.targetAngle = Math.atan2(-head.y, -head.x) + (s.id % 2 === 0 ? 0.55 : -0.55);
-      return;
-    }
-    // 2) Body avoidance: probe ahead and to both sides.
-    const probe = (ang: number, d: number): Pt => ({ x: head.x + Math.cos(ang) * d, y: head.y + Math.sin(ang) * d });
-    const blocked = (p: Pt) => {
-      for (const o of w.snakes) {
-        if (!o.alive) continue;
-        // Bbox reject: no body point can be within 36 of the probe if the
-        // head is farther than the whole body length + 36 away.
-        const reach = o.pts.length * SEG + 36;
-        if (Math.abs(o.pts[0].x - p.x) > reach || Math.abs(o.pts[0].y - p.y) > reach) continue;
-        const start = o === s ? 7 : 0;
-        for (let i = start; i < o.pts.length; i++) {
-          if (dist2(p, o.pts[i]) < 36 * 36) return true;
-        }
-      }
-      return Math.hypot(p.x, p.y) > ARENA_R - 30;
-    };
-    if (blocked(probe(s.angle, 78)) || blocked(probe(s.angle, 46))) {
-      const left = s.angle - 0.85; const right = s.angle + 0.85;
-      const leftOk = !blocked(probe(left, 70));
-      const rightOk = !blocked(probe(right, 70));
-      s.targetAngle = leftOk && !rightOk ? left : rightOk && !leftOk ? right : (Math.random() < 0.5 ? left : right);
-      return;
-    }
-    // 3) Seek the nearest orb in range, else wander.
-    let bestOrb: Orb | null = null; let bestD = 320 * 320;
-    for (const o of w.orbs) {
-      const d = dist2(head, o);
-      if (d < bestD) { bestD = d; bestOrb = o; }
-    }
-    if (bestOrb) {
-      s.targetAngle = Math.atan2(bestOrb.y - head.y, bestOrb.x - head.x);
-      if (s.length > 42 && bestD > 200 * 200 && Math.random() < 0.25) s.boostUntil = w.time + 0.7;
-    } else {
-      if (Math.random() < 0.35) s.wander = s.angle + (Math.random() - 0.5) * 1.6;
-      s.targetAngle = s.wander;
-    }
-  }, []);
-
-  const step = useCallback((dt: number) => {
-    const w = worldRef.current;
-    const t = tierRef.current;
-    w.time += dt;
-    const baseSpeed = 138 + t * 6;
-
-    for (const s of w.snakes) {
-      if (!s.alive) {
-        if (s.id !== 0 && w.time >= s.respawnAt) {
-          const a = Math.random() * Math.PI * 2;
-          const head = { x: Math.cos(a) * (ARENA_R - 190), y: Math.sin(a) * (ARENA_R - 190) };
-          const fresh = makeSnake(s.id, s, head, a + Math.PI / 2, arenaAiRespawnLength(t));
-          Object.assign(s, fresh);
-          s.bornAt = w.time; // visual scale-in; collision radius unchanged
-        }
-        continue;
-      }
-      if (s.id !== 0 && w.time >= s.thinkAt) {
-        // Rivals react a little faster at high tiers (0.14s -> ~0.09s).
-        s.thinkAt = w.time + Math.max(0.085, 0.14 - t * 0.006) + Math.random() * 0.06;
-        aiThink(w, s);
-      }
-      const isPlayer = s.id === 0;
-      const boostingNow = s.length > 15 && (isPlayer ? boostRef.current : w.time < s.boostUntil);
-      if (boostingNow) {
-        s.length = Math.max(14, s.length - 2.4 * dt);
-        if (isPlayer) {
-          w.dropTimer -= dt;
-          if (w.dropTimer <= 0) {
-            w.dropTimer = 0.38;
-            const tail = s.pts[s.pts.length - 1];
-            w.orbs.push({ id: ++orbSeq, x: tail.x, y: tail.y, r: 5.5, value: 0.8, color: PLAYER_DEF.color, light: PLAYER_DEF.light, born: w.time });
-          }
-        }
-      }
-      // Player 138+6/tier u/s; rivals get +2/tier on top (138 -> 210).
-      const speed = (baseSpeed + (isPlayer ? 0 : t * 2)) * (boostingNow ? 1.72 : 1);
-      s.angle = angleTurn(s.angle, s.targetAngle, (isPlayer ? 5.6 : 3.5 + t * 0.06) * dt);
-      const head = s.pts[0];
-      head.x += Math.cos(s.angle) * speed * dt;
-      head.y += Math.sin(s.angle) * speed * dt;
-      // Chain: every following point keeps SEG distance from the one ahead.
-      for (let i = 1; i < s.pts.length; i++) {
-        const prev = s.pts[i - 1]; const cur = s.pts[i];
-        const dx = cur.x - prev.x; const dy = cur.y - prev.y;
-        const d = Math.hypot(dx, dy) || 0.0001;
-        cur.x = prev.x + (dx / d) * SEG;
-        cur.y = prev.y + (dy / d) * SEG;
-      }
-      const want = Math.max(9, Math.floor(s.length));
-      while (s.pts.length < want) s.pts.push({ ...s.pts[s.pts.length - 1] });
-      while (s.pts.length > want) s.pts.pop();
-    }
-
-    // Eating.
-    for (const s of w.snakes) {
-      if (!s.alive) continue;
-      const head = s.pts[0];
-      const reach = snakeRadius(s) + 6;
-      for (let i = w.orbs.length - 1; i >= 0; i--) {
-        const o = w.orbs[i];
-        if (Math.abs(o.x - head.x) > reach + o.r || Math.abs(o.y - head.y) > reach + o.r) continue;
-        if (dist2(head, o) < (reach + o.r) * (reach + o.r)) {
-          s.length += o.value;
-          w.orbs.splice(i, 1);
-          if (o.value < 1.2) { // ordinary orbs respawn; death/boost orbs are one-offs
-            const p = randomArenaPoint(40);
-            const [color, light] = pick(ORB_COLORS);
-            w.orbs.push({ id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light, born: w.time });
-          }
-          if (s.id === 0) {
-            const mile = Math.floor(s.length / 30);
-            if (mile > w.milestone) {
-              // Grew big: bigger gold/teal sparkle. Delayed past the
-              // 650ms small-burst throttle so a just-fired eat burst
-              // can't swallow it; head stays near board centre.
-              w.milestone = mile;
-              noteSolve();
-              setMsg(`Length ${Math.floor(s.length)}! The rivals are getting nervous...`);
-              setTimeout(() => {
-                if (statusRef.current === 'playing') {
-                  burst('sparkle', {
-                    x: 0.5, y: 0.44, colors: ['#FFC93C', '#4FF0DC', '#FFF9E6'],
-                    count: 24, power: 1,
-                  });
-                }
-              }, 700);
-            } else {
-              // Small stars in the orb's colour at the head (burst()
-              // throttles, so orb clusters don't flood the screen).
-              arenaFx(head, 'stars', [o.color, o.light ?? o.color], 10, 0.55);
-            }
-            if (w.time - lastEatSound.current > 0.09) { // orb clusters shouldn't machine-gun the sound
-              lastEatSound.current = w.time;
-              playGameSound('arenasnake', 'eat');
-            }
-          }
-        }
-      }
-    }
-
-    // Collisions: wall, rival bodies, head-on (longer snake wins).
-    for (const s of w.snakes) {
-      if (!s.alive) continue;
-      const head = s.pts[0];
-      if (Math.hypot(head.x, head.y) > ARENA_R - snakeRadius(s) * 0.5) {
-        killSnake(w, s, null);
-        continue;
-      }
-      for (const o of w.snakes) {
-        if (o === s || !o.alive || !s.alive) continue;
-        const rr = snakeRadius(s) + snakeRadius(o) - 5;
-        // Bbox reject before the per-segment scan (keeps 10 long rivals cheap).
-        const reach = o.pts.length * SEG + rr;
-        if (Math.abs(o.pts[0].x - head.x) > reach || Math.abs(o.pts[0].y - head.y) > reach) continue;
-        if (dist2(head, o.pts[0]) < rr * rr) {
-          if (s.length < o.length - 2) killSnake(w, s, o);
-          else if (o.length < s.length - 2) killSnake(w, o, s);
-          else if (s.id !== 0) killSnake(w, s, o); // tie: rival yields
-          break;
-        }
-        let hit = false;
-        for (let i = 3; i < o.pts.length; i++) {
-          if (dist2(head, o.pts[i]) < rr * rr) { hit = true; break; }
-        }
-        if (hit) { killSnake(w, s, o); break; }
-      }
-    }
-
-    // Level goal reached: clear the level (Next Level / Keep Playing).
-    const player = w.snakes[0];
-    if (player.alive && !goalClearedRef.current && player.length >= goalRef.current) {
-      goalClearedRef.current = true;
-      btnBoostRef.current = false; joyBoostRef.current = false; boostRef.current = false; setBoosting(false);
-      joyRef.current = null; alphaRef.current = 1;
-      awardRef.current(25);
-      playGameSound('arenasnake', 'win');
-      noteSolve();
-      setMsg(`Length ${Math.floor(player.length)} — level cleared!`);
-      setStatusBoth('won');
-    }
-  }, [aiThink, killSnake, noteSolve, arenaFx]);
-
-  useEffect(() => {
-    if (status !== 'playing') return;
-    let raf = 0;
-    let last = 0;
-    let lastRender = 0;
-    let acc = 0; // ms toward the next fixed sim step
-    const STEP_MS = 1000 / 120;
-    const loop = (now: number) => {
-      if (statusRef.current !== 'playing') return;
-      if (!last) { last = now; lastRender = 0; }
-      const frameMs = Math.min(100, Math.max(0, now - last));
-      acc += frameMs; // clamp stalls, no spiral
-      last = now;
-      // Snapshot pre-step points/headings for render interpolation,
-      // into reused buffers (allocating fresh point arrays for every
-      // snake every frame was a GC-pause source of visible hitches).
-      for (const sn of worldRef.current.snakes) {
-        let buf = prevPtsRef.current[sn.id];
-        if (!buf) { buf = []; prevPtsRef.current[sn.id] = buf; }
-        buf.length = sn.pts.length;
-        for (let i = 0; i < sn.pts.length; i++) {
-          if (buf[i]) { buf[i].x = sn.pts[i].x; buf[i].y = sn.pts[i].y; }
-          else buf[i] = { x: sn.pts[i].x, y: sn.pts[i].y };
-        }
-        prevAngleRef.current[sn.id] = sn.angle;
-      }
-      let steps = 0;
-      while (acc >= STEP_MS && steps < 12 && statusRef.current === 'playing') {
-        step(STEP_MS / 1000);
-        acc -= STEP_MS;
-        steps++;
-      }
-      if (steps === 12 && acc >= STEP_MS) acc %= STEP_MS; // drop backlog, keep phase
-      // prev snapshot is `steps` steps behind curr; alpha lands the
-      // render exactly one step behind sim time, continuous across frames.
-      alphaRef.current = statusRef.current !== 'playing' ? 1
-        : steps === 0 ? 1 : ((steps - 1) + acc / STEP_MS) / steps;
-      // Camera smoothing: exponential lerp (tau ~65ms) toward the
-      // interpolated head, frame-rate independent. The world no longer
-      // inherits every head/frame-time jitter 1:1; the player sits a
-      // few px off centre while moving and settles exactly on centre.
-      // Snap on spawn/reset/death (camRef null) or a huge jump.
-      {
-        const wNow = worldRef.current;
-        const head = wNow.snakes[0]?.pts[0];
-        const prevHead = prevPtsRef.current[0]?.[0];
-        if (head) {
-          const a = alphaRef.current;
-          const tx = prevHead ? prevHead.x + (head.x - prevHead.x) * a : head.x;
-          const ty = prevHead ? prevHead.y + (head.y - prevHead.y) * a : head.y;
-          const cam = camRef.current;
-          if (!cam || Math.hypot(tx - cam.x, ty - cam.y) > 200) {
-            camRef.current = { x: tx, y: ty };
-          } else if (statusRef.current === 'playing') {
-            const k = 1 - Math.exp(-Math.max(1, frameMs) / 65);
-            cam.x += (tx - cam.x) * k;
-            cam.y += (ty - cam.y) * k;
-          }
-        }
-      }
-      // Joystick knob smoothing (tau ~40ms) toward the clamped finger
-      // offset, so the knob glides between touch samples.
-      {
-        const joy = joyRef.current;
-        if (joy) {
-          const dx = joy.cx - joy.sx; const dy = joy.cy - joy.sy;
-          const d = Math.hypot(dx, dy);
-          const cl = d > 34 ? 34 / d : 1;
-          const tx = joy.sx + dx * cl; const ty = joy.sy + dy * cl;
-          const knob = knobRef.current;
-          if (!knob) knobRef.current = { x: tx, y: ty };
-          else {
-            const k = 1 - Math.exp(-Math.max(1, frameMs) / 40);
-            knob.x += (tx - knob.x) * k;
-            knob.y += (ty - knob.y) * k;
-          }
-        } else knobRef.current = null;
-      }
-      if (now - lastRender >= 11) { // ~60fps cap; 15ms skipped whole 60Hz frames on jitter
-        lastRender = now;
-        setFrame((f) => f + 1);
-      }
-      if (statusRef.current === 'playing') raf = requestAnimationFrame(loop);
-      else setFrame((f) => f + 1); // final frame (death/win) exactly on sim state
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [status, step]);
-
-  /* ---------------- input: drag joystick / tap to steer ---------------- */
-
-  // Capture-phase responder (only while playing, so overlay buttons stay
-  // tappable): the board claims the touch before children/ancestors can
-  // steal it, and refuses termination. All coords are pageX/pageY minus
-  // the measured board origin. Steering is the relative vector from
-  // where the thumb landed (virtual joystick), so it works anywhere on
-  // the board and never depends on which segment/orb is under the finger.
-  const pan = useMemo(() => PanResponder.create({
-    onStartShouldSetPanResponder: () => statusRef.current === 'playing',
-    onStartShouldSetPanResponderCapture: () => statusRef.current === 'playing',
-    onMoveShouldSetPanResponder: () => statusRef.current === 'playing',
-    onMoveShouldSetPanResponderCapture: () => statusRef.current === 'playing',
-    onPanResponderTerminationRequest: () => false,
-    onShouldBlockNativeResponder: () => true,
-    onPanResponderGrant: (e) => {
-      // A second finger on the board must not reset the joystick
-      // origin mid-drag (it used to, jerking the heading).
-      if (joyRef.current) return;
-      measureBoard();
-      const o = boardOriginRef.current;
-      const x = e.nativeEvent.pageX - o.x;
-      const y = e.nativeEvent.pageY - o.y;
-      joyRef.current = { id: String(e.nativeEvent.identifier), sx: x, sy: y, cx: x, cy: y };
-      knobRef.current = { x, y }; // knob starts centred, then glides out
-      // A plain tap steers toward the tap (head is screen-centre).
-      const c = boardRef.current / 2;
-      if (Math.hypot(x - c, y - c) >= 24) {
-        worldRef.current.snakes[0].targetAngle = Math.atan2(y - c, x - c);
-      }
-      setFrame((f) => f + 1);
-    },
-    onPanResponderMove: (e, g) => {
-      const joy = joyRef.current;
-      if (!joy) return;
-      // Steering vector comes from gestureState dx/dy (cumulative page
-      // delta since grant): exact even if the measured board origin is
-      // stale (layout shifted) and immune to which art is under the
-      // finger. The knob position still uses the joystick touch itself,
-      // looked up by identifier so a second finger can't hijack it
-      // (nativeEvent alone switches to the newest touch and the old
-      // identifier check then froze steering until release).
-      const touch = e.nativeEvent.touches?.find(
-        (t) => String(t.identifier) === joy.id,
-      );
-      if (touch) {
-        const o = boardOriginRef.current;
-        joy.cx = touch.pageX - o.x;
-        joy.cy = touch.pageY - o.y;
-      } else {
-        joy.cx = joy.sx + g.dx;
-        joy.cy = joy.sy + g.dy;
-      }
-      const v = joySteer(g.dx, g.dy);
-      if (v) {
-        worldRef.current.snakes[0].targetAngle = v.angle;
-        if (joyBoostRef.current !== v.boost) { joyBoostRef.current = v.boost; syncBoost(); }
-      } else if (joyBoostRef.current) {
-        joyBoostRef.current = false; syncBoost();
-      }
-    },
-    // One finger lifted while another remains: if it was the joystick
-    // finger, end steering cleanly instead of freezing on a stale boost.
-    onPanResponderEnd: (e) => {
-      const joy = joyRef.current;
-      if (!joy) return;
-      const ended = e.nativeEvent.changedTouches?.some(
-        (t) => String(t.identifier) === joy.id,
-      );
-      if (ended) {
-        joyRef.current = null; knobRef.current = null;
-        joyBoostRef.current = false; syncBoost();
-        setFrame((f) => f + 1);
-      }
-    },
-    onPanResponderRelease: () => {
-      joyRef.current = null; knobRef.current = null;
-      joyBoostRef.current = false; syncBoost();
-      setFrame((f) => f + 1);
-    },
-    onPanResponderTerminate: () => {
-      joyRef.current = null; knobRef.current = null;
-      joyBoostRef.current = false; syncBoost();
-    },
-  }), [measureBoard, syncBoost]);
-
-  const nextLevel = async () => {
-    const lvl = await advance(); // exactly one level (deduped vs win XP)
-    reset(true, tierForLevel(lvl));
-  };
-  const keepPlaying = () => setStatusBoth('playing'); // goal cleared; endless now
-
-  /* ---------------- render ---------------- */
-
-  const w = worldRef.current;
-  const player = w.snakes[0];
-  const alpha = alphaRef.current;
-  // Interpolated render points in reused buffers (same math as
-  // interpArenaPts, without per-frame array/point allocation).
-  const renderPts: Record<number, Pt[]> = {};
-  for (const sn of w.snakes) {
-    const prev = prevPtsRef.current[sn.id];
-    if (!prev || alpha >= 1) { renderPts[sn.id] = sn.pts; continue; }
-    let buf = renderBufRef.current[sn.id];
-    if (!buf) { buf = []; renderBufRef.current[sn.id] = buf; }
-    buf.length = sn.pts.length;
-    for (let i = 0; i < sn.pts.length; i++) {
-      const c = sn.pts[i];
-      const q = prev[Math.min(i, prev.length - 1)] ?? c;
-      if (buf[i]) { buf[i].x = q.x + (c.x - q.x) * alpha; buf[i].y = q.y + (c.y - q.y) * alpha; }
-      else buf[i] = { x: q.x + (c.x - q.x) * alpha, y: q.y + (c.y - q.y) * alpha };
-    }
-    renderPts[sn.id] = buf;
-  }
-  const cam = camRef.current ?? renderPts[0]?.[0] ?? player.pts[0] ?? { x: 0, y: 0 };
-  const score = Math.floor(Math.max(0, player.length - 16) * 12) + w.kills * 60;
-  const toX = (x: number) => (x - cam.x) * scale + board / 2;
-  const toY = (y: number) => (y - cam.y) * scale + board / 2;
-  const inView = (x: number, y: number, m = 40) =>
-    Math.abs(x - cam.x) < VIEW_W / 2 + m && Math.abs(y - cam.y) < VIEW_W / 2 + m;
-
-  const gridLines: React.ReactNode[] = [];
-  const g0 = Math.floor((cam.x - VIEW_W / 2) / 100) * 100;
-  for (let gx = g0; gx < cam.x + VIEW_W / 2; gx += 100) {
-    const major = ((gx % 300) + 300) % 300 === 0;
-    gridLines.push(<View key={`v${gx}`} style={{ position: 'absolute', left: 0, top: 0, width: major ? 2 : 1.2, height: board, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)', transform: [{ translateX: toX(gx) }] }} />);
-  }
-  const g1 = Math.floor((cam.y - VIEW_W / 2) / 100) * 100;
-  for (let gy = g1; gy < cam.y + VIEW_W / 2; gy += 100) {
-    const major = ((gy % 300) + 300) % 300 === 0;
-    gridLines.push(<View key={`h${gy}`} style={{ position: 'absolute', left: 0, top: 0, width: board, height: major ? 2 : 1.2, backgroundColor: major ? 'rgba(255,224,130,0.10)' : 'rgba(255,255,255,0.055)', transform: [{ translateY: toY(gy) }] }} />);
-  }
-  // dotted texture at grid intersections
-  const gridDots: React.ReactNode[] = [];
-  for (let gx = Math.ceil((cam.x - VIEW_W / 2) / 200) * 200; gx < cam.x + VIEW_W / 2; gx += 200) {
-    for (let gy = Math.ceil((cam.y - VIEW_W / 2) / 200) * 200; gy < cam.y + VIEW_W / 2; gy += 200) {
-      gridDots.push(
-        <View key={`d${gx}-${gy}`} style={{
-          position: 'absolute', left: -2.5, top: -2.5, width: 5, height: 5,
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.13)',
-          transform: [{ translateX: toX(gx) }, { translateY: toY(gy) }],
-        }} />,
-      );
-    }
-  }
-  // soft decorative pools fixed in the world
-  const pools = [
-    { x: -420, y: -320, r: 190, c: 'rgba(79,240,220,0.10)' },
-    { x: 380, y: -440, r: 150, c: 'rgba(255,201,60,0.09)' },
-    { x: 460, y: 300, r: 210, c: 'rgba(183,156,255,0.10)' },
-    { x: -380, y: 420, r: 160, c: 'rgba(255,143,199,0.09)' },
-    { x: 40, y: 40, r: 260, c: 'rgba(255,255,255,0.05)' },
-  ].filter((p) => inView(p.x, p.y, p.r));
-  // boundary warning ticks
-  const ticks: React.ReactNode[] = [];
-  for (let i = 0; i < 60; i++) {
-    const a = (i / 60) * Math.PI * 2;
-    const tx = Math.cos(a) * (ARENA_R - 16); const ty = Math.sin(a) * (ARENA_R - 16);
-    if (!inView(tx, ty)) continue;
-    ticks.push(
-      <View key={i} style={{
-        position: 'absolute', left: -8, top: -2.5, width: 16, height: 5,
-        borderRadius: 999, backgroundColor: i % 2 === 0 ? C.gold : '#FF6B57',
-        transform: [{ translateX: toX(tx) }, { translateY: toY(ty) }, { rotate: `${(a * 180) / Math.PI + 90}deg` }],
-      }} />,
-    );
-  }
-  const playerBoosting = player.alive && boostRef.current && player.length > 15;
-
-  const joy = joyRef.current;
-  const joyKnob = joy ? (knobRef.current ?? { x: joy.sx, y: joy.sy }) : null;
-
-  return (
-    <View style={wrap}>
-      <MemoLevelBar gameId="arenasnake" />
-      <Row>
-        <Pill label="SCORE" value={score} />
-        <Pill label="LENGTH" value={`${Math.floor(player.length)}/${goal}`} />
-        <Pill label="K.O.s" value={w.kills} />
-      </Row>
-
-      <View
-        ref={boardViewRef}
-        collapsable={false}
-        onLayout={measureBoard}
-        {...pan.panHandlers}
-        style={{
-          width: board, height: board, borderRadius: 27, overflow: 'hidden',
-          backgroundColor: '#041E26', borderWidth: 2, borderColor: 'rgba(255,224,130,0.6)',
-          borderTopColor: 'rgba(255,243,176,0.9)', borderBottomColor: 'rgba(0,0,0,0.65)',
-          shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 14,
-          shadowOffset: { width: 0, height: 7 }, elevation: 9,
-        }}
-      >
-        {/* ALL art lives under one pointerEvents="none" layer: no
-            segment/orb/grid/joystick view can ever become the touch
-            target or steal the responder from the board. The status
-            overlay (Play/Resume buttons) stays outside this layer. */}
-        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}>
-        <LinearGradient
-          pointerEvents="none"
-          colors={['#0B3D4D', '#062A33', '#03161C']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }}
-          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}
-        />
-        {/* arena disc: gradient, concentric rings, centre medallion */}
-        <LinearGradient
-          pointerEvents="none"
-          colors={['#17A2B0', '#0E7C86', '#0A5A66', '#073F4A']}
-          locations={[0, 0.45, 0.8, 1]}
-          start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-          style={{
-            position: 'absolute', left: 0, top: 0,
-            width: ARENA_R * 2 * scale, height: ARENA_R * 2 * scale, borderRadius: ARENA_R * scale,
-            borderWidth: 6, borderColor: C.gold,
-            transform: [{ translateX: toX(-ARENA_R) }, { translateY: toY(-ARENA_R) }],
-          }}
-        />
-        {[0.68, 0.4].map((f) => (
-          <View key={f} pointerEvents="none" style={{
-            position: 'absolute', left: 0, top: 0,
-            width: ARENA_R * 2 * f * scale, height: ARENA_R * 2 * f * scale,
-            borderRadius: ARENA_R * f * scale,
-            borderWidth: 2, borderColor: 'rgba(255,255,255,0.14)',
-            transform: [{ translateX: toX(-ARENA_R * f) }, { translateY: toY(-ARENA_R * f) }],
-          }} />
-        ))}
-        {/* danger glow just inside the wall */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: 0, top: 0,
-          width: (ARENA_R - 10) * 2 * scale, height: (ARENA_R - 10) * 2 * scale,
-          borderRadius: (ARENA_R - 10) * scale,
-          borderWidth: 9, borderColor: 'rgba(255,107,87,0.20)',
-          transform: [{ translateX: toX(-ARENA_R + 10) }, { translateY: toY(-ARENA_R + 10) }],
-        }} />
-        {pools.map((p, i) => (
-          <View key={i} pointerEvents="none" style={{
-            position: 'absolute', left: 0, top: 0,
-            width: p.r * 2 * scale, height: p.r * 1.44 * scale, borderRadius: 999,
-            backgroundColor: p.c,
-            transform: [{ translateX: toX(p.x - p.r) }, { translateY: toY(p.y - p.r * 0.72) }, { rotate: `${i * 37}deg` }],
-          }} />
-        ))}
-        {/* centre medallion */}
-        {inView(0, 0, 130) && (
-          <View pointerEvents="none" style={{
-            position: 'absolute', left: 0, top: 0,
-            transform: [{ translateX: toX(-64) }, { translateY: toY(-64) }],
-            width: 128 * scale, height: 128 * scale, borderRadius: 999,
-            borderWidth: 2.5, borderColor: 'rgba(255,224,130,0.55)',
-            backgroundColor: 'rgba(6,50,58,0.28)', alignItems: 'center', justifyContent: 'center',
-          }}>
-            <View style={{
-              width: 84 * scale, height: 84 * scale, borderRadius: 999,
-              borderWidth: 1.6, borderColor: 'rgba(255,255,255,0.3)',
-              alignItems: 'center', justifyContent: 'center',
-            }}>
-              <Icon name="star" size={Math.max(26, 58 * scale)} color="rgba(255,224,130,0.8)" />
-            </View>
-          </View>
-        )}
-        {gridLines}
-        {gridDots}
-        {ticks}
-
-        {/* glowing gem orbs: ONE plain transform-only view each.
-            Was halo + gradient + highlight + shadow + elevation per
-            orb (~25 in view) re-laid-out every frame — a main cause
-            of the frame collapse. Big (death-trail) orbs keep a
-            sparkle; ordinary orbs read via colour + pale rim. */}
-        {w.orbs.filter((o) => inView(o.x, o.y)).map((o) => {
-          const d = Math.max(6, o.r * 2 * scale);
-          const big = o.value > 1.2;
-          // New orbs (death trail, boost drops, respawns) pop in with
-          // an overshoot instead of appearing at full size.
-          const pop = o.born === undefined ? 1 : easeOutBack((w.time - o.born) / 0.22);
-          return (
-            <View key={o.id} pointerEvents="none" style={{
-              position: 'absolute', left: 0, top: 0, width: d, height: d,
-              borderRadius: 999, backgroundColor: o.color,
-              borderWidth: 1.6, borderColor: o.light ?? '#FFFFFF',
-              transform: [
-                { translateX: toX(o.x) - d / 2 }, { translateY: toY(o.y) - d / 2 },
-                { scale: Math.max(0.01, pop) },
-              ],
-            }}>
-              {big && <Sparkle size={d * 0.7} color="#FFFFFF" style={{ position: 'absolute', right: -d * 0.18, top: -d * 0.18 }} />}
-            </View>
-          );
-        })}
-
-        {/* boost trail particles behind the player */}
-        {playerBoosting && (renderPts[0] ?? player.pts).filter((_, i) => i >= 2 && i % 3 === 2 && i < 26).map((p, k) => {
-          const wob = Math.sin(w.time * 22 + k * 1.7) * 9;
-          const px = toX(p.x) + Math.cos(player.angle + Math.PI / 2) * wob;
-          const py = toY(p.y) + Math.sin(player.angle + Math.PI / 2) * wob;
-          const d = Math.max(3, 11 - k * 1.1);
-          return (
-            <View key={k} pointerEvents="none" style={{
-              position: 'absolute', left: 0, top: 0, width: d, height: d,
-              transform: [{ translateX: px - d / 2 }, { translateY: py - d / 2 }],
-              borderRadius: 999, backgroundColor: k % 2 === 0 ? C.gold : PLAYER_DEF.stripe,
-              opacity: 0.85 - k * 0.09,
-            }} />
-          );
-        })}
-
-        {/* snakes, tail first so heads draw on top */}
-        {w.snakes.filter((s) => s.alive).map((s) => {
-          const pts = renderPts[s.id] ?? s.pts;
-          const rAngle = lerpAngle(prevAngleRef.current[s.id] ?? s.angle, s.angle, alpha);
-          const spawnScale = s.id === 0 ? 1 : Math.max(0.05, easeOutBack((w.time - s.bornAt) / 0.3));
-          const baseR = snakeRadius(s) * scale * spawnScale;
-          const segs: React.ReactNode[] = [];
-          // soft ground shadow under the body
-          for (let i = pts.length - 1; i >= 1; i -= 3) {
-            const p = pts[i];
-            if (!inView(p.x, p.y)) continue;
-            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
-            const d = baseR * 2 * taper;
-            segs.push(
-              <View key={`sh${i}`} pointerEvents="none" style={{
-                position: 'absolute', left: 0, top: 0,
-                width: d, height: d * 0.82, borderRadius: 999, backgroundColor: 'rgba(3,22,28,0.30)',
-                transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 + baseR * 0.55 }],
-              }} />,
-            );
-          }
-          for (let i = pts.length - 1; i >= 1; i--) {
-            const p = pts[i];
-            if (!inView(p.x, p.y)) continue;
-            const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
-            const d = baseR * 2 * taper;
-            const fill = i % 4 === 0 ? s.stripe : i % 4 === 2 ? s.belly : s.color;
-            // Plain transform-only circle: per-segment multi-border +
-            // highlight child views were the other half of the frame
-            // collapse. Stripe/belly pattern + dark rim keep the read.
-            segs.push(
-              <View key={i} pointerEvents="none" style={{
-                position: 'absolute', left: 0, top: 0,
-                transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 }],
-                width: d, height: d, borderRadius: 999, backgroundColor: fill,
-                borderWidth: 1, borderColor: s.dark,
-              }} />,
-            );
-          }
-          const head = pts[0];
-          const hd = baseR * 2.2;
-          const hx = toX(head.x); const hy = toY(head.y);
-          const fwd = { x: Math.cos(rAngle), y: Math.sin(rAngle) };
-          const side = { x: -fwd.y, y: fwd.x };
-          const deg = (rAngle * 180) / Math.PI;
-          const tonguePhase = (w.time * 1.6 + s.id * 1.3) % 3;
-          const tongueScale = tonguePhase < 1 ? Math.sin(Math.PI * tonguePhase) : 0;
-          const eye = (sign: number) => {
-            const ex = hx + (fwd.x * 0.34 + side.x * 0.44 * sign) * hd * 0.5;
-            const ey = hy + (fwd.y * 0.34 + side.y * 0.44 * sign) * hd * 0.5;
-            const ed = Math.max(6, hd * 0.34);
-            return (
-              <View key={sign} pointerEvents="none" style={{
-                position: 'absolute', left: ex - ed / 2, top: ey - ed / 2, width: ed, height: ed,
-                borderRadius: 999, backgroundColor: '#FFFFFF', borderWidth: 1.4, borderColor: s.dark,
-                alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-              }}>
-                <View style={{
-                  width: ed * 0.52, height: ed * 0.62, borderRadius: 999, backgroundColor: '#1E1218',
-                  marginLeft: fwd.x * ed * 0.14, marginTop: fwd.y * ed * 0.14,
-                }} />
-                <View style={{
-                  position: 'absolute', left: '18%', top: '12%', width: '34%', height: '26%',
-                  borderRadius: 999, backgroundColor: '#FFFFFF',
-                }} />
-                <View style={{
-                  position: 'absolute', left: 0, right: 0, top: 0, height: '26%',
-                  backgroundColor: s.color, opacity: 0.55,
-                }} />
-              </View>
-            );
-          };
-          const cheek = (sign: number) => {
-            const cx = hx + (fwd.x * 0.1 + side.x * 0.62 * sign) * hd * 0.5;
-            const cy = hy + (fwd.y * 0.1 + side.y * 0.62 * sign) * hd * 0.5;
-            const cd = hd * 0.3;
-            return (
-              <View key={`ch${sign}`} pointerEvents="none" style={{
-                position: 'absolute', left: cx - cd / 2, top: cy - cd / 2.6, width: cd, height: cd * 0.72,
-                borderRadius: 999, backgroundColor: 'rgba(255,120,160,0.5)',
-              }} />
-            );
-          };
-          return (
-            <React.Fragment key={s.id}>
-              {segs}
-              {/* player glow halo */}
-              {s.id === 0 && (
-                <View pointerEvents="none" style={{
-                  position: 'absolute', left: hx - hd * 1.05, top: hy - hd * 1.05,
-                  width: hd * 2.1, height: hd * 2.1, borderRadius: 999,
-                  backgroundColor: PLAYER_DEF.color, opacity: playerBoosting ? 0.30 : 0.16,
-                }} />
-              )}
-              {/* forked tongue */}
-              {tongueScale > 0.02 && (
-                <View pointerEvents="none" style={{
-                  position: 'absolute',
-                  left: hx + fwd.x * hd * 0.62 - hd * 0.3, top: hy + fwd.y * hd * 0.62 - 2,
-                  width: hd * 0.6, height: 4,
-                  transform: [{ rotate: `${deg}deg` }, { scaleX: tongueScale }],
-                }}>
-                  <View style={{ position: 'absolute', left: 0, top: 1, width: '68%', height: 2.6, borderRadius: 999, backgroundColor: '#FF4D6D' }} />
-                  <View style={{ position: 'absolute', right: 0, top: -2.5, width: '36%', height: 2.2, borderRadius: 999, backgroundColor: '#FF4D6D', transform: [{ rotate: '-24deg' }] }} />
-                  <View style={{ position: 'absolute', right: 0, top: 3.5, width: '36%', height: 2.2, borderRadius: 999, backgroundColor: '#FF4D6D', transform: [{ rotate: '24deg' }] }} />
-                </View>
-              )}
-              {/* head */}
-              <LinearGradient
-                pointerEvents="none"
-                colors={[s.light, s.color, s.dark]}
-                locations={[0, 0.5, 1]}
-                start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
-                style={{
-                  position: 'absolute', left: hx - hd / 2, top: hy - hd / 2, width: hd, height: hd,
-                  borderRadius: 999, overflow: 'hidden',
-                  borderWidth: 2.5, borderColor: s.id === 0 ? '#FFFFFF' : s.dark,
-                }}
-              >
-                <View style={{
-                  position: 'absolute', left: '12%', top: '6%', width: '44%', height: '26%',
-                  borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.6)', transform: [{ rotate: '-16deg' }],
-                }} />
-                {/* scale spots */}
-                <View style={{ position: 'absolute', right: '14%', top: '30%', width: '16%', height: '16%', borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.35)', transform: [{ rotate: '45deg' }] }} />
-                <View style={{ position: 'absolute', left: '16%', bottom: '16%', width: '13%', height: '13%', borderRadius: 3, backgroundColor: 'rgba(0,0,0,0.14)', transform: [{ rotate: '45deg' }] }} />
-              </LinearGradient>
-              {/* snout */}
-              <View pointerEvents="none" style={{
-                position: 'absolute',
-                left: hx + fwd.x * hd * 0.34 - hd * 0.27, top: hy + fwd.y * hd * 0.34 - hd * 0.2,
-                width: hd * 0.54, height: hd * 0.4, borderRadius: 999,
-                backgroundColor: s.belly, borderWidth: 1.4, borderColor: s.dark,
-                transform: [{ rotate: `${deg}deg` }], overflow: 'hidden',
-              }}>
-                <View style={{ position: 'absolute', left: '10%', top: '8%', width: '46%', height: '34%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.75)' }} />
-                {[-1, 1].map((sign) => (
-                  <View key={sign} style={{
-                    position: 'absolute', right: '14%', top: sign < 0 ? '24%' : '58%',
-                    width: Math.max(2.4, hd * 0.07), height: Math.max(2.4, hd * 0.07),
-                    borderRadius: 999, backgroundColor: s.dark,
-                  }} />
-                ))}
-              </View>
-              {cheek(1)}{cheek(-1)}
-              {eye(1)}{eye(-1)}
-              {/* crest: gold star for the player, coat dots for rivals */}
-              {s.id === 0 ? (
-                <View pointerEvents="none" style={{
-                  position: 'absolute',
-                  left: hx - fwd.x * hd * 0.42 - 11, top: hy - fwd.y * hd * 0.42 - 11,
-                  width: 22, height: 22, alignItems: 'center', justifyContent: 'center',
-                }}>
-                  <Icon name="star" size={20} color={C.gold} />
-                </View>
-              ) : [-1, 0, 1].map((k) => {
-                const cx = hx - fwd.x * hd * 0.4 + side.x * k * hd * 0.24;
-                const cy = hy - fwd.y * hd * 0.4 + side.y * k * hd * 0.24;
-                const cd = hd * (k === 0 ? 0.24 : 0.18);
-                return (
-                  <View key={k} pointerEvents="none" style={{
-                    position: 'absolute', left: cx - cd / 2, top: cy - cd / 2, width: cd, height: cd,
-                    borderRadius: 999, backgroundColor: s.stripe, borderWidth: 1.4, borderColor: s.dark,
-                  }} />
-                );
-              })}
-              {s.id !== 0 && inView(head.x, head.y) && (
-                <View pointerEvents="none" style={{
-                  position: 'absolute', left: 0, top: 0, width: 92,
-                  transform: [{ translateX: hx - 46 }, { translateY: hy - hd / 2 - 24 }],
-                  flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4,
-                  paddingVertical: 2, borderRadius: 999,
-                  backgroundColor: 'rgba(4,30,38,0.62)', borderWidth: 1.2, borderColor: s.color,
-                }}>
-                  <View style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: s.color, borderWidth: 1, borderColor: '#FFFFFF' }} />
-                  <Text style={{ fontFamily: FONT, fontSize: 11.5, color: C.cream }}>{s.name} · {Math.floor(s.length)}</Text>
-                </View>
-              )}
-            </React.Fragment>
-          );
-        })}
-
-        {/* vignette + top sheen */}
-        <LinearGradient
-          pointerEvents="none"
-          colors={['rgba(3,22,28,0.38)', 'rgba(3,22,28,0)', 'rgba(3,22,28,0)', 'rgba(3,22,28,0.42)']}
-          locations={[0, 0.22, 0.78, 1]}
-          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}
-        />
-        <Sheen opacity={0.08} />
-
-        {/* joystick */}
-        {joy && joyKnob && (
-          <>
-            <View style={{
-              position: 'absolute', left: 0, top: 0, width: 76, height: 76,
-              transform: [{ translateX: joy.sx - 38 }, { translateY: joy.sy - 38 }],
-              borderRadius: 999, borderWidth: 2, borderColor: 'rgba(255,224,130,0.65)',
-              backgroundColor: 'rgba(6,50,58,0.35)',
-              alignItems: 'center', justifyContent: 'center',
-            }}>
-              <View style={{
-                width: 52, height: 52, borderRadius: 999, borderWidth: 1.4,
-                borderColor: 'rgba(255,255,255,0.35)', borderStyle: 'dashed',
-              }} />
-            </View>
-            <LinearGradient
-              colors={['#FFE9A8', '#FFC93C', '#D99A06']}
-              start={{ x: 0.2, y: 0 }} end={{ x: 0.8, y: 1 }}
-              style={{
-                position: 'absolute', left: 0, top: 0, width: 36, height: 36,
-                borderRadius: 999, borderWidth: 2, borderColor: '#FFF3B0', overflow: 'hidden',
-                transform: [{ translateX: joyKnob.x - 18 }, { translateY: joyKnob.y - 18 }],
-              }}
-            >
-              <View style={{ position: 'absolute', left: '16%', top: '10%', width: '42%', height: '30%', borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.85)' }} />
-            </LinearGradient>
-          </>
-        )}
-
-        {/* minimap */}
-        <LinearGradient
-          pointerEvents="none"
-          colors={['rgba(17,112,127,0.85)', 'rgba(6,50,58,0.85)']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }}
-          style={{
-            position: 'absolute', right: 10, top: 10, width: 58, height: 58, borderRadius: 999,
-            borderWidth: 2, borderColor: 'rgba(255,224,130,0.75)', overflow: 'hidden',
-          }}
-        >
-          <View style={{
-            position: 'absolute', left: 13, top: 13, width: 28, height: 28, borderRadius: 999,
-            borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)',
-          }} />
-          <View pointerEvents="none" style={{
-            position: 'absolute', left: 0, right: 0, top: 21, alignItems: 'center',
-          }}>
-            <Icon name="star" size={13} color="rgba(255,224,130,0.75)" />
-          </View>
-          {w.snakes.filter((s) => s.alive).map((s) => (
-            <View key={s.id} style={{
-              position: 'absolute', left: 0, top: 0,
-              width: s.id === 0 ? 9 : 6, height: s.id === 0 ? 9 : 6, borderRadius: 999,
-              backgroundColor: s.id === 0 ? '#FFFFFF' : s.color,
-              borderWidth: s.id === 0 ? 2 : 1, borderColor: s.id === 0 ? PLAYER_DEF.color : 'rgba(0,0,0,0.4)',
-              transform: [
-                { translateX: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).x / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3) },
-                { translateY: 29 + ((renderPts[s.id]?.[0] ?? s.pts[0]).y / ARENA_R) * 24 - (s.id === 0 ? 4.5 : 3) },
-              ],
-            }} />
-          ))}
-        </LinearGradient>
-        </View>
-
-        {/* overlays */}
-        {status !== 'playing' && (
-          <LinearGradient
-            colors={['rgba(6,50,58,0.30)', 'rgba(4,30,38,0.62)']}
-            start={{ x: 0, y: 0 }} end={{ x: 0.7, y: 1 }}
-            style={{
-              position: 'absolute', left: 0, right: 0, top: 0, bottom: 0,
-              alignItems: 'center', justifyContent: 'center', paddingHorizontal: 26,
-            }}
-          >
-            <LinearGradient
-              colors={['#11707F', '#0A4A57', '#06323A']}
-              start={{ x: 0, y: 0 }} end={{ x: 0.85, y: 1 }}
-              style={{
-                alignSelf: 'stretch', alignItems: 'center', gap: 13,
-                paddingVertical: 20, paddingHorizontal: 18, borderRadius: 27,
-                borderWidth: 2, borderColor: 'rgba(255,224,130,0.65)',
-                borderTopColor: 'rgba(255,243,176,0.95)', borderBottomColor: 'rgba(0,0,0,0.6)',
-                overflow: 'hidden',
-                shadowColor: '#000', shadowOpacity: 0.55, shadowRadius: 16,
-                shadowOffset: { width: 0, height: 8 }, elevation: 10,
-              }}
-            >
-              <Sheen opacity={0.14} />
-              <Sparkle size={17} style={{ position: 'absolute', left: 14, top: 12 }} />
-              <Sparkle size={12} color="#FFFFFF" style={{ position: 'absolute', right: 16, top: 18 }} />
-              <Banner text={status === 'ready' ? 'Arena Snake' : status === 'paused' ? 'Paused' : status === 'won' ? 'Level cleared!' : `Score ${score}`} />
-              <Text style={{ fontFamily: FONT, color: C.cream, fontSize: 14, textAlign: 'center', paddingHorizontal: 8 }}>
-                {status === 'ready'
-                  ? `${w.snakes.length - 1} rival snakes are in the arena. Reach length ${goal} to clear the level!`
-                  : status === 'paused' ? 'Take a breather.' : msg}
-              </Text>
-              {status === 'won' ? (
-                <>
-                  <Btn gold label="Next Level" onPress={nextLevel} />
-                  <Btn small label="Keep Playing" onPress={keepPlaying} />
-                </>
-              ) : status === 'paused'
-                ? <Btn gold label="Resume" onPress={() => setStatusBoth('playing')} />
-                : <Btn gold label={status === 'ready' ? 'Play' : 'Play again'} onPress={() => reset(true)} />}
-            </LinearGradient>
-          </LinearGradient>
-        )}
-      </View>
-
-      <View style={msgSlot}>
-        {status === 'playing' || status === 'ready' || status === 'won'
-          ? <Text style={msgText}>{msg}</Text>
-          : <Text style={msgText}>{status === 'paused' ? 'Paused' : `Best this session: ${Math.max(best, score)}`}</Text>}
-      </View>
-
-      <Row>
-        <Pressable
-          onPressIn={() => { btnBoostRef.current = true; syncBoost(); }}
-          onPressOut={() => { btnBoostRef.current = false; syncBoost(); }}
-          style={{
-            borderRadius: 19, overflow: 'hidden', borderWidth: 2,
-            borderColor: boosting ? '#FFF3B0' : 'rgba(255,224,130,0.5)',
-            borderBottomColor: boosting ? '#8A6A10' : 'rgba(0,0,0,0.55)',
-            shadowColor: boosting ? C.gold : '#000',
-            shadowOpacity: boosting ? 0.85 : 0.4, shadowRadius: boosting ? 12 : 6,
-            shadowOffset: { width: 0, height: 4 }, elevation: boosting ? 9 : 5,
-          }}
-        >
-          <LinearGradient
-            colors={boosting ? ['#FFE9A8', '#FFC93C', '#D99A06'] : ['#17A2B0', '#0E7C86', '#0A4A57']}
-            start={{ x: 0, y: 0 }} end={{ x: 0.4, y: 1 }}
-            style={{ paddingVertical: 12, paddingHorizontal: 22 }}
-          >
-            <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: '42%', backgroundColor: 'rgba(255,255,255,0.28)' }} />
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
-              <TriMark dir="right" size={11} color={boosting ? C.ink : C.cream} />
-              <TriMark dir="right" size={11} color={boosting ? C.ink : C.cream} />
-              <Text style={{
-                fontFamily: FONT, fontSize: 16, letterSpacing: 0.6, marginLeft: 5,
-                color: boosting ? C.ink : C.cream,
-                textShadowColor: boosting ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.5)',
-                textShadowRadius: 2, textShadowOffset: { width: 0, height: 1 },
-              }}>BOOST</Text>
-            </View>
-          </LinearGradient>
-        </Pressable>
-        {status === 'playing'
-          ? <Btn label="Pause" onPress={() => { btnBoostRef.current = false; joyBoostRef.current = false; syncBoost(); joyRef.current = null; alphaRef.current = 1; setStatusBoth('paused'); }} />
-          : <Btn label="Restart" onPress={() => reset(true)} />}
-      </Row>
-      <Text style={hintText}>Drag anywhere to steer · push far or hold BOOST to speed up (costs length) · make rivals crash into you!</Text>
       {splash}
     </View>
   );

@@ -1,14 +1,65 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, View, ViewStyle, useWindowDimensions } from 'react-native';
+import { Animated, Easing, Image, PanResponder, Pressable, StyleSheet, Text, View, ViewStyle, useWindowDimensions } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import { C, FONT, FONT2, GRAD, gloss, shadow } from '../theme';
-import { Banner, Btn, Pill, Row, buzz, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { Banner, Btn, buzz, interstitialPlacementForLabel, loadBest, playGameSound, rnd, saveBest, shuffle } from '../ui';
+import { showInterstitialAdAsync } from '../ads';
 import AdBanner from '../AdBanner';
 import { setTension } from '../juice';
 import { LevelBar, tierForLevel, useLevel, useMotivation } from '../progress';
 import { Icon, RotateMark } from '../icons';
 import { BoardTexture, burst } from '../fx';
+
+/** Independent sprites: glossy wood-grain blocks per Wood colour and the
+ *  hit-explosion / miss-splash markers (assets/sprites/board, PIL), plus
+ *  illustrated warships (assets/sprites/gen-board: image-generated on a
+ *  magenta sheet, chroma-keyed/sliced with PIL to transparent PNGs).
+ *  No baked text in any sprite, no flattened render backgrounds. */
+const WOOD_SPRITES: Record<string, any> = {
+  '#FF5A4E': require('../../assets/sprites/board/wood-red.png'),
+  '#12B5A5': require('../../assets/sprites/board/wood-teal.png'),
+  '#FFC93C': require('../../assets/sprites/board/wood-yellow.png'),
+  '#9B6BFF': require('../../assets/sprites/board/wood-purple.png'),
+  '#FF8A2A': require('../../assets/sprites/board/wood-orange.png'),
+  '#62C93C': require('../../assets/sprites/board/wood-green.png'),
+  '#FF7EB6': require('../../assets/sprites/board/wood-pink.png'),
+  '#2E9BFF': require('../../assets/sprites/board/wood-blue.png'),
+};
+// Illustrated glossy top-down warships per hull colour and length
+// (gen-board), each canvas pre-fitted to its on-board box aspect so the
+// hull is never stretched: horizontal canvases are cells : beamCells,
+// the `v` variants cells*1.24 : beamCells (vertical ships span taller
+// cells), beamCells = 0.92 / 1.12 / 1.28 for lengths 2 / 3 / 4 (see
+// shipOverlay) — close to the render's beam, not round3's flat 1.6.
+// A soft water shadow is baked under each hull. `side` is the matching
+// side-profile ship for the fleet strip, like the render's bottom bar.
+const SHIP_SPRITES: Record<string, Record<string, any>> = {
+  '#F2762E': { 2: require('../../assets/sprites/gen-board/ship-orange-2.png'), '2v': require('../../assets/sprites/gen-board/ship-orange-2v.png'), 3: require('../../assets/sprites/gen-board/ship-orange-3.png'), '3v': require('../../assets/sprites/gen-board/ship-orange-3v.png'), 4: require('../../assets/sprites/gen-board/ship-orange-4.png'), '4v': require('../../assets/sprites/gen-board/ship-orange-4v.png'), side: require('../../assets/sprites/gen-board/ship-side-orange.png') },
+  '#0FA3A3': { 2: require('../../assets/sprites/gen-board/ship-teal-2.png'), '2v': require('../../assets/sprites/gen-board/ship-teal-2v.png'), 3: require('../../assets/sprites/gen-board/ship-teal-3.png'), '3v': require('../../assets/sprites/gen-board/ship-teal-3v.png'), 4: require('../../assets/sprites/gen-board/ship-teal-4.png'), '4v': require('../../assets/sprites/gen-board/ship-teal-4v.png'), side: require('../../assets/sprites/gen-board/ship-side-teal.png') },
+  '#1499C9': { 2: require('../../assets/sprites/gen-board/ship-blue-2.png'), '2v': require('../../assets/sprites/gen-board/ship-blue-2v.png'), 3: require('../../assets/sprites/gen-board/ship-blue-3.png'), '3v': require('../../assets/sprites/gen-board/ship-blue-3v.png'), 4: require('../../assets/sprites/gen-board/ship-blue-4.png'), '4v': require('../../assets/sprites/gen-board/ship-blue-4v.png'), side: require('../../assets/sprites/gen-board/ship-side-blue.png') },
+  '#F2B705': { 2: require('../../assets/sprites/gen-board/ship-yellow-2.png'), '2v': require('../../assets/sprites/gen-board/ship-yellow-2v.png'), 3: require('../../assets/sprites/gen-board/ship-yellow-3.png'), '3v': require('../../assets/sprites/gen-board/ship-yellow-3v.png'), 4: require('../../assets/sprites/gen-board/ship-yellow-4.png'), '4v': require('../../assets/sprites/gen-board/ship-yellow-4v.png'), side: require('../../assets/sprites/gen-board/ship-side-yellow.png') },
+};
+const EXPLOSION_SPRITE = require('../../assets/sprites/board/explosion.png');
+/** Proof seed (web only): ?proof=1 starts Wood Blocks / Warship in a real
+ *  playable mid-game state matching the bright renders, for screenshots.
+ *  Normal starts (no param, native) are completely unchanged. */
+function readProofSeed(): boolean {
+  try {
+    const loc = (globalThis as any).location;
+    const q = new URLSearchParams(loc?.search || '');
+    if (q.get('proof') === '1') return true;
+    return new URLSearchParams((loc?.hash || '').replace(/^#/, '')).get('proof') === '1';
+  } catch { return false; }
+}
+// Latched once at module load: a later URL rewrite or remount must not
+// drop the seed mid-session (round1 proof boards came up empty /
+// unshot). While proof is on, every resume /
+// AsyncStorage load+save and tier re-deal below is guarded off, so a
+// saved game can never overwrite the seeded board and the seed is never
+// persisted over a real save.
+const PROOF_SEED = readProofSeed();
+function isProofSeed(): boolean { return PROOF_SEED || readProofSeed(); }
 
 /**
  * Height-aware one-screen fit. `chrome` = vertical space this game needs for
@@ -20,8 +71,12 @@ import { BoardTexture, burst } from '../fx';
  */
 function useFit(chrome: number, minBoard = 210) {
   const { width, height } = useWindowDimensions();
-  const W = Math.min(width - 32, 400);
-  const board = Math.max(minBoard, Math.min(W, height - chrome));
+  // Render hero scale: boards fill ~94% of the phone width. `chrome` budgets
+  // include the shell scenery header (~190) + bottom scenery (~58).
+  const W = Math.min(Math.round(width * 0.96), 560);
+  // Height budget only (no width cap): Wood/Checkers boards are taller
+  // than square, Warship caps its own cell size by width.
+  const board = Math.max(minBoard, height - chrome);
   return { W, board, height, width };
 }
 
@@ -82,15 +137,15 @@ function RiseIn({ children, style, delay = 0, rise = 14 }: { children: React.Rea
 
 function ModeToggle({ twoPlayer, onChange, disabled, gameId }: { twoPlayer: boolean; onChange: (v: boolean) => void; disabled?: boolean; gameId?: string }) {
   return (
-    <View style={{ flexDirection: 'row', backgroundColor: 'rgba(4,40,48,0.45)', borderRadius: 18, borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', padding: 3, gap: 3, ...shadow }}>
+    <View style={{ flexDirection: 'row', backgroundColor: '#FFFFFF', borderRadius: 999, borderWidth: 1.5, borderColor: '#E9B949', borderTopColor: '#FFF3C4', borderBottomWidth: 3, borderBottomColor: '#C98A1B', padding: 2, gap: 2, ...shadow }}>
       {[{ v: false, label: 'vs AI' }, { v: true, label: '2 Players' }].map((o) => (
         <Pressable key={o.label} disabled={disabled} onPress={() => { buzz('light'); if (gameId) playGameSound(gameId, 'flip'); onChange(o.v); }}
           accessibilityRole="button" accessibilityState={{ selected: twoPlayer === o.v }}
-          style={{ paddingVertical: 8, paddingHorizontal: 16, borderRadius: 14, minHeight: 40, justifyContent: 'center', overflow: 'hidden',
+          style={{ paddingVertical: 4, paddingHorizontal: 11, borderRadius: 999, minHeight: 26, justifyContent: 'center', overflow: 'hidden',
             backgroundColor: twoPlayer === o.v ? C.gold : 'transparent', opacity: disabled ? 0.5 : 1 }}>
           {twoPlayer === o.v ? <LinearGradient pointerEvents="none" colors={GRAD.gold} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} /> : null}
           {twoPlayer === o.v ? <View pointerEvents="none" style={gloss} /> : null}
-          <Text style={{ fontFamily: FONT, fontSize: 14, color: twoPlayer === o.v ? C.ink : C.cream }}>{o.label}</Text>
+          <Text style={{ fontFamily: FONT, fontSize: 12.5, color: twoPlayer === o.v ? C.ink : C.cream }}>{o.label}</Text>
         </Pressable>
       ))}
     </View>
@@ -98,11 +153,124 @@ function ModeToggle({ twoPlayer, onChange, disabled, gameId }: { twoPlayer: bool
 }
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'center', gap: 8, paddingVertical: 4, alignSelf: 'center' },
-  hint: { fontFamily: FONT, color: C.muted, fontSize: 13, textAlign: 'center' },
-  board: { backgroundColor: C.panel, borderWidth: 2.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.6)', borderBottomWidth: 5, borderBottomColor: 'rgba(3,38,46,0.65)', borderRadius: 23, padding: 6, ...shadow },
-  msg: { fontFamily: FONT, color: C.cream, fontSize: 15, textAlign: 'center', minHeight: 20 },
+  wrap: { flex: 1, justifyContent: 'space-between', alignItems: 'center', gap: 6, paddingVertical: 0, alignSelf: 'stretch', width: '100%' },
+  hint: { fontFamily: FONT, color: C.muted, fontSize: 12, textAlign: 'center' },
+  board: { backgroundColor: '#FFFBF0', borderWidth: 3.5, borderColor: '#E9B949', borderTopColor: '#FFF3C4', borderBottomWidth: 6, borderBottomColor: '#C98A1B', borderRadius: 26, padding: 6, ...shadow },
+  msg: { fontFamily: FONT, color: C.cream, fontSize: 13.5, textAlign: 'center', minHeight: 17 },
 });
+
+/**
+ * One compact chip for the single quiet row that replaces the old stacked
+ * stat / mode / difficulty rows (render fidelity: the board is the hero).
+ * Pressable chips replicate Btn's label-based interstitial hook exactly, so
+ * shrinking a Btn into a chip never drops an ad placement.
+ */
+function TinyChip({ label, onPress, selected, gold, disabled, flex, small }: {
+  label: string; onPress?: () => void; selected?: boolean; gold?: boolean; disabled?: boolean; flex?: boolean; small?: boolean;
+}) {
+  const body = (
+    <>
+      {(selected || gold) && <LinearGradient pointerEvents="none" colors={GRAD.gold} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 999 }} />}
+      <View pointerEvents="none" style={gloss} />
+      <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: small ? 11.5 : 12.5, color: selected || gold ? C.ink : '#0B5A66' }}>{label}</Text>
+    </>
+  );
+  const style: ViewStyle = {
+    minHeight: 30, paddingVertical: 5, paddingHorizontal: small ? 7 : 10, borderRadius: 999, overflow: 'hidden', flexShrink: 1,
+    alignItems: 'center', justifyContent: 'center', flexDirection: 'row',
+    backgroundColor: 'rgba(255,255,255,0.94)', borderWidth: 1.5,
+    borderColor: selected || gold ? '#E9B949' : 'rgba(18,181,165,0.55)', borderTopColor: '#FFFFFF',
+    borderBottomWidth: 3, borderBottomColor: selected || gold ? '#C98A1B' : 'rgba(11,124,134,0.55)',
+    opacity: disabled ? 0.45 : 1, ...(flex ? { flex: 1 } : null), ...shadow,
+  };
+  if (!onPress) return <View style={style}>{body}</View>;
+  return (
+    <Pressable disabled={disabled} accessibilityRole="button" accessibilityLabel={label}
+      accessibilityState={{ selected: !!selected, disabled: !!disabled }} style={style}
+      onPress={() => {
+        buzz(); onPress();
+        const placement = interstitialPlacementForLabel(label);
+        if (placement) setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+      }}>{body}</Pressable>
+  );
+}
+
+/**
+ * Render bottom pill: big glossy capsule — white with teal text (Hint)
+ * or filled teal with a gold rim and white text (Next / Place / Undo),
+ * drawn icon on the left, optional count badge. Same label-based
+ * interstitial hook as TinyChip/Btn, so ads are preserved exactly.
+ */
+function RenderPill({ label, onPress, disabled, primary, icon, badge, big, adLabel }: {
+  label: string; onPress: () => void; disabled?: boolean; primary?: boolean;
+  icon?: 'hint' | 'undo' | 'play' | 'add'; badge?: number; big?: boolean;
+  /** Label the interstitial hook keys off, when the display label differs
+      (Warship's render "Next" pill is a fresh battle, so it must keep the
+      New Game retry placement, not the next-level one). */
+  adLabel?: string;
+}) {
+  return (
+    <Pressable disabled={disabled} accessibilityRole="button" accessibilityLabel={label}
+      accessibilityState={{ disabled: !!disabled }}
+      onPress={() => {
+        buzz(); onPress();
+        const placement = interstitialPlacementForLabel(adLabel ?? label);
+        if (placement) setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+      }}
+      style={{ flex: 1, height: big ? 62 : 54, borderRadius: 999, overflow: 'hidden', opacity: disabled ? 0.45 : 1,
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
+        backgroundColor: primary ? '#0FA3A3' : '#FFFFFF',
+        borderWidth: 2.5, borderColor: primary ? '#E9B949' : '#12B5A5',
+        borderTopColor: primary ? '#FFE9A8' : '#BFF3EC',
+        borderBottomWidth: 5, borderBottomColor: primary ? '#B97F06' : '#0B7C86', ...shadow }}>
+      <LinearGradient pointerEvents="none"
+        colors={primary ? ['#2ED3C6', '#0FA3A3', '#0B7C86'] : ['#FFFFFF', '#F2FBFC', '#DFF3F8']}
+        start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+      <View pointerEvents="none" style={{ position: 'absolute', left: 14, top: 5, width: 54, height: 14, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.5)', transform: [{ rotate: '-10deg' }] }} />
+      {icon && <Icon name={icon} size={big ? 28 : 24} color={primary ? '#FFFFFF' : '#0B7C86'} />}
+      <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: big ? 21 : 18, color: primary ? '#FFFFFF' : '#0B5A66' }}>{label}</Text>
+      {badge != null && (
+        <View style={{ minWidth: 23, height: 23, borderRadius: 12, backgroundColor: C.gold, borderWidth: 1.5, borderColor: '#B97F06', borderBottomWidth: 3, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}>
+          <Text style={{ fontFamily: FONT2, fontSize: 13, color: C.ink }}>{badge}</Text>
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
+/** Quiet text action under the render pills (difficulty / shuffle / new):
+ *  keeps every secondary control reachable without competing with the
+ *  hero board or the big pills. Same interstitial hook as the chips. */
+function QuietAction({ label, onPress, disabled }: { label: string; onPress: () => void; disabled?: boolean }) {
+  return (
+    <Pressable disabled={disabled} accessibilityRole="button" accessibilityLabel={label} hitSlop={8}
+      onPress={() => {
+        buzz(); onPress();
+        const placement = interstitialPlacementForLabel(label);
+        if (placement) setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+      }}
+      style={{ paddingVertical: 2, paddingHorizontal: 6, opacity: disabled ? 0.4 : 1 }}>
+      <Text style={{ fontFamily: FONT, fontSize: 12, color: '#0B7C86' }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+/** Feedback toast floating over the board's quiet edge — keeps the message
+ *  without spending a layout row the hero board needs. */
+function MsgToast({ text, bottom }: { text: string; bottom?: boolean }) {
+  if (!text) return null;
+  return (
+    <View pointerEvents="none" style={{
+      position: 'absolute', left: 14, right: 14, ...(bottom ? { bottom: 10 } : { top: 10 }), zIndex: 20,
+      alignItems: 'center',
+    }}>
+      <View style={{ backgroundColor: 'rgba(255,255,255,0.92)', borderRadius: 999, borderWidth: 1.5, borderColor: 'rgba(18,181,165,0.6)', borderBottomWidth: 3, borderBottomColor: 'rgba(11,124,134,0.5)', paddingVertical: 4, paddingHorizontal: 13, ...shadow }}>
+        <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 12.5, color: '#0B5A66' }}>{text}</Text>
+      </View>
+    </View>
+  );
+}
 
 /**
  * Approximate window-fraction origin for a board cell (burst x/y). Boards
@@ -266,9 +434,10 @@ async function loadHintTokens(): Promise<number> {
  *    undo, redeal): slides up from one row below while fading in, so
  *    rows glide into the gap instead of teleporting.
  */
-function MCellDisc({ c, cs, index, isSel, isHint, inLine }: {
-  c: MCell; cs: number; index: number; isSel: boolean; isHint: boolean; inLine: boolean;
+function MCellDisc({ c, cs, h, index, isSel, isHint, inLine }: {
+  c: MCell; cs: number; h?: number; index: number; isSel: boolean; isHint: boolean; inLine: boolean;
 }) {
+  const th = h ?? cs;
   const enter = useRef(new Animated.Value(0)).current;
   const lift = useRef(new Animated.Value(1)).current;
   const clear = useRef(new Animated.Value(1)).current;
@@ -312,13 +481,23 @@ function MCellDisc({ c, cs, index, isSel, isHint, inLine }: {
     prev.current = { v: c.v, cleared: c.cleared };
   }, [c.v, c.cleared, cs, clear, shift, fade]);
   const highlighted = isSel || inLine || isHint;
+  // Pastel tile per digit (render: coral / sky / mint / peach / lavender
+  // cycling), dark teal number, gold ring when selected / hinted / paired.
+  // Saturated candy tiles like the render (coral / sky / mint / peach /
+  // lavender), each with a darker candy edge underneath.
+  const TILE: [string, string][] = [
+    ['#8FE3B0', '#3FA46A'], ['#C9A8F5', '#8A5FD6'], ['#FF9A8A', '#E05244'],
+    ['#8ACBF5', '#3D8BD6'], ['#FFC078', '#E07F2E'], ['#8FE3B0', '#3FA46A'],
+    ['#FFAB91', '#E06A44'], ['#93DDF0', '#3799BC'], ['#D3B3F7', '#9668D8'],
+  ];
+  const [tileBg, tileEdge] = TILE[(Math.max(1, c.v) - 1) % TILE.length];
   return (
     <Animated.View style={{
-      width: cs * 0.86, height: cs * 0.86, borderRadius: cs * 0.43, alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-      backgroundColor: inLine && c.cleared ? 'rgba(30,127,224,0.45)' : isSel || inLine ? '#1E7FE0' : isHint ? C.gold : 'transparent',
-      borderWidth: highlighted ? 1.5 : 0, borderColor: 'rgba(255,255,255,0.75)',
-      borderBottomWidth: highlighted ? 3 : 0, borderBottomColor: 'rgba(6,50,80,0.45)',
-      ...(highlighted ? shadow : null),
+      width: cs * 0.97, height: th * 0.965, borderRadius: cs * 0.27, alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+      backgroundColor: c.cleared && !inLine ? 'rgba(255,255,255,0.4)' : tileBg,
+      borderWidth: highlighted ? 3 : 1.5, borderColor: highlighted ? '#FFB800' : 'rgba(255,255,255,0.85)',
+      borderBottomWidth: highlighted ? 5 : 4.5, borderBottomColor: highlighted ? '#C98A1B' : tileEdge,
+      ...(highlighted ? { shadowColor: '#FFB800', shadowOpacity: 0.55, shadowRadius: 9, shadowOffset: { width: 0, height: 3 }, elevation: 7 } : shadow),
       opacity: Animated.multiply(fade, Animated.multiply(
         enter.interpolate({ inputRange: [0, 0.55, 1], outputRange: [0, 1, 1] }),
         clear.interpolate({ inputRange: [0.55, 1], outputRange: [0.25, 1], extrapolate: 'clamp' }),
@@ -328,9 +507,14 @@ function MCellDisc({ c, cs, index, isSel, isHint, inLine }: {
         { scale: Animated.multiply(Animated.multiply(lift, pulse), Animated.multiply(clear, enter.interpolate({ inputRange: [0, 1], outputRange: [0.7, 1] }))) },
       ],
     }}>
-      {highlighted ? <View pointerEvents="none" style={{ position: 'absolute', left: cs * 0.14, top: cs * 0.07, width: cs * 0.42, height: cs * 0.2, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.5)', transform: [{ rotate: '-14deg' }] }} /> : null}
-      <Text style={{ fontFamily: FONT2, fontSize: Math.round(cs * 0.58), lineHeight: Math.round(cs * 0.66),
-        color: isSel || inLine ? '#FFFFFF' : c.cleared ? 'rgba(70,110,140,0.28)' : c.added ? '#1E7FE0' : '#17323B' }}>{c.v}</Text>
+      {!c.cleared && <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.62)', 'rgba(255,255,255,0.08)', 'rgba(11,74,87,0.14)']}
+        locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: cs * 0.26 }} />}
+      {!c.cleared ? <View pointerEvents="none" style={{ position: 'absolute', left: cs * 0.1, top: cs * 0.05, width: cs * 0.54, height: cs * 0.24, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.72)', transform: [{ rotate: '-14deg' }] }} /> : null}
+      {!c.cleared ? <View pointerEvents="none" style={{ position: 'absolute', left: cs * 0.08, right: cs * 0.08, bottom: cs * 0.07, height: cs * 0.1, borderRadius: 999, backgroundColor: 'rgba(11,74,87,0.14)' }} /> : null}
+      {c.added && !c.cleared ? <View pointerEvents="none" style={{ position: 'absolute', right: cs * 0.09, top: cs * 0.09, width: Math.max(5, cs * 0.14), height: Math.max(5, cs * 0.14), borderRadius: 999, backgroundColor: '#00A9B5', borderWidth: 1, borderColor: '#FFFFFF' }} /> : null}
+      <Text style={{ fontFamily: FONT2, fontSize: Math.round(Math.min(cs, th) * 0.71), lineHeight: Math.round(Math.min(cs, th) * 0.78),
+        color: c.cleared ? 'rgba(11,74,87,0.3)' : '#0B4A57' }}>{c.v}</Text>
     </Animated.View>
   );
 }
@@ -375,10 +559,11 @@ export function MatchingNumbersGame() {
   const lineGen = useRef(0);
   const advancing = useRef(false);
 
-  useEffect(() => { loadBest('matching').then(setBest); return () => timers.current.forEach(clearTimeout); }, []);
+  useEffect(() => { if (!isProofSeed()) loadBest('matching').then(setBest); return () => timers.current.forEach(clearTimeout); }, []);
   // Restore an unfinished game (and the hint-token balance) on mount.
   useEffect(() => {
     let alive = true;
+    if (isProofSeed()) { setHydrated(true); return () => { alive = false; }; } // proof: no resume load
     loadHintTokens().then((n) => { if (alive) setHintTokens(n); });
     AsyncStorage.getItem(M_SAVE_KEY)
       .then((raw) => {
@@ -399,7 +584,7 @@ export function MatchingNumbersGame() {
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useEffect(() => { if (score > best) { setBest(score); saveBest('matching', score); } }, [score, best]);
+  useEffect(() => { if (score > best) { setBest(score); if (!isProofSeed()) saveBest('matching', score); } }, [score, best]);
 
   const alive = cells.filter((c) => !c.cleared).length;
   const won = alive === 0;
@@ -410,7 +595,7 @@ export function MatchingNumbersGame() {
   // Persist the full game on every change; a won/stuck game clears the save
   // instead, so only unfinished games ever resume.
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || isProofSeed()) return; // proof: never save over a real resume
     if (won || stuck || winPendingRef.current) {
       AsyncStorage.removeItem(M_SAVE_KEY).catch(() => {});
       return;
@@ -422,14 +607,22 @@ export function MatchingNumbersGame() {
     AsyncStorage.setItem(M_SAVE_KEY, JSON.stringify(save)).catch(() => {});
   }, [hydrated, won, stuck, difficulty, cells, score, stage, adds, hints, undos, undoStack]);
 
-  // Full-width board: cell = screen width / 9, tall grid of at least 11 rows,
-  // shrunk only as much as needed to keep buttons + banner on one screen.
-  const boardW = Math.min(width - 16, 430);
+  // Hero board: ~95% of the width, 10 tall rows of big candy tiles (render
+  // shows 8; 10 keeps Add-rows room). Height budget reserves the shell
+  // scenery header/bottom (~248), XP line, one chip row, the render pill
+  // buttons and the in-flow ad banner (~70) so nothing clips.
+  const boardW = Math.min(Math.round(width * 0.96), 560);
   const dataRows = Math.max(1, Math.ceil(cells.length / MCOLS));
-  const displayRows = Math.max(11, dataRows);
-  const cs = Math.max(26, Math.min(Math.floor(boardW / MCOLS), Math.floor((height - 388) / displayRows)));
-  const gridW = cs * MCOLS, gridH = cs * displayRows;
-  const center = (i: number) => ({ x: (i % MCOLS) * cs + cs / 2, y: Math.floor(i / MCOLS) * cs + cs / 2 });
+  // Render board is the hero: 9 tall rows of chunky rectangular candy
+  // tiles (no stat/instruction rows above it any more), shrinking back
+  // toward square only when Add-rows push the data past 9 rows.
+  const displayRows = Math.max(8, dataRows);
+  const cs = Math.max(26, Math.floor((boardW + 6) / MCOLS));
+  // Fill the vertical space the render board occupies: chunky tall tiles
+  // (up to ~1.42x width) instead of square tiles over empty pale rows.
+  const csH = Math.max(30, Math.min(Math.round(cs * 1.68), Math.floor((height - 262) / displayRows)));
+  const gridW = cs * MCOLS, gridH = csH * displayRows;
+  const center = (i: number) => ({ x: (i % MCOLS) * cs + cs / 2, y: Math.floor(i / MCOLS) * csH + csH / 2 });
 
   const reset = (diff: MDifficulty = difficulty, keepScore = false, tierOverride?: number) => {
     if (hintBusyRef.current) return; // token spend in flight
@@ -655,70 +848,39 @@ export function MatchingNumbersGame() {
     );
   };
 
+  // Render pill buttons: white glossy pill, teal icon disc, label, count badge.
   const bigBtn = (label: string, count: number | null, onPress: () => void, disabled: boolean) => (
-    <View style={{ alignItems: 'center', width: 84 }}>
-      <Pressable onPress={onPress} disabled={disabled} accessibilityRole="button" accessibilityLabel={label}
-        style={{ width: 62, height: 62, borderRadius: 31, backgroundColor: disabled ? 'rgba(255,201,60,0.35)' : C.gold,
-          alignItems: 'center', justifyContent: 'center', borderWidth: 2.5, borderColor: '#FFF3C4', borderBottomWidth: 5, borderBottomColor: '#9A6A06', ...shadow }}>
-        {!disabled ? <LinearGradient pointerEvents="none" colors={GRAD.gold} start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 31 }} /> : null}
-        {!disabled ? <View pointerEvents="none" style={{ position: 'absolute', left: 10, top: 5, width: 26, height: 13, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-14deg' }] }} /> : null}
-        <Icon name={label.startsWith('Undo')?'undo':label.startsWith('Hint')?'hint':'add'} size={32} color={C.ink} />
-        {count != null && (
-          <View style={{ position: 'absolute', top: -4, right: -4, minWidth: 22, height: 22, borderRadius: 11,
-            backgroundColor: C.cream, borderWidth: 1.5, borderColor: '#B97F06', borderBottomWidth: 3, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4, ...shadow }}>
-            <Text style={{ fontFamily: FONT2, fontSize: 13, color: C.ink }}>{count}</Text>
-          </View>
-        )}
-      </Pressable>
-      <Text style={{ fontFamily: FONT, fontSize: 13, color: C.cream, marginTop: 3 }}>{label}</Text>
-    </View>
+    <Pressable onPress={() => {
+        onPress();
+        const placement = interstitialPlacementForLabel(label);
+        if (placement) setTimeout(() => { void showInterstitialAdAsync(placement); }, 500);
+      }} disabled={disabled} accessibilityRole="button" accessibilityLabel={label}
+      style={{ flex: 1, height: 52, borderRadius: 999, backgroundColor: '#FFFFFF', opacity: disabled ? 0.45 : 1,
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, overflow: 'hidden',
+        borderWidth: 2, borderColor: '#12B5A5', borderTopColor: '#BFF3EC', borderBottomWidth: 4.5, borderBottomColor: '#0B7C86', ...shadow }}>
+      <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+      <View pointerEvents="none" style={{ width: 36, height: 36, borderRadius: 18, overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: '#12B5A5', borderBottomWidth: 3, borderBottomColor: '#0B7C86' }}>
+        <LinearGradient pointerEvents="none" colors={GRAD.teal} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 18 }} />
+        <View pointerEvents="none" style={{ position: 'absolute', left: 6, top: 3, width: 16, height: 8, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-14deg' }] }} />
+        <Icon name={label.startsWith('Undo') ? 'undo' : label.startsWith('Hint') ? 'hint' : 'add'} size={21} color="#FFFFFF" />
+      </View>
+      <Text style={{ fontFamily: FONT, fontSize: 16, color: '#0B5A66' }}>{label}</Text>
+      {count != null && (
+        <View style={{ minWidth: 22, height: 22, borderRadius: 11, backgroundColor: C.gold, borderWidth: 1.5, borderColor: '#B97F06', borderBottomWidth: 3, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 4 }}>
+          <Text style={{ fontFamily: FONT2, fontSize: 13, color: C.ink }}>{count}</Text>
+        </View>
+      )}
+    </Pressable>
   );
 
   return (
-    <View style={{ alignItems: 'center', gap: 6, width: boardW, alignSelf: 'center' }}>
-      <View style={{ width: gridW }}><LevelBar gameId="matching" /></View>
-      {/* Stage / mode / score header */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: gridW, justifyContent: 'center' }}>
-        <Pressable onPress={cycleMode} accessibilityRole="button" accessibilityLabel="change mode"
-          style={{ backgroundColor: '#123B45', borderRadius: 15, paddingVertical: 4, paddingHorizontal: 13, alignItems: 'center', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', overflow: 'hidden', ...shadow }}>
-          <LinearGradient pointerEvents="none" colors={GRAD.deep} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-          <View pointerEvents="none" style={gloss} />
-          <Text style={{ fontFamily: FONT, fontSize: 10, color: C.muted, letterSpacing: 1 }}>{MCONFIG[difficulty].label} MODE</Text>
-          <Text style={{ fontFamily: FONT2, fontSize: 19, color: C.cream, lineHeight: 21 }}>{score}</Text>
-        </Pressable>
-        <View style={{ backgroundColor: '#123B45', borderRadius: 15, paddingVertical: 4, paddingHorizontal: 13, alignItems: 'center', borderWidth: 1.5, borderColor: C.gold, borderTopColor: '#FFF3C4', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', overflow: 'hidden', ...shadow }}>
-          <LinearGradient pointerEvents="none" colors={GRAD.deep} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-          <View pointerEvents="none" style={gloss} />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Icon name="crown" size={13} color={C.gold} />
-            <Text style={{ fontFamily: FONT, fontSize: 10, color: C.gold, letterSpacing: 1 }}>ALL TIME</Text>
-          </View>
-          <Text style={{ fontFamily: FONT2, fontSize: 19, color: C.tealBright, lineHeight: 21 }}>{best}</Text>
-        </View>
-        <Pressable onPress={() => reset()} accessibilityRole="button" accessibilityLabel="restart"
-          style={{ width: 42, height: 42, borderRadius: 21, borderWidth: 2, borderColor: C.pink, borderTopColor: 'rgba(255,255,255,0.7)', borderBottomWidth: 4, borderBottomColor: 'rgba(120,20,70,0.6)', backgroundColor: 'rgba(255,143,199,0.16)', alignItems: 'center', justifyContent: 'center', ...shadow }}>
-          <RotateMark size={21} color={C.pink} />
-        </Pressable>
-      </View>
-      <Text style={{ fontFamily: FONT, fontSize: 13, color: C.muted }}>Stage {stage} · {alive} left</Text>
-      {stageCleared || won ? <Banner text={`Stage ${stage} cleared!`} tone="teal" />
-        : stuck ? <Banner text="No moves left — game over" tone="red" />
-        : <Text style={[styles.msg, { fontSize: 14, minHeight: 18 }]}>{msg}</Text>}
-      {(stageCleared || won) ? (
-        <Row><Btn label="Next Level" small gold onPress={goNextStage} /></Row>
-      ) : stuck ? (
-        <Row>
-          <Btn label="Retry" small gold onPress={() => reset(difficulty, true)} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : null}
-
+    <View style={{ flex: 1, justifyContent: 'space-between', alignItems: 'center', gap: 6, width: boardW, alignSelf: 'center' }}>
       {/* Tall full-width board */}
-      <View style={{ width: gridW, height: gridH, backgroundColor: '#FFFDF4', borderRadius: 19, borderWidth: 2.5, borderColor: C.gold, borderTopColor: '#FFF3C4', borderBottomWidth: 5, borderBottomColor: '#9A6A06', overflow: 'hidden', ...shadow }}>
-        <LinearGradient pointerEvents="none" colors={['#FFFFFF', '#FFF7DE', '#F3E3B8']} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+      <View style={{ width: gridW, height: gridH, backgroundColor: '#FFFFFF', borderRadius: 26, borderWidth: 3.5, borderColor: '#7FD8DC', borderTopColor: '#E0F7F8', borderBottomWidth: 6, borderBottomColor: '#2AA5B5', overflow: 'hidden', ...shadow }}>
+        <LinearGradient pointerEvents="none" colors={['#FFFFFF', '#F2FBFC', '#DFF3F8']} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
         {/* After the opaque cream gradient (it would hide the texture),
             still behind every cell. Parent already clips (overflow hidden). */}
-        <BoardTexture tint="rgba(18,59,69,0.08)" radius={19} />
+        <BoardTexture tint="rgba(0,150,170,0.07)" radius={22} />
         {Array.from({ length: displayRows * MCOLS }, (_, i) => {
           const c = cells[i];
           const isSel = sel === i;
@@ -727,36 +889,59 @@ export function MatchingNumbersGame() {
           return (
             <Pressable key={i} disabled={!c || c.cleared} onPress={() => tap(i)}
               accessibilityRole="button" accessibilityLabel={!c ? 'empty' : c.cleared ? `cleared ${c.v}` : `number ${c.v}`}
-              style={{ position: 'absolute', left: (i % MCOLS) * cs, top: Math.floor(i / MCOLS) * cs, width: cs, height: cs,
-                borderRightWidth: 1, borderBottomWidth: 1, borderColor: 'rgba(18,59,69,0.13)',
+              style={{ position: 'absolute', left: (i % MCOLS) * cs, top: Math.floor(i / MCOLS) * csH, width: cs, height: csH,
+                borderRightWidth: 1, borderBottomWidth: 1, borderColor: 'rgba(0,150,170,0.07)',
                 alignItems: 'center', justifyContent: 'center' }}>
               {c && c.v > 0 && (
-                <MCellDisc c={c} cs={cs} index={i} isSel={isSel} isHint={isHint} inLine={inLine} />
+                <MCellDisc c={c} cs={cs} h={csH} index={i} isSel={isSel} isHint={isHint} inLine={inLine} />
               )}
             </Pressable>
           );
         })}
         {hintPair && renderLine(hintPair[0], hintPair[1], '#E8A33D', false)}
-        {line && renderLine(line.a, line.b, '#1E7FE0', true)}
+        {line && renderLine(line.a, line.b, '#00A9B5', true)}
         {line && (() => { const g = lineGeom(line.a, line.b); return (
           <Animated.View pointerEvents="none" style={{ position: 'absolute', left: g.mx - 24, top: g.my - 16, width: 48, alignItems: 'center',
             opacity: popAnim.interpolate({ inputRange: [0, 0.25, 1], outputRange: [0, 1, 0] }),
             transform: [{ translateY: popAnim.interpolate({ inputRange: [0, 1], outputRange: [6, -26] }) }] }}>
-            <View style={{ backgroundColor: '#1E7FE0', borderRadius: 999, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.85)', borderBottomWidth: 3, borderBottomColor: 'rgba(6,50,80,0.55)', paddingHorizontal: 9, paddingVertical: 2, ...shadow }}>
+            <View style={{ backgroundColor: '#00A9B5', borderRadius: 999, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.9)', borderBottomWidth: 3, borderBottomColor: '#0B7C86', paddingHorizontal: 9, paddingVertical: 2, ...shadow }}>
               <Text style={{ fontFamily: FONT2, fontSize: 16, color: '#FFF' }}>+{line.pts}</Text>
             </View>
           </Animated.View> ); })()}
+        {(stageCleared || won || stuck) ? (
+          <View pointerEvents="none" style={{ position: 'absolute', left: 14, right: 14, top: gridH * 0.36, zIndex: 20, alignItems: 'center' }}>
+            <Banner text={stuck ? 'No moves left — game over' : `Stage ${stage} cleared!`} tone={stuck ? 'red' : 'teal'} />
+          </View>
+        ) : (!msg.startsWith('Pair equal') && !msg.includes('pair equal or sum-to-10') ? <MsgToast text={msg} bottom /> : null)}
       </View>
 
-      {/* Big Undo / Hint / Add */}
-      <View style={{ flexDirection: 'row', width: gridW, justifyContent: 'space-between', paddingHorizontal: 6 }}>
-        {bigBtn('Undo', undos, undo, undos === 0 || undoStack.length === 0)}
-        <View style={{ flexDirection: 'row', gap: 2 }}>
+      {/* Render Undo / Hint / Add pills (end-state actions take their place) */}
+      {(stageCleared || won) ? (
+        <View style={{ flexDirection: 'row', width: gridW, gap: 8 }}>
+          <TinyChip label="Next Level" gold flex onPress={goNextStage} />
+        </View>
+      ) : stuck ? (
+        <View style={{ flexDirection: 'row', width: gridW, gap: 8 }}>
+          <TinyChip label="Retry" gold flex onPress={() => reset(difficulty, true)} />
+          <TinyChip label="New Game" flex onPress={() => reset()} />
+        </View>
+      ) : (
+        <View style={{ flexDirection: 'row', width: gridW, gap: 8 }}>
+          {bigBtn('Undo', undos, undo, undos === 0 || undoStack.length === 0)}
           {bigBtn(hints > 0 ? 'Hint' : `Hint·${hintTokens}`, hints > 0 ? hints : hintTokens, useHint, false)}
           {bigBtn('Add', adds, addNumbers, adds === 0 || won)}
         </View>
-      </View>
+      )}
 
+      <View style={{ flexDirection: 'row', alignItems: 'center', width: gridW, paddingHorizontal: 4 }}>
+        <Pressable onPress={cycleMode} accessibilityRole="button" accessibilityLabel="Change difficulty" hitSlop={8}>
+          <Text style={{ fontFamily: FONT, fontSize: 10.5, letterSpacing: 0.4, color: C.muted, opacity: 0.72 }}>{MCONFIG[difficulty].label} · Score {score} · Stage {stage} · {alive} left · Best {best}</Text>
+        </Pressable>
+        <View style={{ flex: 1 }} />
+        <Pressable onPress={() => reset()} accessibilityRole="button" accessibilityLabel="Restart" hitSlop={8}>
+          <Text style={{ fontFamily: FONT, fontSize: 10.5, color: '#0B7C86', opacity: 0.8 }}>Restart</Text>
+        </Pressable>
+      </View>
       <View style={{ width: gridW }}><AdBanner placement="bannerBottom" /></View>
       {splash}
     </View>
@@ -914,174 +1099,33 @@ function aiChooseTarget(myShips: number[][], aiShots: boolean[], aiRevealed: boo
  * or enemy ships already sunk (an unsunk enemy hull would leak position).
  */
 function HitBurst({ size }: { size: number }) {
-  const d = size * 0.58;
+  const d = size * 0.92;
+  // Starburst explosion: orange spikes, yellow inner star, white-hot core.
+  const spikes = (len: number, w: number, color: string, rot: number) =>
+    [0, 45, 90, 135].map((deg) => (
+      <View key={`${color}-${deg}`} style={{
+        position: 'absolute', width: len, height: w, borderRadius: w / 2,
+        backgroundColor: color, transform: [{ rotate: `${deg + rot}deg` }],
+      }} />
+    ));
   return (
     <View pointerEvents="none" style={{ width: d, height: d, alignItems: 'center', justifyContent: 'center' }}>
-      <View style={{ position: 'absolute', width: d, height: d, borderRadius: d / 2, backgroundColor: '#F97316', borderWidth: Math.max(1, size * 0.06), borderColor: '#DC2626' }} />
-      <View style={{ position: 'absolute', width: d * 0.55, height: d * 0.55, borderRadius: d * 0.28, backgroundColor: '#FACC15' }} />
-      {[45, -45].map((deg) => (
-        <View key={deg} style={{
-          position: 'absolute', width: d * 0.92, height: Math.max(2, size * 0.09), borderRadius: 2,
-          backgroundColor: '#FFF7E0', transform: [{ rotate: `${deg}deg` }],
-        }} />
-      ))}
+      {spikes(d, d * 0.3, '#F2600C', 0)}
+      {spikes(d * 0.78, d * 0.26, '#F97316', 22)}
+      {spikes(d * 0.58, d * 0.24, '#FACC15', 0)}
+      <View style={{ position: 'absolute', width: d * 0.34, height: d * 0.34, borderRadius: d * 0.17, backgroundColor: '#FFF7E0' }} />
+      <View style={{ position: 'absolute', width: d * 0.18, height: d * 0.18, borderRadius: d * 0.09, backgroundColor: '#FFFFFF' }} />
     </View>
   );
 }
 
-function ShipHull({ ship, cell, gap, hull, deck, trim, hits, sunk }: {
-  ship: number[]; cell: number; gap: number;
-  hull: string; deck: string; trim: string;
-  hits?: boolean[]; sunk?: boolean;
-}) {
-  const rows = ship.map((i) => Math.floor(i / WS));
-  const cols = ship.map((i) => i % WS);
-  const horiz = rows.every((r) => r === rows[0]);
-  const len = ship.length;
-  const lengthPx = len * cell + (len - 1) * gap;
-  const minR = Math.min(...rows), minC = Math.min(...cols);
-  const hullColor = sunk ? '#7F1D1D' : hull;
-  const deckColor = sunk ? '#57534E' : deck;
-  const trimColor = sunk ? '#FCA5A5' : trim;
-  const turretAt = len >= 4 ? [0.2, 0.5, 0.8] : len === 3 ? [0.26, 0.74] : [0.64];
-  const turretD = cell * 0.46;
-  // Index of each cell along the ship axis (0 = stern, len-1 = bow).
-  const axisIndex = (i: number) => (horiz ? (i % WS) - minC : Math.floor(i / WS) - minR);
-  // Entrance: hulls glide/fade in on mount (keyed by their cells at the
-  // call site, so a shuffle re-deals them smoothly instead of teleporting).
-  const enter = useRef(new Animated.Value(0)).current;
-  // Sinking: tilt + settle downward on a slow spring rather than snapping
-  // to the wreck pose. Enemy hulls only mount once sunk, so for them this
-  // plays as the wreck surfacing and settling.
-  const sink = useRef(new Animated.Value(0)).current;
-  useEffect(() => {
-    Animated.spring(enter, { toValue: 1, useNativeDriver: true, speed: 14, bounciness: 6 }).start();
-  }, [enter]);
-  useEffect(() => {
-    Animated.spring(sink, { toValue: sunk ? 1 : 0, useNativeDriver: true, speed: 7, bounciness: 5 }).start();
-  }, [sunk, sink]);
-  return (
-    <Animated.View pointerEvents="none" style={{
-      position: 'absolute', zIndex: 5,
-      left: minC * (cell + gap), top: minR * (cell + gap),
-      width: horiz ? lengthPx : cell, height: horiz ? cell : lengthPx,
-      opacity: enter.interpolate({ inputRange: [0, 0.55, 1], outputRange: [0, 1, 1] }),
-      transform: [{ translateY: Animated.add(
-        enter.interpolate({ inputRange: [0, 1], outputRange: [-cell * 0.35, 0] }),
-        sink.interpolate({ inputRange: [0, 1], outputRange: [0, cell * 0.09] }),
-      ) }],
-    }}>
-      <Animated.View pointerEvents="none" style={{
-        position: 'absolute', width: lengthPx, height: cell,
-        left: horiz ? 0 : (cell - lengthPx) / 2,
-        top: horiz ? 0 : (lengthPx - cell) / 2,
-        opacity: sink.interpolate({ inputRange: [0, 1], outputRange: [1, 0.94] }),
-        transform: [{ rotate: sink.interpolate({
-          inputRange: [0, 1],
-          outputRange: [`${horiz ? 0 : 90}deg`, `${(horiz ? 0 : 90) + 3.5}deg`],
-        }) }],
-      }}>
-        {/* Wake trailing the stern */}
-        {[0.3, 0.62].map((f, k) => (
-          <View key={k} style={{
-            position: 'absolute', left: -cell * 0.72, top: cell * f,
-            width: cell * 0.78, height: Math.max(2, cell * 0.07), borderRadius: 3,
-            backgroundColor: 'rgba(224,242,254,0.5)',
-            transform: [{ rotate: `${k === 0 ? 15 : -15}deg` }],
-          }} />
-        ))}
-        <View style={{
-          position: 'absolute', left: -cell * 0.3, top: cell * 0.34,
-          width: cell * 0.42, height: cell * 0.32, borderRadius: cell * 0.16,
-          backgroundColor: 'rgba(224,242,254,0.55)',
-        }} />
-        {/* Hull body: rounded stern, tapering to the bow */}
-        <View style={{
-          position: 'absolute', left: cell * 0.05, right: cell * 0.34,
-          top: cell * 0.15, bottom: cell * 0.15,
-          backgroundColor: hullColor, borderWidth: Math.max(1, cell * 0.05), borderColor: trimColor,
-          borderTopLeftRadius: cell * 0.2, borderBottomLeftRadius: cell * 0.2,
-          borderTopRightRadius: cell * 0.46, borderBottomRightRadius: cell * 0.46,
-          ...shadow,
-        }} />
-        {/* Pointed bow wedge */}
-        <View style={{
-          position: 'absolute', right: cell * 0.02, top: cell * 0.5 - cell * 0.33,
-          width: 0, height: 0,
-          borderTopWidth: cell * 0.33, borderBottomWidth: cell * 0.33,
-          borderLeftWidth: cell * 0.44,
-          borderTopColor: 'transparent', borderBottomColor: 'transparent',
-          borderLeftColor: hullColor,
-        }} />
-        {/* Deck */}
-        <View style={{
-          position: 'absolute', left: cell * 0.22, right: cell * 0.62,
-          top: cell * 0.29, bottom: cell * 0.29, borderRadius: cell * 0.2,
-          backgroundColor: deckColor, opacity: 0.92,
-        }} />
-        <View style={{
-          position: 'absolute', left: cell * 0.3, right: cell * 0.78, top: cell * 0.5 - 1,
-          height: 2, borderRadius: 1, backgroundColor: 'rgba(0,0,0,0.28)',
-        }} />
-        {/* Bridge / superstructure with windows, near the stern */}
-        <View style={{
-          position: 'absolute', left: lengthPx * 0.3, top: cell * 0.23,
-          width: cell * 0.44, height: cell * 0.54, borderRadius: cell * 0.1,
-          backgroundColor: trimColor, borderWidth: 1, borderColor: 'rgba(0,0,0,0.3)',
-          flexDirection: 'row', alignItems: 'center', justifyContent: 'space-evenly',
-        }}>
-          {[0, 1, 2].map((k) => (
-            <View key={k} style={{ width: Math.max(2, cell * 0.09), height: Math.max(2, cell * 0.09), borderRadius: cell * 0.05, backgroundColor: '#083344' }} />
-          ))}
-        </View>
-        {/* Mast */}
-        <View style={{
-          position: 'absolute', left: lengthPx * 0.3 + cell * 0.2, top: cell * 0.06,
-          width: Math.max(2, cell * 0.06), height: cell * 0.2, backgroundColor: trimColor, borderRadius: 2,
-        }} />
-        {/* Turrets with barrels angled toward the bow */}
-        {turretAt.map((f, k) => (
-          <View key={k} pointerEvents="none" style={{
-            position: 'absolute', left: f * lengthPx - turretD / 2, top: (cell - turretD) / 2,
-            width: turretD, height: turretD,
-          }}>
-            <View style={{
-              position: 'absolute', left: turretD * 0.42, top: turretD / 2 - Math.max(1, cell * 0.035),
-              width: cell * 0.52, height: Math.max(2, cell * 0.07), borderRadius: 2,
-              backgroundColor: '#1F2937', transform: [{ rotate: `${k % 2 === 0 ? -16 : 14}deg` }],
-            }} />
-            <View style={{
-              width: turretD, height: turretD, borderRadius: turretD / 2,
-              backgroundColor: hullColor, borderWidth: Math.max(1, cell * 0.05), borderColor: trimColor,
-              alignItems: 'center', justifyContent: 'center',
-            }}>
-              <View style={{ width: turretD * 0.4, height: turretD * 0.4, borderRadius: turretD * 0.2, backgroundColor: deckColor }} />
-            </View>
-          </View>
-        ))}
-        {/* Hit bursts / sunk smoke on the struck cells */}
-        {ship.filter((i) => sunk || hits?.[i]).map((i) => {
-          const cx = axisIndex(i) * (cell + gap) + cell / 2;
-          return (
-            <View key={i} pointerEvents="none" style={{
-              position: 'absolute', left: cx - cell / 2, top: 0,
-              width: cell, height: cell, alignItems: 'center', justifyContent: 'center',
-            }}>
-              {sunk && (
-                <View style={{
-                  position: 'absolute', top: -cell * 0.16, left: cell * 0.18,
-                  width: cell * 0.34, height: cell * 0.34, borderRadius: cell * 0.17,
-                  backgroundColor: 'rgba(87,83,78,0.75)',
-                }} />
-              )}
-              <HitBurst size={cell} />
-            </View>
-          );
-        })}
-      </Animated.View>
-    </Animated.View>
-  );
-}
+/** Render fleet colours: orange / teal / blue / yellow hulls, tan decks. */
+const WARSHIP_PALETTE = [
+  { hull: '#F2762E', deck: '#FFE0B8', shade: '#C24E12' },
+  { hull: '#0FA3A3', deck: '#F0DCA8', shade: '#0B7C86' },
+  { hull: '#1499C9', deck: '#F0DCA8', shade: '#0B6E96' },
+  { hull: '#F2B705', deck: '#FFF0C2', shade: '#C98A06' },
+];
 
 /**
  * One-shot impact effect for the most recent Warship shot: an expanding
@@ -1138,7 +1182,7 @@ function ShotFx({ size, result }: { size: number; result: 'miss' | 'hit' | 'sunk
         <Animated.View key={`smoke-${k}`} style={{
           position: 'absolute', left: size * (0.3 + k * 0.16), top: size * 0.34,
           width: size * 0.3, height: size * 0.3, borderRadius: size * 0.15,
-          backgroundColor: 'rgba(87,83,78,0.8)',
+          backgroundColor: 'rgba(148,163,184,0.7)',
           opacity: a.interpolate({ inputRange: [0, 0.3, 1], outputRange: [0, 0.75, 0] }),
           transform: [
             { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [0, -size * (0.55 + k * 0.14)] }) },
@@ -1153,23 +1197,250 @@ function ShotFx({ size, result }: { size: number; result: 'miss' | 'hit' | 'sunk
 
 /** Pulsing aim reticle / hint marker (breathes instead of sitting static). */
 function AimMark({ size, hint }: { size: number; hint?: boolean }) {
-  const pulse = usePulse(true, 1.22, 540);
+  const pulse = usePulse(true, 1.18, 540);
+  const color = hint ? '#8A5FD6' : '#E09A06';
+  const d = size * 0.78;
   return (
-    <Animated.Text style={{
-      fontFamily: FONT2, fontSize: Math.round(size * (hint ? 0.55 : 0.6)),
-      color: hint ? C.cream : C.gold2, transform: [{ scale: pulse }],
-    }}>{hint ? '?' : '+'}</Animated.Text>
+    <Animated.View pointerEvents="none" style={{ width: d, height: d, alignItems: 'center', justifyContent: 'center', transform: [{ scale: pulse }] }}>
+      <View style={{ position: 'absolute', width: d, height: d, borderRadius: d / 2, borderWidth: Math.max(2.5, size * 0.07), borderColor: color, backgroundColor: hint ? 'rgba(196,165,255,0.25)' : 'rgba(255,201,60,0.25)' }} />
+      {hint
+        ? <Text style={{ fontFamily: FONT2, fontSize: Math.round(size * 0.5), color }}>?</Text>
+        : <>
+            <View style={{ position: 'absolute', width: d * 0.62, height: Math.max(2.5, size * 0.07), borderRadius: 2, backgroundColor: color }} />
+            <View style={{ position: 'absolute', width: Math.max(2.5, size * 0.07), height: d * 0.62, borderRadius: 2, backgroundColor: color }} />
+            <View style={{ position: 'absolute', width: size * 0.16, height: size * 0.16, borderRadius: size * 0.08, backgroundColor: '#F2600C', borderWidth: 1.5, borderColor: '#FFFFFF' }} />
+          </>}
+    </Animated.View>
+  );
+}
+
+/** Miss marker: concentric splash rings + foam droplets (drawn, no
+ *  centre dot — the old splash sprite read as an eye on the board). */
+function SplashMark({ size }: { size: number }) {
+  const w = size * 1.5, h = size * 0.92;
+  return (
+    <View pointerEvents="none" style={{ width: w, height: h, alignItems: 'center', justifyContent: 'center' }}>
+      {[1, 0.68, 0.4].map((k, i) => (
+        <View key={i} style={{
+          position: 'absolute', width: w * k, height: h * k, borderRadius: 999,
+          borderWidth: Math.max(2, size * (i === 0 ? 0.055 : 0.045)),
+          borderColor: i === 1 ? 'rgba(224,242,254,0.95)' : 'rgba(255,255,255,0.9)',
+          backgroundColor: i === 2 ? 'rgba(186,240,253,0.35)' : 'transparent',
+        }} />
+      ))}
+      {[-0.3, -0.12, 0.08, 0.28].map((fx, i) => (
+        <View key={`d-${i}`} style={{
+          position: 'absolute', left: w / 2 + fx * w - size * 0.045,
+          top: h * (0.08 + (i % 2) * 0.14),
+          width: size * 0.09, height: size * 0.13, borderRadius: 999,
+          backgroundColor: 'rgba(255,255,255,0.95)',
+          transform: [{ rotate: `${fx * 70}deg` }],
+        }} />
+      ))}
+    </View>
+  );
+}
+
+/**
+ * Deterministic per-cell water detail (wave crest / bubble / sparkle) so
+ * the unshot enemy board reads as ocean, not pale empty tiles. Purely
+ * decorative and keyed by cell index only — it must never encode ship
+ * position, so the pattern is identical whatever the hidden fleet is.
+ */
+function WaterDetail({ i, size }: { i: number; size: number }) {
+  const kind = (i * 7 + Math.floor(i / WS) * 3) % 5;
+  if (kind === 0) {
+    return (
+      <View pointerEvents="none" style={{
+        position: 'absolute', left: size * 0.16, bottom: size * 0.14,
+        width: size * 0.68, height: size * 0.3, borderRadius: size * 0.34,
+        borderWidth: Math.max(1.5, size * 0.045), borderColor: 'rgba(255,255,255,0.85)',
+        borderBottomColor: 'transparent', borderLeftColor: 'transparent', borderRightColor: 'transparent',
+      }} />
+    );
+  }
+  if (kind === 2) {
+    return (
+      <>
+        <View pointerEvents="none" style={{
+          position: 'absolute', right: size * 0.14, top: size * 0.12,
+          width: size * 0.17, height: size * 0.17, borderRadius: size * 0.09,
+          borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.65)', backgroundColor: 'rgba(255,255,255,0.28)',
+        }} />
+        <View pointerEvents="none" style={{
+          position: 'absolute', right: size * 0.34, top: size * 0.34,
+          width: size * 0.09, height: size * 0.09, borderRadius: size * 0.05,
+          backgroundColor: 'rgba(255,255,255,0.6)',
+        }} />
+      </>
+    );
+  }
+  if (kind === 3) {
+    return (
+      <View pointerEvents="none" style={{
+        position: 'absolute', left: size * 0.2, top: size * 0.58,
+        width: size * 0.5, height: Math.max(2, size * 0.055), borderRadius: 999,
+        backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-8deg' }],
+      }} />
+    );
+  }
+  if (kind === 1) {
+    // Small crest low in the cell + a sparkle dot above it.
+    return (
+      <>
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: size * 0.24, bottom: size * 0.1,
+          width: size * 0.52, height: size * 0.24, borderRadius: size * 0.26,
+          borderWidth: Math.max(1.5, size * 0.045), borderColor: 'rgba(255,255,255,0.65)',
+          borderBottomColor: 'transparent', borderLeftColor: 'transparent', borderRightColor: 'transparent',
+        }} />
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: size * 0.18, top: size * 0.16,
+          width: size * 0.09, height: size * 0.09, borderRadius: size * 0.05,
+          backgroundColor: 'rgba(255,255,255,0.75)',
+        }} />
+      </>
+    );
+  }
+  // kind 4: twin offset crests — every cell now carries wave detail, so
+  // the unshot board reads as open ocean (render), not blank tiles.
+  return (
+    <>
+      {[0.3, 0.62].map((fy, k) => (
+        <View key={k} pointerEvents="none" style={{
+          position: 'absolute', left: size * (k === 0 ? 0.1 : 0.34), top: size * fy,
+          width: size * 0.56, height: Math.max(2, size * 0.06), borderRadius: 999,
+          backgroundColor: 'rgba(255,255,255,0.58)', transform: [{ rotate: `${k === 0 ? -7 : 6}deg` }],
+        }} />
+      ))}
+    </>
+  );
+}
+
+/** Large foam arcs + bubbles behind the pale-aqua ocean cells (render
+    water is light aqua, not saturated blue — round-3). */
+function OceanFoam({ w }: { w: number }) {
+  return (
+    <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }}>
+      {/* Deep-water bands so the ocean has gradient depth, not pale tiles */}
+      {[[0.0, 0.22, 0.72], [0.28, 0.55, 0.72], [0.0, 0.86, 0.66]].map(([fx, fy, fw], k) => (
+        <View key={`deep-${k}`} style={{
+          position: 'absolute', left: w * fx, top: `${fy * 100}%` as unknown as number,
+          width: w * fw, height: 26, borderRadius: 999,
+          backgroundColor: 'rgba(0,105,140,0.30)', transform: [{ rotate: `${k % 2 ? 4 : -5}deg` }],
+        }} />
+      ))}
+      {[[0.02, 0.06, 0.38], [0.55, 0.18, 0.44], [0.08, 0.36, 0.34], [0.6, 0.5, 0.4], [0.12, 0.64, 0.36], [0.58, 0.78, 0.42], [0.24, 0.9, 0.32]].map(([fx, fy, fw], k) => (
+        <View key={k} style={{
+          position: 'absolute', left: w * fx, top: `${fy * 100}%` as unknown as number,
+          width: w * fw, height: w * fw * 0.36, borderRadius: w * fw * 0.5,
+          borderWidth: 3, borderColor: 'rgba(255,255,255,0.36)',
+          borderBottomColor: 'transparent', borderLeftColor: 'transparent', borderRightColor: 'transparent',
+        }} />
+      ))}
+      {/* Long foam streaks rolling across the board (render ocean) */}
+      {[[0.06, 0.26, 0.3], [0.62, 0.42, 0.28], [0.1, 0.74, 0.26], [0.66, 0.88, 0.24]].map(([fx, fy, fw], k) => (
+        <View key={`s-${k}`} style={{
+          position: 'absolute', left: w * fx, top: `${fy * 100}%` as unknown as number,
+          width: w * fw, height: 4, borderRadius: 999,
+          backgroundColor: 'rgba(255,255,255,0.32)', transform: [{ rotate: `${k % 2 ? 5 : -6}deg` }],
+        }} />
+      ))}
+      {[[0.88, 0.08], [0.08, 0.38], [0.92, 0.6], [0.2, 0.8], [0.78, 0.92], [0.45, 0.12], [0.35, 0.58]].map(([fx, fy], k) => (
+        <View key={`b-${k}`} style={{
+          position: 'absolute', left: w * fx, top: `${fy * 100}%` as unknown as number,
+          width: 9 + (k % 3) * 4, height: 9 + (k % 3) * 4, borderRadius: 999,
+          borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.65)', backgroundColor: 'rgba(255,255,255,0.26)',
+        }} />
+      ))}
+    </View>
+  );
+}
+
+/**
+ * One large illustrated warship, top-down like the render (gen-board
+ * sprite: glossy hull, cream deck, bridge amidships, grey triple-barrel
+ * turrets fore/aft pointing along the ship's axis, baked water shadow).
+ * Drawn horizontally (bow right); `vertical` rotates it bow-up and picks
+ * the taller-cell `v` canvas. `w` is length, `beam` the container width.
+ */
+function DetailedShip({ w, beam, hull, deck, shade, vertical, dmg = 0, sunk, style, cells = 3, side = false }: {
+  w: number; beam: number; hull: string; deck: string; shade?: string;
+  vertical?: boolean; dmg?: number; sunk?: boolean; style?: ViewStyle;
+  cells?: number; side?: boolean;
+}) {
+  const enter = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.spring(enter, { toValue: 1, useNativeDriver: true, speed: 13, bounciness: 6 }).start();
+  }, [enter]);
+  const B = beam, L = w;
+  void deck; void shade; // sprite carries deck/shade; props kept for call sites
+  const inner = (
+    <View pointerEvents="none" style={{
+      position: 'absolute', width: L, height: B,
+      left: vertical ? (B - L) / 2 : 0, top: vertical ? (L - B) / 2 : 0,
+      transform: [{ rotate: `${vertical ? -90 : 0}deg` }, ...(sunk ? [{ rotate: '3deg' }] : [])],
+      opacity: sunk ? 0.9 : 1,
+    }}>
+      {/* Exact fit, no overshoot: sprite aspect matches the box, so the
+          hull ends at its last cell and guns stay inside the hull. */}
+      <Image source={SHIP_SPRITES[hull][side ? 'side' : `${Math.max(2, Math.min(4, cells))}${vertical ? 'v' : ''}`]} resizeMode="stretch"
+        style={{ position: 'absolute', left: 0, top: 0, width: L, height: B }} />
+      {Array.from({ length: Math.min(dmg, 4) }, (_, k) => (
+        <View key={`dmg-${k}`} style={{
+          position: 'absolute', left: L * (0.28 + k * 0.16), top: B * 0.38,
+          width: B * 0.24, height: B * 0.24, borderRadius: 999, backgroundColor: '#E63A2A',
+          borderWidth: 2, borderColor: '#FFFFFF', borderBottomWidth: 3.5, borderBottomColor: '#A81F14', ...shadow,
+        }} />
+      ))}
+      {sunk && (
+        <>
+          {[0, 1].map((k) => (
+            <View key={`smoke-${k}`} style={{
+              position: 'absolute', left: L * (0.38 + k * 0.18), top: -B * 0.1,
+              width: B * 0.32, height: B * 0.32, borderRadius: 999,
+              backgroundColor: 'rgba(148,163,184,0.65)',
+            }} />
+          ))}
+          <Image source={EXPLOSION_SPRITE} resizeMode="contain"
+            style={{ position: 'absolute', left: L / 2 - B * 0.6, top: -B * 0.1, width: B * 1.2, height: B * 1.2 }} />
+        </>
+      )}
+    </View>
+  );
+  return (
+    <Animated.View pointerEvents="none" style={[style, {
+      width: vertical ? B : L, height: vertical ? L : B,
+      opacity: enter.interpolate({ inputRange: [0, 0.55, 1], outputRange: [0, 1, 1] }),
+      transform: [{ scale: enter.interpolate({ inputRange: [0, 1], outputRange: [0.86, 1] }) }],
+    }]}>{inner}</Animated.View>
   );
 }
 
 export function WarshipGame() {
   const prog = useLevel('warship');
   const { noteSolve, splash } = useMotivation();
-  const { W, board: boardH } = useFit(688, 140);
+  // Hero ocean board; chrome = shell (~248) + XP + fleet strip + big
+  // pills only — the vs-AI/stats/difficulty controls float as a small
+  // overlay on the board (round-2: their extra rows shrank the ocean).
+  const { W: fitW, board: boardH, height: winH } = useFit(278, 200);
+  const W = Math.min(560, fitW + 10); // reclaim shell side padding, hero width
+  const proof = isProofSeed();
   const [twoPlayer, setTwoPlayer] = useState(false);
   // fleets[p] = player p's ships; shotsBy[p] = shots p fired at the opponent.
-  const [fleets, setFleets] = useState<number[][][]>(() => [placeFleet(), placeFleet()]);
-  const [shotsBy, setShotsBy] = useState<boolean[][]>(() => [Array(WS * WS).fill(false), Array(WS * WS).fill(false)]);
+  // Proof seed: fleets placed like the render (orange 4 across the top,
+  // teal 3 down the right, blue 3 down the left, yellow 2 along the
+  // bottom) with hit explosions + splash misses already on the board.
+  // Enemy fleet mirrors the same squares so markers land on hulls; the
+  // state is a normal playable battle (your turn, nothing sunk).
+  const proofFleet = [[0, 1, 2, 3], [15, 23, 31], [24, 32, 40], [51, 52]];
+  const proofShots = (cells: number[]) => { const a = Array(WS * WS).fill(false); cells.forEach((i) => { a[i] = true; }); return a; };
+  const [fleets, setFleets] = useState<number[][][]>(() => proof
+    ? [proofFleet.map((x) => x.slice()), proofFleet.map((x) => x.slice())]
+    : [placeFleet(), placeFleet()]);
+  const [shotsBy, setShotsBy] = useState<boolean[][]>(() => proof
+    ? [proofShots([1, 51, 21, 30, 57, 38]), proofShots([32, 10, 45])]
+    : [Array(WS * WS).fill(false), Array(WS * WS).fill(false)]);
   // Water auto-revealed around a sunk ship: known, but NOT a shot fired,
   // so it must not inflate SHOTS / dilute ACCURACY.
   const [revealedBy, setRevealedBy] = useState<boolean[][]>(() => [Array(WS * WS).fill(false), Array(WS * WS).fill(false)]);
@@ -1268,7 +1539,7 @@ export function WarshipGame() {
       playGameSound('warship', p === 0 || twoPlayer ? 'win' : 'error');
       if (!twoPlayer && p === 0) {
         noteSolve();
-        if (!winAwarded.current) { winAwarded.current = true; prog.award(25 + runTier * 2); }
+        if (!winAwarded.current) { winAwarded.current = true; if (!proof) prog.award(25 + runTier * 2); }
       }
       setMsg(`${name(p)} sank the whole fleet!`);
       return;
@@ -1283,7 +1554,7 @@ export function WarshipGame() {
       buzz(p === 0 || twoPlayer ? 'success' : 'error');
       playGameSound('warship', sunk ? 'merge' : 'eat');
       if (p === 0 || twoPlayer) noteSolve();
-      if (!twoPlayer && p === 0) prog.award(sunk ? 10 : 3);
+      if (!twoPlayer && p === 0 && !proof) prog.award(sunk ? 10 : 3);
       setMsg(twoPlayer
         ? `${coord(i)} — ${sunk ? 'ship sunk' : 'hit'}! ${name(p)} fires again.`
         : p === 0
@@ -1336,27 +1607,79 @@ export function WarshipGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiTurn, shotsBy, revealedBy, fleets, difficulty, runTier]);
 
-  const cs = Math.max(24, Math.min(Math.floor((W - 12 - (WS - 1) * 2) / WS), Math.floor((boardH - 12) / WS)));
-  const mini = Math.max(12, Math.min(17, Math.floor(W * 0.045)));
+  // Render fidelity: full-width, taller-than-square ocean board. The
+  // player's own three biggest ships sail ON it as a large detailed
+  // own-fleet layer (shipOverlay below, beam 0.92–1.28 cells by length, spilling over
+  // neighbouring squares like the render) — never the enemy's unsunk
+  // ships. Shot/aim markers re-draw above that layer so nothing the
+  // player needs to read is ever hidden under a hull.
+  const cs = Math.max(26, Math.min(64, Math.floor((W - 20) / WS)));
+  const csH = Math.max(30, Math.min(Math.round(cs * 1.36), Math.floor((boardH - 16) / WS)));
+  const gridW = cs * WS + (WS - 1) * 2;
+  const gridH = csH * WS + (WS - 1) * 2;
+  // Position a detailed ship over the ocean grid at its real cells,
+  // clamped inside the frame so edge fleets never clip.
+  const shipOverlay = (ship: number[], si: number, shots: boolean[], beamScale = 1) => {
+    const rows = ship.map((i) => Math.floor(i / WS));
+    const cols = ship.map((i) => i % WS);
+    const horiz = rows.every((r) => r === rows[0]);
+    // Beam grows with length (0.92 / 1.12 / 1.28 cells for 2 / 3 / 4) so
+    // every illustrated hull keeps its natural ~3:1 proportions at its
+    // real cell span — round3's flat 1.6-cell beam read as a wide flat
+    // barge next to the render's sleeker ships. Sprite canvases are
+    // pre-fitted to these aspects (SHIP_SPRITES), so nothing stretches.
+    // Centred on its cells, allowed to spill 6px past the grid edge
+    // (into the frame) instead of shifting off its cells. Bow points
+    // right when horizontal, up when vertical — along the ship's axis.
+    const beam = Math.round(cs * (ship.length >= 4 ? 1.34 : ship.length === 3 ? 1.2 : 1.0) * beamScale);
+    const spanPx = horiz ? ship.length * cs + (ship.length - 1) * 2 : ship.length * csH + (ship.length - 1) * 2;
+    const lenPx = Math.round(spanPx * 0.99); // hull stays inside its cells, never clipped at the frame
+    const rawLeft = horiz ? Math.min(...cols) * (cs + 2) - (lenPx - spanPx) / 2 : Math.min(...cols) * (cs + 2) + (cs - beam) / 2;
+    const rawTop = horiz ? Math.min(...rows) * (csH + 2) + (csH - beam) / 2 : Math.min(...rows) * (csH + 2) - (lenPx - spanPx) / 2;
+    const left = Math.max(5, Math.min(rawLeft, gridW - 5 - (horiz ? lenPx : beam)));
+    const top = Math.max(5, Math.min(rawTop, gridH - 5 - (horiz ? beam : lenPx)));
+    return (
+      <DetailedShip key={`${si}-${ship.join('-')}`} w={lenPx} beam={beam} vertical={!horiz} cells={ship.length}
+        dmg={ship.filter((x) => shots[x]).length} sunk={shipSunk(ship, shots)}
+        hull={WARSHIP_PALETTE[si % 4].hull} deck={WARSHIP_PALETTE[si % 4].deck} shade={WARSHIP_PALETTE[si % 4].shade}
+        style={{ position: 'absolute', left, top, zIndex: 6 }} />
+    );
+  };
+  // Render fleet strip: one white bar of slots divided by hairlines,
+  // each a big side-on ship over a pale aqua disc, green check badge
+  // once sunk (render bottom strip), length / damage caption beneath.
   const fleetChips = (ships: number[][], shots: boolean[], label: string) => (
-    <View style={{ gap: 3 }}>
-      <Text style={{ fontFamily: FONT, color: C.muted, fontSize: 11, letterSpacing: 1 }}>{label}</Text>
-      <View style={{ flexDirection: 'row', gap: 5, flexWrap: 'wrap' }}>
+    <View style={{ gap: 1 }}>
+      {!!label && <Text style={{ fontFamily: FONT, color: C.muted, fontSize: 9.5, letterSpacing: 1.2 }}>{label}</Text>}
+      <View style={{ flexDirection: 'row', alignItems: 'stretch' }}>
         {ships.map((sh, i) => {
           const sunk = shipSunk(sh, shots);
           const dmg = sh.filter((x) => shots[x]).length;
+          const shipW = 58 + sh.length * 11;
           return (
-            <Pop key={i} tick={sunk ? 1 : 0}>
-            <View style={{
-              borderRadius: 9, paddingVertical: 3, paddingHorizontal: 8, borderWidth: 1.5,
-              borderColor: sunk ? C.red : C.line,
-              backgroundColor: sunk ? 'rgba(242,96,76,0.3)' : 'rgba(0,0,0,0.28)',
-              opacity: sunk ? 0.8 : 1,
-            }}>
-              <Text style={{ fontFamily: FONT, fontSize: 12, color: sunk ? C.red : C.cream }}>
-                {sunk ? `${sh.length} SUNK` : `${sh.length}${dmg > 0 ? ` (${dmg} hit)` : ''}`}
-              </Text>
-            </View>
+            <Pop key={i} tick={sunk ? 1 : 0} style={{ flex: 1 }}>
+              <View accessibilityLabel={`${sh.length}-cell ship${sunk ? ', sunk' : dmg > 0 ? `, ${dmg} hit` : ''}`} style={{ alignItems: 'center', opacity: sunk ? 0.92 : 1, paddingHorizontal: 2,
+                borderLeftWidth: i > 0 ? 1 : 0, borderLeftColor: 'rgba(127,216,220,0.55)' }}>
+                <View style={{ width: shipW, height: 56, alignItems: 'center', justifyContent: 'center' }}>
+                  <View style={{
+                    position: 'absolute', width: 56, height: 56, borderRadius: 28,
+                    backgroundColor: sunk ? 'rgba(34,197,94,0.16)' : 'rgba(178,236,238,0.7)',
+                    borderWidth: 1, borderColor: 'rgba(42,165,181,0.35)',
+                  }} />
+                  {/* Side-on ship icon like the render strip (not top-down). */}
+                  <DetailedShip w={shipW} beam={Math.round(shipW * 300 / 720)} side cells={sh.length} dmg={0} sunk={sunk}
+                    hull={WARSHIP_PALETTE[i % 4].hull} deck={WARSHIP_PALETTE[i % 4].deck} shade={WARSHIP_PALETTE[i % 4].shade} />
+                  <View style={{
+                    position: 'absolute', right: 0, bottom: -1, width: 21, height: 21, borderRadius: 11,
+                    backgroundColor: '#22C55E', borderWidth: 2, borderColor: '#FFFFFF',
+                    alignItems: 'center', justifyContent: 'center', zIndex: 7, ...shadow,
+                  }}>
+                    <Icon name="check" size={12} color="#FFFFFF" />
+                  </View>
+                </View>
+                {/* Render strip: side ships + green checks only, no caption row.
+                    Damage/sunk still read off the hull pegs + explosion. */}
+              </View>
             </Pop>
           );
         })}
@@ -1364,26 +1687,29 @@ export function WarshipGame() {
     </View>
   );
 
-  const header = (
-    <>
-      <View style={{ width: W }}><LevelBar gameId="warship" /></View>
+  // Own-fleet layer owner: your ships (2P: the player to move). Their
+  // damage is whatever the opponent has landed on them.
+  const edgeOwner = twoPlayer ? turn : 0;
+
+  const header = null;
+  // Compact mode/stats row lives in the bottom area (render: ocean board
+  // is the hero, controls cluster under the fleet strip).
+  const modeRow = (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, width: W, justifyContent: 'center' }}>
       <ModeToggle twoPlayer={twoPlayer} gameId="warship" onChange={(tp) => reset(tp)} />
-      <Row>
-        <Pill label="SHOTS" value={shotsFired} />
-        <Pill label="HITS" value={hits} />
-        <Pill label="ACCURACY" value={accuracy} />
-        <Pill label="TURN" value={over ? '—' : name(turn)} />
-      </Row>
-    </>
+      <TinyChip small label={`Shots ${shotsFired}`} />
+      <TinyChip small label={accuracy === '—' ? `Hits ${hits}` : `Hits ${hits} · ${accuracy}`} />
+      <TinyChip label={over ? 'Done' : name(turn)} gold={!over} />
+    </View>
   );
 
   if (screen.kind === 'pass') {
     return (
       <View style={[styles.wrap, { width: W }]}>
         {header}
-        <View style={[styles.board, { width: W, padding: 28, alignItems: 'center', gap: 14, backgroundColor: '#0B4F5C' }]}>
+        <View style={[styles.board, { width: W, padding: 28, alignItems: 'center', gap: 14, backgroundColor: '#E6F7FC', borderColor: '#7FD8DC', borderBottomColor: '#2AA5B5' }]}>
           {!!screen.note && <Text style={[styles.msg, { fontSize: 17 }]}>{screen.note}</Text>}
-          <Text style={{ fontFamily: FONT2, fontSize: 30, color: C.gold2, textAlign: 'center' }}>
+          <Text style={{ fontFamily: FONT2, fontSize: 30, color: '#0B7C86', textAlign: 'center' }}>
             Pass the phone to{'\n'}{name(screen.player)}
           </Text>
           <Text style={styles.hint}>No peeking — fleets stay hidden until the right player is holding the phone.</Text>
@@ -1397,6 +1723,7 @@ export function WarshipGame() {
             }
           }} />
         </View>
+        {modeRow}
         <Btn label="New Game" small onPress={() => reset()} />
       </View>
     );
@@ -1408,41 +1735,39 @@ export function WarshipGame() {
       <View style={[styles.wrap, { width: W }]}>
         {header}
         <Text style={styles.msg}>{msg}</Text>
-        <View style={styles.board}>
-          {/* BoardTexture self-clips (own radius + overflow hidden), so the
-              parent keeps no overflow: hidden — that would clip the board
-              shadow and edge-cell shot rings / hull tilt. */}
-          <BoardTexture radius={23} />
-          <View style={{ position: 'relative', width: cs * WS + (WS - 1) * 2, height: cs * WS + (WS - 1) * 2 }}>
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: cs * WS + (WS - 1) * 2 }}>
+        <View style={[styles.board, { width: W, alignItems: 'center', paddingHorizontal: 4, backgroundColor: '#2FB8C4', borderColor: '#FFFFFF', borderTopColor: '#FFFFFF', borderBottomColor: '#2AA5B5', overflow: 'hidden' }]}>
+          <LinearGradient pointerEvents="none" colors={['#B8F1EA', '#6FD8D4', '#35B5C9']} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+          <BoardTexture tint="rgba(255,255,255,0.16)" radius={23} />
+          <OceanFoam w={W} />
+          <View style={{ position: 'relative', width: gridW, height: gridH }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: gridW }}>
               {Array.from({ length: WS * WS }, (_, i) => (
                 <View key={i} style={{
-                  width: cs, height: cs, borderRadius: 11, borderBottomColor: 'rgba(0,0,0,0.3)',
-                  backgroundColor: (Math.floor(i / WS) + (i % WS)) % 2 ? '#155E75' : '#0E7490',
-                  borderWidth: 1, borderColor: 'rgba(255,247,224,0.18)',
-                }} />
+                  width: cs, height: csH, borderRadius: 3, overflow: 'hidden',
+                  backgroundColor: (Math.floor(i / WS) + (i % WS)) % 2 ? 'rgba(0,118,145,0.34)' : 'rgba(255,255,255,0.20)',
+                  borderWidth: 1, borderColor: 'rgba(255,255,255,0.8)',
+                }}>
+                  <WaterDetail i={i} size={cs} />
+                </View>
               ))}
             </View>
-            {fleets[p].map((ship, si) => (
-              <ShipHull key={ship.join('-')} ship={ship} cell={cs} gap={2}
-                hull={p === 0 ? '#0F766E' : '#BE185D'}
-                deck={p === 0 ? '#5EEAD4' : '#F9A8D4'}
-                trim="#FFF7E0" />
-            ))}
+            {fleets[p].map((ship, si) => shipOverlay(ship, si, Array(WS * WS).fill(false)))}
           </View>
         </View>
-        {fleetChips(fleets[p], Array(WS * WS).fill(false), `${name(p).toUpperCase()} FLEET — SHIPS OF 4 · 3 · 3 · 2`)}
-        <Row>
-          <Btn label="Shuffle Fleet" small onPress={() => {
+        <View style={{ width: W, backgroundColor: 'rgba(255,255,255,0.94)', borderRadius: 20, borderWidth: 1.5, borderColor: '#7FD8DC', borderBottomWidth: 4, borderBottomColor: '#2AA5B5', paddingVertical: 7, paddingHorizontal: 12, ...shadow }}>
+          {fleetChips(fleets[p], Array(WS * WS).fill(false), '')}
+        </View>
+        {modeRow}
+        <View style={{ flexDirection: 'row', gap: 10, width: W }}>
+          <RenderPill label="Shuffle" icon="undo" onPress={() => {
             setFleets((f) => f.map((fl, k) => (k === p ? placeFleet() : fl)));
             buzz('light'); playGameSound('warship', 'flip');
           }} />
-          <Btn label="Ready — hide my fleet" small gold onPress={() => {
+          <RenderPill label="Ready" primary icon="play" onPress={() => {
             if (p === 0) setScreen({ kind: 'pass', player: 1, then: 'setup', note: 'Player 1 fleet locked in.' });
             else { setTurn(0); setScreen({ kind: 'pass', player: 0, then: 'play', note: 'Both fleets locked in. Player 1 fires first.' }); }
           }} />
-        </Row>
-        <Text style={styles.hint}>Ships never touch each other, not even diagonally. Your opponent never sees this screen.</Text>
+        </View>
       </View>
     );
   }
@@ -1453,28 +1778,12 @@ export function WarshipGame() {
   return (
     <View style={[styles.wrap, { width: W }]}>
       {header}
-      {over ? <Banner text={twoPlayer ? `${name(winner!)} wins the battle!` : winner === 0 ? 'Victory! Enemy fleet sunk' : 'Defeat — your fleet is sunk'} tone={winner === 0 || twoPlayer ? 'teal' : 'red'} />
-        : <Text style={styles.msg}>{msg}</Text>}
-      {over && (twoPlayer || winner === 0) ? (
-        <Row>
-          <Btn label="Next Level" small gold onPress={nextLevel} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : over ? (
-        <Row>
-          <Btn label="Retry" small gold onPress={() => reset()} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : null}
-      <View style={styles.board}>
-        <BoardTexture radius={23} />
-        <View style={{ flexDirection: 'row', gap: 2, marginBottom: 2 }}>
-          {'ABCDEFGH'.split('').map((ch) => (
-            <Text key={ch} style={{ width: cs, textAlign: 'center', fontFamily: FONT, fontSize: 11, color: C.muted }}>{ch}</Text>
-          ))}
-        </View>
-        <View style={{ position: 'relative', width: cs * WS + (WS - 1) * 2, height: cs * WS + (WS - 1) * 2 }}>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: cs * WS + (WS - 1) * 2 }}>
+      <View style={[styles.board, { width: W, alignItems: 'center', paddingHorizontal: 4, position: 'relative', backgroundColor: '#2FB8C4', borderColor: '#FFFFFF', borderTopColor: '#FFFFFF', borderBottomColor: '#2AA5B5', overflow: 'hidden' }]}>
+        <LinearGradient pointerEvents="none" colors={['#B8F1EA', '#6FD8D4', '#35B5C9']} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
+        <BoardTexture tint="rgba(255,255,255,0.16)" radius={23} />
+        <OceanFoam w={W} />
+        <View style={{ position: 'relative', width: gridW, height: gridH }}>
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: gridW }}>
           {myShots.map((shot, i) => {
             const known = shot || myRevealed[i];
             const si = shipAt(fleets[opp], i);
@@ -1488,13 +1797,17 @@ export function WarshipGame() {
                 accessibilityRole="button" accessibilityLabel={`${coord(i)}${isHit ? ' hit' : known ? ' miss' : ''}`}>
                 <Pop tick={known ? 1 : 0} delay={myRevealed[i] && !shot ? (Math.abs((i % WS) - 3.5) + Math.abs(Math.floor(i / WS) - 3.5)) * 26 : 0}>
                   <View style={{
-                    width: cs, height: cs, borderRadius: 11, borderBottomColor: 'rgba(0,0,0,0.3)', alignItems: 'center', justifyContent: 'center',
-                    backgroundColor: isSunk ? '#450A0A' : isHit ? '#F97316' : known ? '#083344' : isAim ? 'rgba(245,197,66,0.55)' : isHint ? 'rgba(168,85,247,0.55)' : inAimLine ? 'rgba(45,212,191,0.4)' : ((Math.floor(i / WS) + (i % WS)) % 2 ? '#155E75' : '#0E7490'),
+                    width: cs, height: csH, borderRadius: 3, alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+                    backgroundColor: isHit ? 'rgba(255,138,61,0.6)' : known ? 'rgba(210,245,250,0.38)' : isAim ? 'rgba(255,201,60,0.85)' : isHint ? 'rgba(196,165,255,0.85)' : inAimLine ? 'rgba(140,225,220,0.55)' : ((Math.floor(i / WS) + (i % WS)) % 2 ? 'rgba(0,118,145,0.34)' : 'rgba(255,255,255,0.20)'),
                     borderWidth: isAim || isSunk || isHint ? 2.5 : inAimLine ? 1.5 : 1,
-                    borderColor: isAim ? C.gold : isSunk ? C.gold2 : isHint ? C.pink : inAimLine ? C.tealBright : 'rgba(255,247,224,0.18)',
+                    borderColor: isAim ? '#FFB800' : isSunk ? C.gold2 : isHint ? '#9B6BFF' : inAimLine ? '#12B5A5' : 'rgba(255,255,255,0.65)',
+                    borderBottomWidth: isAim || isHint ? 3 : 1,
+                    borderBottomColor: isAim || isHint ? '#C98A1B' : 'rgba(255,255,255,0.65)',
                   }}>
-                    {isHit && !isSunk && <HitBurst size={cs} />}
-                    {known && !isHit && <View style={{ width: shot ? 9 : 5, height: shot ? 9 : 5, borderRadius: 5, backgroundColor: C.cream, opacity: shot ? 0.9 : 0.45 }} />}
+                    {!known && <WaterDetail i={i} size={cs} />}
+                    {known && !isHit && !shot && (
+                      <View style={{ width: cs * 0.44, height: cs * 0.3, borderRadius: 999, borderWidth: 2, borderColor: 'rgba(255,255,255,0.95)', backgroundColor: 'rgba(0,169,181,0.16)' }} />
+                    )}
                     {isAim && !known && <AimMark size={cs} />}
                     {isHint && !isAim && <AimMark size={cs} hint />}
                     {lastShot && lastShot.p === turn && lastShot.i === i && (
@@ -1506,62 +1819,85 @@ export function WarshipGame() {
             );
           })}
         </View>
-        {fleets[opp].filter((ship) => shipSunk(ship, myShots)).map((ship, si) => (
-          <ShipHull key={ship.join('-')} ship={ship} cell={cs} gap={2} sunk hits={myShots}
-            hull="#991B1B" deck="#57534E" trim="#FCA5A5" />
-        ))}
-        </View>
-      </View>
-      <View style={{ flexDirection: 'row', gap: 14, alignItems: 'flex-start', width: W }}>
-        <View>
-          <Text style={{ fontFamily: FONT, color: C.muted, fontSize: 11, letterSpacing: 1, marginBottom: 4 }}>
-            {twoPlayer ? `${name(turn).toUpperCase()} FLEET` : 'YOUR FLEET'}
-          </Text>
-          <View style={[styles.board, { padding: 4, borderRadius: 16 }]}>
-            <View style={{ position: 'relative', width: mini * WS + (WS - 1) * 2, height: mini * WS + (WS - 1) * 2 }}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: mini * WS + (WS - 1) * 2 }}>
-                {shotsBy[opp].map((shot, i) => {
-                  const known = shot || revealedBy[opp][i];
-                  const isShip = shipAt(fleets[turn], i) >= 0;
-                  return (
-                    <View key={i} style={{
-                      width: mini, height: mini, borderRadius: 5, alignItems: 'center', justifyContent: 'center',
-                      backgroundColor: known && !isShip ? '#083344' : '#155E75',
-                    }}>
-                      {known && !isShip && <View style={{ width: 4, height: 4, borderRadius: 2, backgroundColor: C.cream, opacity: shot ? 0.9 : 0.45 }} />}
-                      {lastShot && lastShot.p === opp && lastShot.i === i && (
-                        <ShotFx key={lastShot.seq} size={mini} result={lastShot.result} />
-                      )}
-                    </View>
-                  );
-                })}
-              </View>
-              {fleets[turn].map((ship, si) => (
-                <ShipHull key={ship.join('-')} ship={ship} cell={mini} gap={2}
-                  hits={shotsBy[opp]} sunk={shipSunk(ship, shotsBy[opp])}
-                  hull={turn === 0 ? '#0F766E' : '#BE185D'}
-                  deck={turn === 0 ? '#5EEAD4' : '#F9A8D4'}
-                  trim="#FFF7E0" />
-              ))}
+        {/* Own-fleet layer: your 3 biggest ships, large and detailed,
+            sailing over the ocean at their real cells (damage pegs show
+            what the enemy has landed). The 2-cell ship lives in the
+            tray/mini-board. Enemy ships only surface once sunk. */}
+        {fleets[edgeOwner].map((ship, si) => shipOverlay(ship, si, shotsBy[1 - edgeOwner]))}
+        {fleets[opp].map((ship, si) => (shipSunk(ship, myShots)
+          ? shipOverlay(ship, si, myShots, 0.94) : null))}
+        {/* Marker layer ABOVE the hulls: every known shot, the aim
+            reticle and the hint stay readable wherever a ship sails. */}
+        {myShots.map((shot, i) => {
+          const known = shot || myRevealed[i];
+          if (!known && aim !== i && hintCell !== i) return null;
+          const isHit = shot && shipAt(fleets[opp], i) >= 0;
+          return (
+            <View key={`mark-${i}`} pointerEvents="none" style={{
+              position: 'absolute', zIndex: 9,
+              left: (i % WS) * (cs + 2), top: Math.floor(i / WS) * (csH + 2),
+              width: cs, height: csH, alignItems: 'center', justifyContent: 'center',
+            }}>
+              {known && isHit && (
+                <>
+                  <Image source={EXPLOSION_SPRITE} resizeMode="contain" style={{ width: cs * 1.9, height: cs * 1.9 }} />
+                  <View style={{ position: 'absolute', width: cs * 0.26, height: cs * 0.26, borderRadius: 999, backgroundColor: '#E63A2A', borderWidth: 2.5, borderColor: '#FFFFFF', borderBottomWidth: 4, borderBottomColor: '#A81F14', ...shadow }} />
+                </>
+              )}
+              {known && !isHit && shot && (
+                <SplashMark size={cs} />
+              )}
+              {!known && aim === i && <AimMark size={cs} />}
+              {!known && hintCell === i && aim !== i && <AimMark size={cs} hint />}
             </View>
+          );
+        })}
+        </View>
+        {over ? (
+          <View pointerEvents="none" style={{ position: 'absolute', left: 14, right: 14, top: '40%', zIndex: 20, alignItems: 'center' }}>
+            <Banner text={twoPlayer ? `${name(winner!)} wins the battle!` : winner === 0 ? 'Victory! Enemy fleet sunk' : 'Defeat — your fleet is sunk'} tone={winner === 0 || twoPlayer ? 'teal' : 'red'} />
+          </View>
+        ) : (!msg.includes('Tap a square to aim') ? <MsgToast text={msg} /> : null)}
+        {/* Quiet small overlay (round-2): vs-AI toggle + shots/hits +
+            difficulty/shuffle, floating on the ocean corner instead of
+            spending two layout rows under the fleet strip. */}
+        <View style={{
+          position: 'absolute', left: 6, bottom: 6, zIndex: 21, flexDirection: 'row', alignItems: 'center', gap: 2,
+          backgroundColor: 'rgba(255,255,255,0.55)', borderRadius: 999, borderWidth: 1,
+          borderColor: 'rgba(255,255,255,0.45)', paddingVertical: 1, paddingHorizontal: 4,
+        }}>
+          <View style={{ transform: [{ scale: 0.72 }], marginLeft: -22, marginRight: -20, marginVertical: -5 }}>
+            <ModeToggle twoPlayer={twoPlayer} gameId="warship" onChange={(tp) => reset(tp)} />
+          </View>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 9.5, color: '#074B57' }}>
+              {`${shotsFired} shots · ${hits} hits${accuracy === '—' ? '' : ` · ${accuracy}`} · ${over ? 'Done' : name(turn)}`}
+            </Text>
+            {!twoPlayer && <QuietAction label={difficulty[0].toUpperCase() + difficulty.slice(1)} disabled={aiTurn}
+              onPress={() => setDifficulty(difficulty === 'easy' ? 'normal' : difficulty === 'normal' ? 'hard' : 'easy')} />}
+            {!twoPlayer && !started && <QuietAction label="Shuffle"
+              onPress={() => { setFleets((f) => [placeFleet(), f[1]]); playGameSound('warship', 'flip'); setMsg('Fleet repositioned. Fire when ready.'); }} />}
           </View>
         </View>
-        <View style={{ flex: 1, gap: 8 }}>
-          {fleetChips(fleets[opp], myShots, twoPlayer ? `${name(opp).toUpperCase()} SHIPS` : 'ENEMY SHIPS')}
-          {fleetChips(fleets[turn], shotsBy[opp], twoPlayer ? `${name(turn).toUpperCase()} SHIPS` : 'YOUR SHIPS')}
-        </View>
       </View>
-      <Row>
-        {!twoPlayer && <Btn label="Easy" small gold={difficulty === 'easy'} disabled={aiTurn} onPress={() => setDifficulty('easy')} />}
-        {!twoPlayer && <Btn label="Normal" small gold={difficulty === 'normal'} disabled={aiTurn} onPress={() => setDifficulty('normal')} />}
-        {!twoPlayer && <Btn label="Hard" small gold={difficulty === 'hard'} disabled={aiTurn} onPress={() => setDifficulty('hard')} />}
-        <Btn label={`Hint (${hints[turn]})`} small onPress={useHint} disabled={hints[turn] === 0 || over || aiTurn} />
-        {!twoPlayer && !started && <Btn label="Shuffle Fleet" small onPress={() => { setFleets((f) => [placeFleet(), f[1]]); playGameSound('warship', 'flip'); setMsg('Fleet repositioned. Fire when ready.'); }} />}
-        <Btn label="New Game" small gold onPress={() => reset()} />
-      </Row>
-      <Text style={styles.hint}>{twoPlayer
-        ? 'Pass-and-play: fleets stay hidden, a miss passes the phone, a hit fires again. Water around a sunk ship is revealed for free.'
-        : 'Tap to aim (row and column light up), tap again to fire. A hit earns another shot. Ships never touch — water around a sunk ship is revealed for free.'}</Text>
+      <View style={{ width: W, backgroundColor: 'rgba(255,255,255,0.96)', borderRadius: 24, borderWidth: 2, borderColor: '#7FD8DC', borderTopColor: '#FFFFFF', borderBottomWidth: 5, borderBottomColor: '#2AA5B5', paddingVertical: 4, paddingHorizontal: 10, ...shadow }}>
+        {fleetChips(fleets[opp], myShots, '')}
+      </View>
+      {over ? (
+        <View style={{ flexDirection: 'row', gap: 10, width: W }}>
+          <RenderPill label="New Game" icon="undo" onPress={() => reset()} />
+          {(twoPlayer || winner === 0)
+            ? <RenderPill label="Next" primary icon="play" onPress={nextLevel} />
+            : <RenderPill label="Retry" primary icon="play" onPress={() => reset()} />}
+        </View>
+      ) : (
+        <View style={{ flexDirection: 'row', gap: 10, width: W }}>
+          {/* Render bottom: big white Hint + big teal Next. Next deals a
+              fresh battle; adLabel keeps its retry interstitial. */}
+          <RenderPill big label="Hint" icon="hint" badge={hints[turn]} onPress={useHint} disabled={hints[turn] === 0 || aiTurn} />
+          <RenderPill big label="Next" adLabel="New Game" primary icon="play" onPress={() => reset()} />
+        </View>
+      )}
       {splash}
     </View>
   );
@@ -1586,9 +1922,13 @@ const BS = 8;
  */
 type Shape = { cells: [number, number][]; color: string; family?: string };
 type WoodDifficulty = 'easy' | 'normal' | 'hard';
-const WOOD = ['#F59E0B', '#F43F5E', '#FACC15', '#8B5CF6', '#FB923C', '#10B981', '#EC4899', '#06B6D4'];
+const WOOD = ['#FF5A4E', '#12B5A5', '#FFC93C', '#9B6BFF', '#FF8A2A', '#62C93C', '#FF7EB6', '#2E9BFF'];
 
-/** Base polyomino families; every rotation + reflection is generated. */
+/** STANDARD shapes only (Jad): single/domino/triomino, the tetrominoes
+ *  (line, square, T, L/J, S/Z) and the clean pentominoes (line, L, V, P,
+ *  U, T, plus). No W/stair/Y/F oddities, nothing over 5 cells — no 2x3,
+ *  2x4, ring or 3x3 blocks. Every rotation + reflection is generated, so
+ *  L deals as J and S as Z too. */
 const SHAPE_PATTERNS: { name: string; rows: string[]; factor?: number }[] = [
   { name: 'single', rows: ['X'] },
   { name: 'domino', rows: ['XX'] },
@@ -1605,18 +1945,7 @@ const SHAPE_PATTERNS: { name: string; rows: string[]; factor?: number }[] = [
   { name: 'pee-5', rows: ['XX', 'XX', 'X.'] },
   { name: 'you-5', rows: ['X.X', 'XXX'] },
   { name: 'tee-5', rows: ['XXX', '.X.', '.X.'] },
-  { name: 'doubleyou-5', rows: ['X..', 'XX.', '.XX'] },
-  { name: 'stair-5', rows: ['XX.', '.XX', '..X'] },
   { name: 'plus-5', rows: ['.X.', 'XXX', '.X.'] },
-  { name: 'why-5', rows: ['.X', 'XX', '.X', '.X'], factor: 0.7 },
-  { name: 'eff-5', rows: ['.XX', 'XX.', '.X.'], factor: 0.55 },
-  { name: 'rect-2x3', rows: ['XXX', 'XXX'] },
-  { name: 'skew-6', rows: ['XXX.', '.XXX'] },
-  { name: 'ell-6', rows: ['XXXX', 'X...', 'X...'] },
-  { name: 'tee-6', rows: ['XXXX', '.X..', '.X..'], factor: 0.8 },
-  { name: 'rect-2x4', rows: ['XXXX', 'XXXX'], factor: 0.8 },
-  { name: 'ring-8', rows: ['XXX', 'X.X', 'XXX'], factor: 0.6 },
-  { name: 'block-3x3', rows: ['XXX', 'XXX', 'XXX'], factor: 0.8 },
 ];
 
 function woodNormalize(cells: [number, number][]): [number, number][] {
@@ -1655,9 +1984,9 @@ const SHAPE_CATALOG: { family: string; cells: [number, number][] }[] =
 function woodFamilyWeight(f: WoodFamily, difficulty: WoodDifficulty, tier: number): number {
   const n = f.size;
   const table: Record<WoodDifficulty, Record<number, number>> = {
-    easy:   { 1: 3, 2: 5, 3: 5, 4: 3, 5: 1.2, 6: 0.35, 8: 0, 9: 0 },
-    normal: { 1: 1.2, 2: 2.5, 3: 3.5, 4: 4, 5: 3, 6: 1.4, 8: 0.5, 9: 0.45 },
-    hard:   { 1: 0.5, 2: 1.2, 3: 2, 4: 3.5, 5: 4, 6: 2.6, 8: 1.2, 9: 1 },
+    easy:   { 1: 2.5, 2: 4, 3: 5, 4: 3.5, 5: 1.2 },
+    normal: { 1: 1, 2: 2.5, 3: 3.5, 4: 4.5, 5: 3 },
+    hard:   { 1: 0.5, 2: 1.2, 3: 2.5, 4: 4, 5: 4.5 },
   };
   let w = (table[difficulty][n] ?? 0) * f.factor;
   if (w === 0) return 0;
@@ -1735,28 +2064,39 @@ function traySequenceSolvable(grid: (string | null)[], pieces: Shape[], budget =
   const occ0 = woodOccupancy(grid);
   const placements = pieces.map(woodPlacementMasks);
   let nodes = 0;
+  const failed = new Set<string>();
   const dfs = (occ: bigint, remaining: number[]): boolean => {
     if (remaining.length === 0) return true;
     if (++nodes > budget) return false;
-    // Try pieces with the fewest legal placements first (fail fast).
+    const memoKey = occ.toString() + '|' + remaining.join(',');
+    if (failed.has(memoKey)) return false;
+    // Branch over WHICH piece goes next, not just where one fixed piece
+    // goes: a piece with no legal placement right now may fit after
+    // another piece clears a line, and the piece that fits now may need
+    // to wait. (The old search pruned any tray where a piece could not
+    // move first, rejecting clear-then-place sequences.) Pieces with the
+    // fewest legal placements are tried first to fail fast.
     const options = remaining.map((pi) => ({
       pi,
       legal: placements[pi].filter((m) => (occ & m) === 0n)
         .map((m) => woodApplyMask(occ, m))
         .sort((a, b) => b.lines - a.lines),
-    })).sort((a, b) => a.legal.length - b.legal.length);
-    if (options.some((o) => o.legal.length === 0)) return false;
-    const { pi, legal } = options[0];
-    const rest = remaining.filter((x) => x !== pi);
-    // Dedupe identical resulting boards (symmetric placements).
+    })).filter((o) => o.legal.length > 0)
+      .sort((a, b) => a.legal.length - b.legal.length);
+    if (options.length === 0) { failed.add(memoKey); return false; }
+    // Dedupe identical (resulting board, remaining set) states.
     const seen = new Set<string>();
-    for (const step of legal) {
-      const key = step.occ.toString();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (dfs(step.occ, rest)) return true;
-      if (nodes > budget) return false;
+    for (const { pi, legal } of options) {
+      const rest = remaining.filter((x) => x !== pi);
+      for (const step of legal) {
+        const key = step.occ.toString() + '|' + rest.join(',');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (dfs(step.occ, rest)) return true;
+        if (nodes > budget) return false;
+      }
     }
+    if (nodes <= budget) failed.add(memoKey);
     return false;
   };
   return dfs(occ0, pieces.map((_, i) => i));
@@ -1886,10 +2226,14 @@ const copyTray = (tray: (Shape | null)[]): (Shape | null)[] =>
  * would clear pulses gold, and a just-placed cell settles with a spring
  * (placedTick = score at placement) — no instant colour/size snaps.
  */
-function WoodCell({ cs, backgroundColor, borderWidth, borderColor, filled, ghost, willClear, placedTick }: {
-  cs: number; backgroundColor: string; borderWidth: number; borderColor: string;
-  filled: boolean; ghost: boolean; willClear: boolean; placedTick: number;
+function WoodCell({ cs, h, backgroundColor, borderWidth, borderColor, filled, ghost, willClear, placedTick, seed = 0, color }: {
+  cs: number; h?: number; backgroundColor: string; borderWidth: number; borderColor: string;
+  filled: boolean; ghost: boolean; willClear: boolean; placedTick: number; seed?: number; color?: string;
 }) {
+  const ch = h ?? cs;
+  // Jad: empty cells are BLANK — one solid board colour, no bubble
+  // tile, border, gradient or grain. Only placed blocks stand out.
+  const blank = !filled && !ghost && !willClear;
   const scale = useRef(new Animated.Value(1)).current;
   const pulse = usePulse(willClear, 1.1, 420);
   const prevTick = useRef(placedTick);
@@ -1903,16 +2247,40 @@ function WoodCell({ cs, backgroundColor, borderWidth, borderColor, filled, ghost
     scale.setValue(0.62);
     Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 19, bounciness: 11 }).start();
   }, [placedTick, scale]);
+  if (blank) return <View style={{ width: cs, height: ch, backgroundColor }} />;
   return (
     <Animated.View style={{
-      width: cs, height: cs, borderRadius: 10, backgroundColor, borderWidth, borderColor,
+      width: cs, height: ch, borderRadius: 10, backgroundColor, borderWidth, borderColor, overflow: 'hidden',
+      borderTopWidth: filled || ghost || willClear ? borderWidth : 1,
+      borderTopColor: filled || ghost || willClear ? borderColor : 'rgba(255,255,255,0.8)',
+      borderBottomWidth: filled || ghost || willClear ? 7 : 3,
+      borderBottomColor: filled || ghost || willClear ? 'rgba(90,30,0,0.55)' : borderColor,
+      ...(filled ? { shadowColor: '#7A3A00', shadowOpacity: 0.38, shadowRadius: 4, shadowOffset: { width: 0, height: 3 }, elevation: 5 } : null),
       transform: [{ scale: Animated.multiply(scale, pulse) }],
     }}>
-      {filled && (
-        <View style={{ position: 'absolute', left: 4, right: 4, top: cs * 0.32, height: 2.5, borderRadius: 2, backgroundColor: 'rgba(0,0,0,0.22)' }} />
+      <LinearGradient pointerEvents="none"
+        colors={filled || ghost
+          ? ['rgba(255,255,255,0.55)', 'rgba(255,255,255,0.05)', 'rgba(120,50,0,0.16)']
+          : ['rgba(255,255,255,0.62)', 'rgba(255,214,150,0.20)', 'rgba(214,150,70,0.28)']}
+        locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 10 }} />
+      {(filled || ghost) && color && WOOD_SPRITES[color] && (
+        <Image source={WOOD_SPRITES[color]} resizeMode="stretch"
+          style={{ position: 'absolute', left: -1, top: -1, width: cs + 2, height: ch + 2, opacity: ghost && !filled ? 0.62 : 1 }} />
       )}
+      {/* Gloss over the sprite (the gradient under it was hidden): top
+          sheen + bottom shade, chunky candy bevel like the render. */}
       {filled && (
-        <View style={{ position: 'absolute', left: 4, right: 4, top: cs * 0.62, height: 2.5, borderRadius: 2, backgroundColor: 'rgba(255,247,224,0.28)' }} />
+        <>
+          {!!color && <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 10, backgroundColor: color, opacity: 0.2 }} />}
+          <View pointerEvents="none" style={{ position: 'absolute', left: 2, right: 2, top: 2, bottom: 2, borderRadius: 8, borderTopWidth: 3, borderTopColor: 'rgba(255,255,255,0.6)', borderLeftWidth: 2, borderLeftColor: 'rgba(255,255,255,0.35)' }} />
+        </>
+      )}
+      {ghost && (
+        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 10, backgroundColor: backgroundColor }} />
+      )}
+      {willClear && (
+        <View pointerEvents="none" style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 10, backgroundColor: 'rgba(255,214,64,0.58)' }} />
       )}
     </Animated.View>
   );
@@ -1920,31 +2288,51 @@ function WoodCell({ cs, backgroundColor, borderWidth, borderColor, filled, ghost
 
 /** A cleared line's blocks bursting away: swell, lift, shrink and fade,
  *  staggered along the line. Pure overlay — game state already cleared. */
-function WoodClearCell({ cs, color, delay }: { cs: number; color: string; delay: number }) {
+function WoodClearCell({ cs, h, color, delay }: { cs: number; h?: number; color: string; delay: number }) {
   const a = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     Animated.timing(a, { toValue: 1, duration: 460, delay, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
   }, [a, delay]);
   return (
     <Animated.View pointerEvents="none" style={{
-      width: cs, height: cs, borderRadius: 10, backgroundColor: color,
-      borderWidth: 2, borderColor: 'rgba(255,247,224,0.8)',
+      width: cs, height: h ?? cs, borderRadius: 10, backgroundColor: color,
+      borderWidth: 2.5, borderColor: '#FFB800', alignItems: 'center', justifyContent: 'center',
       opacity: a.interpolate({ inputRange: [0, 0.35, 1], outputRange: [1, 1, 0] }),
       transform: [
         { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [0, -cs * 0.38] }) },
         { scale: a.interpolate({ inputRange: [0, 0.32, 1], outputRange: [1, 1.18, 0.1] }) },
         { rotate: a.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '10deg'] }) },
       ],
-    }} />
+    }}>
+      {WOOD_SPRITES[color]
+        ? <Image source={WOOD_SPRITES[color]} resizeMode="stretch" style={{ position: 'absolute', left: -1, top: -1, width: cs + 2, height: (h ?? cs) + 2 }} />
+        : null}
+    </Animated.View>
   );
 }
 
 export function WoodBlocksGame() {
   const prog = useLevel('blocks');
   const { noteSolve, splash } = useMotivation();
-  const { W, board: boardH } = useFit(653, 145);
-  const [grid, setGrid] = useState<(string | null)[]>(() => Array(BS * BS).fill(null));
-  const [tray, setTray] = useState<(Shape | null)[]>(() => generateTray(Array(BS * BS).fill(null), 'normal', prog.tier));
+  // Hero board + render tray; chrome = shell (~248) + XP + chip row +
+  // tray bar + control chips.
+  const { W, board: boardH } = useFit(420, 200);
+  const proof = isProofSeed();
+  // Proof seed: real playable mid-game board (~58% filled, no full line,
+  // every tray piece fits in some rotation/sequence) with the render's
+  // tray — red L, green tri-line, purple T. Normal start stays empty.
+  const proofGrid = (): (string | null)[] => {
+    const rows = ['RR.Y.TT.', 'R..GP.T.', '.OO.GGP.', 'PP.TYY.O', '.TT.RR.P', 'G.YOO.G.', 'TPP.YY..', '.G...T..'];
+    const map: Record<string, string> = { R: WOOD[0], T: WOOD[1], Y: WOOD[2], P: WOOD[3], O: WOOD[4], G: WOOD[5] };
+    return rows.flatMap((r) => r.split('').map((ch) => map[ch] ?? null));
+  };
+  const proofTray = (): (Shape | null)[] => [
+    { cells: [[0, 0], [1, 0], [1, 1], [1, 2]], color: WOOD[0], family: 'ell-4' },
+    { cells: [[0, 0], [0, 1], [0, 2]], color: WOOD[5], family: 'tri-line' },
+    { cells: [[0, 0], [0, 1], [0, 2], [1, 1]], color: WOOD[3], family: 'tee-4' },
+  ];
+  const [grid, setGrid] = useState<(string | null)[]>(() => proof ? proofGrid() : Array(BS * BS).fill(null));
+  const [tray, setTray] = useState<(Shape | null)[]>(() => proof ? proofTray() : generateTray(Array(BS * BS).fill(null), 'normal', prog.tier));
   const [hintsLeft, setHintsLeft] = useState(3);
   // Tray dealt on refill, remembered across an Undo so undo+replace onto the
   // SAME board can't reroll it. Keyed by the resulting board: a different
@@ -1953,18 +2341,18 @@ export function WoodBlocksGame() {
   const refillCache = useRef<{ boardKey: string; tray: (Shape | null)[] } | null>(null);
   // Tier this run was dealt at (Next Level deals at the new tier before the
   // level state round-trips) and the level goal in cleared lines.
-  const [runTier, setRunTier] = useState(prog.tier);
-  const linesGoal = 5 + runTier;
+  const [runTier, setRunTier] = useState(proof ? 0 : prog.tier);
+  const linesGoal = proof ? 5 : 5 + runTier; // proof stat row: Lines 3/5, Score 1675
   const [levelComplete, setLevelComplete] = useState(false);
   const goalCelebrated = useRef(false);
   const advancing = useRef(false);
   const [sel, setSel] = useState<number | null>(0);
   const [preview, setPreview] = useState<{ r: number; c: number } | null>(null);
-  const [score, setScore] = useState(0);
+  const [score, setScore] = useState(proof ? 1675 : 0);
   const [best, setBest] = useState(0);
-  const [lines, setLines] = useState(0);
+  const [lines, setLines] = useState(proof ? 3 : 0);
   useEffect(() => { setTension(linesGoal-lines===1 ? 0.75 : 0); return () => setTension(0); }, [lines, linesGoal]);
-  const [streak, setStreak] = useState(0); // consecutive placements that cleared a line
+  const [streak, setStreak] = useState(proof ? 2 : 0); // consecutive placements that cleared a line
   const [msg, setMsg] = useState('Drag a piece onto the board — or tap a piece, then tap the board.');
   const [lastPlaced, setLastPlaced] = useState<Set<number>>(new Set());
   const [difficulty, setDifficulty] = useState<WoodDifficulty>('normal');
@@ -1977,8 +2365,8 @@ export function WoodBlocksGame() {
   const clearSeq = useRef(0);
   const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // XP guard: score high-water mark, so undo + replace earns nothing twice.
-  const awardedScore = useRef(0);
-  const appliedTier = useRef(prog.tier);
+  const awardedScore = useRef(proof ? 1675 : 0);
+  const appliedTier = useRef(proof ? 0 : prog.tier);
   const overSounded = useRef(false);
   const advanceGen = useRef(0);
   const lastPlace = useRef<{ key: string; at: number } | null>(null);
@@ -2062,10 +2450,10 @@ export function WoodBlocksGame() {
     onPanResponderTerminate: () => latestDrag.current?.terminate(ti),
   }))).current;
 
-  useEffect(() => { loadBest('blocks').then(setBest); }, []);
+  useEffect(() => { if (!proof) loadBest('blocks').then(setBest); }, [proof]); // proof: no load overwrites seed
   useEffect(() => {
-    if (score > best) { setBest(score); saveBest('blocks', score); }
-  }, [score, best]);
+    if (score > best) { setBest(score); if (!proof) saveBest('blocks', score); }
+  }, [score, best, proof]);
 
   const over = tray.every((s) => s == null || !fitsAnyRotation(grid, s));
   useEffect(() => {
@@ -2136,7 +2524,7 @@ export function WoodBlocksGame() {
     setMsg(`Level ${level} — clear ${5 + tierForLevel(level)} lines! Drag a piece onto the board.`);
   };
   useEffect(() => {
-    if (prog.tier !== appliedTier.current && score === 0 && lines === 0 && !undoSnap) reset(difficulty);
+    if (!proof && prog.tier !== appliedTier.current && score === 0 && lines === 0 && !undoSnap) reset(difficulty); // proof: saved tier load must not re-deal over the seed
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prog.tier]);
   const rotateSelected = () => {
@@ -2196,7 +2584,14 @@ export function WoodBlocksGame() {
             for (let rr = 0; rr < BS; rr++) if (Array.from({ length: BS }, (_, cc) => sim[rr * BS + cc]).every((v) => v != null)) cleared++;
             for (let cc = 0; cc < BS; cc++) if (Array.from({ length: BS }, (_, rr) => sim[rr * BS + cc]).every((v) => v != null)) cleared++;
             // Prefer clearing, then keeping the other pieces playable, then bigger pieces.
-            const othersPlayable = tray.filter((o, oi) => oi !== ti && o != null && fitsAnyRotation(sim, o)).length;
+            // Playability is judged after the clear: a piece that only fits
+            // once the line opens up counts as playable.
+            const postClear = sim.slice();
+            for (let rr = 0; rr < BS; rr++) if (Array.from({ length: BS }, (_, cc) => sim[rr * BS + cc]).every((v) => v != null))
+              for (let cc = 0; cc < BS; cc++) postClear[rr * BS + cc] = null;
+            for (let cc = 0; cc < BS; cc++) if (Array.from({ length: BS }, (_, rr) => sim[rr * BS + cc]).every((v) => v != null))
+              for (let rr = 0; rr < BS; rr++) postClear[rr * BS + cc] = null;
+            const othersPlayable = tray.filter((o, oi) => oi !== ti && o != null && fitsAnyRotation(postClear, o)).length;
             const value = cleared * 100 + othersPlayable * 10 + s.cells.length;
             if (!best || value > best.value) best = { ti, shape: s, r, c, cleared, value };
           }
@@ -2258,7 +2653,7 @@ export function WoodBlocksGame() {
     if (cleared > 0) noteSolve();
     const newScore = score + gained;
     if (newScore > awardedScore.current) {
-      prog.award(Math.max(1, Math.round((newScore - awardedScore.current) / 12)));
+      if (!proof) prog.award(Math.max(1, Math.round((newScore - awardedScore.current) / 12))); // proof: no XP save
       awardedScore.current = newScore;
     }
     setStreak(newStreak);
@@ -2328,17 +2723,33 @@ export function WoodBlocksGame() {
     else { setPreview(anchor); setPreviewTap(i); playGameSound('blocks', 'tap'); }
   };
 
-  const cs = Math.max(24, Math.min(Math.floor((W - 12 - (BS - 1) * 2) / BS), Math.floor((boardH - 12) / BS)));
-  const trayW = Math.floor((W - 20) / 3);
-  const trayH = Math.max(62, Math.min(88, trayW - 14));
-  // Per-piece tray cell size: 5-long / 3x3 pieces shrink to fit their slot.
+  // Chunky rectangular blocks: full hero width, taller than square (render).
+  const cs = Math.max(24, Math.floor((W - 24 - (BS - 1) * 2) / BS));
+  const csH = Math.max(26, Math.min(Math.round(cs * 1.16), Math.floor((boardH - 24 - (BS - 1) * 2) / BS)));
+  const trayW = Math.floor((W - 8) / 3);
+  const trayH = 166; // render tray: tall cream bar, chunky pieces
+  // Per-piece tray cell size: pieces render at ~board-cell size like the
+  // render (round2 tray pieces read small at the bottom). 3-wide pieces
+  // may spill a few px past their slot (slot no longer clips); tall
+  // cells match the board's rectangular blocks. Height funded by the
+  // +30 chrome above, so the screen still fits one page.
+  // Tray cells keep the board cell's exact width:height ratio and never
+  // exceed a board cell; a piece is scaled down only as far as needed to
+  // fit its slot with clear margin (the old sizing allowed 54px cells
+  // wider than the board's, spilling past the slot and clipping at the
+  // tray edges). Dragging lifts the piece back to full board size.
   const trayCellFor = (shape: Shape | null) => {
-    if (!shape) return 18;
-    const rows = Math.max(...shape.cells.map(([dr]) => dr)) + 1;
+    if (!shape) return 22;
     const cols = Math.max(...shape.cells.map(([, dc]) => dc)) + 1;
-    return Math.max(9, Math.min(20, Math.floor((trayW - 18) / cols) - 2, Math.floor((trayH - 16) / rows) - 2));
+    const rows = Math.max(...shape.cells.map(([dr]) => dr)) + 1;
+    const byWidth = Math.floor((trayW - 12 - (cols - 1) * 2) / cols);
+    const byHeight = Math.floor(((trayH - 26 - (rows - 1) * 2) / rows) / (csH / cs));
+    return Math.max(11, Math.min(cs, byWidth, byHeight));
   };
-  const pitch = cs + 2; // board cell + gap
+  const trayCellHFor = (shape: Shape | null) =>
+    shape ? Math.round(trayCellFor(shape) * (csH / cs)) : 22;
+  const pitch = cs + 2; // board cell + gap (x)
+  const pitchY = csH + 2;
   const LIFT = 70; // floating piece's bottom edge sits this far above the finger
 
   const returnToTray = (frame: DragFrame) => {
@@ -2370,7 +2781,7 @@ export function WoodBlocksGame() {
     const left = pageX - frame.pieceW / 2;
     const top = pageY - LIFT - frame.pieceH;
     return {
-      r: Math.max(-4, Math.min(BS, Math.round((top - board.y) / pitch))),
+      r: Math.max(-4, Math.min(BS, Math.round((top - board.y) / pitchY))),
       c: Math.max(-4, Math.min(BS, Math.round((left - board.x) / pitch))),
     };
   };
@@ -2395,7 +2806,7 @@ export function WoodBlocksGame() {
         trayCenterPage: { x: trayOrigin.x + trayW / 2, y: trayOrigin.y + trayH / 2 },
         grabOffset: { x: pageX - (trayOrigin.x + trayW / 2), y: pageY - (trayOrigin.y + trayH / 2) },
         grantTime: Date.now(),
-        pieceW: cols * pitch - 2, pieceH: rows * pitch - 2,
+        pieceW: cols * pitch - 2, pieceH: rows * pitchY - 2,
         anchor: null,
       };
       dragFrame.current = frame;
@@ -2485,74 +2896,72 @@ export function WoodBlocksGame() {
   const dragRows = dragShape ? Math.max(...dragShape.cells.map(([dr]) => dr)) + 1 : 0;
   const dragCols = dragShape ? Math.max(...dragShape.cells.map(([, dc]) => dc)) + 1 : 0;
   const dragPieceW = dragCols * pitch - 2;
-  const dragPieceH = dragRows * pitch - 2;
+  const dragPieceH = dragRows * pitchY - 2;
   return (
     <View ref={wrapRef} onLayout={refreshOriginsSoon}
       style={[styles.wrap, { width: W }]}>
-      <View style={{ width: W }}><LevelBar gameId="blocks" /></View>
-      <Row>
-        <Pill label="SCORE" value={score} />
-        <Pill label="LINES" value={`${lines}/${linesGoal}`} />
-        <Pill label="STREAK" value={streak > 0 ? `x${Math.min(5, streak)}` : '—'} />
-        <Pill label="BEST" value={best} />
-      </Row>
-      {levelComplete ? <Banner text={`Level complete — ${linesGoal} lines!`} tone="teal" />
-        : over ? <Banner text="No piece fits — game over" tone="red" />
-        : <Text style={styles.msg}>{msg}</Text>}
-      {levelComplete ? (
-        <Row>
-          <Btn label="Next Level" small gold onPress={nextLevel} />
-          <Btn label="Keep Playing" small onPress={() => setLevelComplete(false)} />
-        </Row>
-      ) : over ? (
-        <Row>
-          <Btn label="Retry" small gold onPress={() => reset()} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : null}
       <Animated.View style={{ transform: [{ translateX: shake.interpolate({ inputRange: [-1, 1], outputRange: [-7, 7] }) }] }}>
-        <View style={styles.board}>
-          {/* Self-clipping texture, pointerEvents none, outside the measured
-              grid view: drag origins/touch are untouched. No parent
-              overflow: hidden — it would clip the board shadow and the
-              top-row clear cells rising out of the board. */}
-          <BoardTexture radius={23} />
+        {/* One solid board colour only (Jad): blank background, placed
+            blocks are the only highlighted things on it. */}
+        <View style={[styles.board, { backgroundColor: '#0F4C5C', borderColor: '#0F4C5C', borderTopColor: '#0F4C5C', borderBottomColor: '#0F4C5C', borderWidth: 6, borderBottomWidth: 10, borderRadius: 30, padding: 6 }]}>
           <View ref={boardGridRef} onLayout={refreshOriginsSoon}
             pointerEvents={dragTi != null ? 'none' : 'auto'}
-            style={{ position: 'relative', flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: cs * BS + (BS - 1) * 2 }}>
+            style={{ position: 'relative', flexDirection: 'row', flexWrap: 'wrap', gap: 2, width: cs * BS + (BS - 1) * 2, height: csH * BS + (BS - 1) * 2 }}>
             {grid.map((v, i) => {
               const g = ghost.get(i);
               const filled = v != null;
               return (
                 <Pressable key={i} onPress={() => tapCell(i)} hitSlop={2} accessibilityRole="button" accessibilityLabel={`row ${Math.floor(i / BS) + 1} column ${(i % BS) + 1}${filled ? ' filled' : ''}`}>
-                  <WoodCell cs={cs} filled={filled} ghost={g !== undefined} willClear={willClear.has(i)}
+                  <WoodCell cs={cs} h={csH} seed={i} filled={filled} ghost={g !== undefined} willClear={willClear.has(i)}
+                    color={filled ? (v as string) : g !== undefined ? selShape?.color : undefined}
                     placedTick={lastPlaced.has(i) && filled ? score : 0}
                     backgroundColor={willClear.has(i) ? C.gold
                       : g !== undefined
-                      ? g ? 'rgba(62,207,110,0.65)' : 'rgba(242,96,76,0.8)'
-                      : filled ? v : ((Math.floor(i / BS) + (i % BS)) % 2 ? 'rgba(255,247,224,0.10)' : 'rgba(0,0,0,0.28)')}
-                    borderWidth={filled || g !== undefined || willClear.has(i) ? 2 : 1}
-                    borderColor={willClear.has(i) ? C.gold2 : g !== undefined ? (g ? C.green : C.red) : filled ? 'rgba(255,247,224,0.55)' : C.line} />
+                      ? g ? 'rgba(98,201,60,0.6)' : 'rgba(255,90,78,0.75)'
+                      : filled ? v : '#0F4C5C'}
+                    borderWidth={filled || g !== undefined || willClear.has(i) ? 2.5 : 0}
+                    borderColor={willClear.has(i) ? '#FFB800' : g !== undefined ? (g ? '#3FA46A' : '#D63A2A') : filled ? '#FFD93C' : 'transparent'} />
                 </Pressable>
               );
             })}
             {clearing && clearing.cells.map(({ i, color }) => (
               <View key={`${clearing.seq}-${i}`} pointerEvents="none" style={{
-                position: 'absolute', left: (i % BS) * pitch, top: Math.floor(i / BS) * pitch, zIndex: 6,
+                position: 'absolute', left: (i % BS) * pitch, top: Math.floor(i / BS) * pitchY, zIndex: 6,
               }}>
-                <WoodClearCell cs={cs} color={color} delay={(Math.floor(i / BS) + (i % BS)) * 16} />
+                <WoodClearCell cs={cs} h={csH} color={color} delay={(Math.floor(i / BS) + (i % BS)) * 16} />
               </View>
             ))}
           </View>
+          {(levelComplete || over) ? (
+            <View pointerEvents="none" style={{ position: 'absolute', left: 14, right: 14, top: '38%', zIndex: 20, alignItems: 'center' }}>
+              <Banner text={levelComplete ? `Level complete — ${linesGoal} lines!` : 'No piece fits — game over'} tone={levelComplete ? 'teal' : 'red'} />
+            </View>
+          ) : (!msg.startsWith('Drag a piece') ? <MsgToast text={msg} bottom /> : null)}
+          <View pointerEvents="none" style={{ position: 'absolute', left: 8, top: 8, zIndex: 21, backgroundColor: 'rgba(255,255,255,0.72)', borderRadius: 999, paddingVertical: 2, paddingHorizontal: 8 }}>
+            <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 10, color: '#7A4A00' }}>
+              {`Score ${score} · Lines ${lines}/${linesGoal}${streak > 0 ? ` · Streak x${Math.min(5, streak)}` : ''} · Best ${best}`}
+            </Text>
+          </View>
+          {!levelComplete && !over && (
+            <View style={{ position: 'absolute', right: 6, bottom: 6, zIndex: 21, flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.72)', borderRadius: 999, paddingHorizontal: 4 }}>
+              <QuietAction label="Rotate" onPress={rotateSelected} disabled={sel == null} />
+              <QuietAction label={difficulty[0].toUpperCase() + difficulty.slice(1)} onPress={() => {
+                const next = difficulty === 'easy' ? 'normal' : difficulty === 'normal' ? 'hard' : 'easy';
+                setDifficulty(next); reset(next);
+              }} />
+              <QuietAction label="New Game" onPress={() => reset()} />
+            </View>
+          )}
         </View>
       </Animated.View>
-      <View style={{ flexDirection: 'row', gap: 10, justifyContent: 'center' }}>
+      <View style={{ flexDirection: 'row', width: W, justifyContent: 'center', backgroundColor: '#EAF6F4', borderRadius: 26, borderWidth: 3.5, borderColor: '#0F766E', borderTopColor: '#0F766E', borderBottomWidth: 7, borderBottomColor: '#0F766E', paddingHorizontal: 4, paddingVertical: 4, overflow: 'hidden', ...shadow }}>
         {tray.map((shape, ti) => {
           const isSel = sel === ti;
           const dead = shape != null && !fitsAnyRotation(grid, shape);
           const rows = shape ? Math.max(...shape.cells.map(([dr]) => dr)) + 1 : 0;
           const cols = shape ? Math.max(...shape.cells.map(([, dc]) => dc)) + 1 : 0;
           const cell = trayCellFor(shape);
+          const cellH = trayCellHFor(shape);
           return (
             // Plain View responder with explicit size: this exact view owns
             // the capture-phase PanResponder, and every child is
@@ -2572,50 +2981,61 @@ export function WoodBlocksGame() {
                 setSel(isSel ? null : ti); setPreview(null); setPreviewTap(null); playGameSound('blocks', 'tap');
               }}
               style={{
-                width: trayW, height: trayH, borderRadius: 20, alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-                backgroundColor: isSel ? 'rgba(245,197,66,0.22)' : C.panel,
-                borderWidth: isSel ? 2.5 : 1.5,
-                borderColor: isSel ? C.gold : C.line, borderTopColor: 'rgba(255,255,255,0.55)',
-                borderBottomWidth: 4, borderBottomColor: 'rgba(3,38,46,0.6)',
+                width: trayW, height: trayH, borderRadius: 18, alignItems: 'center', justifyContent: 'center',
+                backgroundColor: 'transparent',
                 opacity: shape == null ? 0.3 : dead && dragTi !== ti ? 0.45 : 1,
                 transform: [{ scale: isSel && dragTi !== ti ? 1.04 : 1 }],
-                ...shadow,
               }}
             >
+              {shape && isSel && dragTi !== ti && (
+                <View pointerEvents="none" style={{
+                  position: 'absolute', bottom: 5, width: 46, height: 6, borderRadius: 999,
+                  backgroundColor: '#FFB800', borderBottomWidth: 2.5, borderBottomColor: '#C98A1B',
+                }} />
+              )}
               <View pointerEvents="none" style={{ alignItems: 'center', opacity: dragTi === ti ? 0 : 1 }}>
                <RiseIn key={shape ? `${shape.color}-${shape.family ?? ''}` : 'used'} delay={ti * 70} rise={16} style={{ alignItems: 'center' }}>
                 {shape && (
-                  <View pointerEvents="none" style={{ width: cols * (cell + 2) - 2, height: rows * (cell + 2) - 2 }}>
+                  <View pointerEvents="none" style={{ width: cols * (cell + 2) - 2, height: rows * (cellH + 2) - 2 }}>
                     {shape.cells.map(([dr, dc], k) => (
                       <View key={k} pointerEvents="none" style={{
-                        position: 'absolute', left: dc * (cell + 2), top: dr * (cell + 2),
-                        width: cell, height: cell, borderRadius: 6,
-                        backgroundColor: shape.color, borderWidth: 1, borderColor: 'rgba(255,247,224,0.65)', borderBottomWidth: 2.5, borderBottomColor: 'rgba(0,0,0,0.35)',
-                      }} />
+                        position: 'absolute', left: dc * (cell + 2) - 1, top: dr * (cellH + 2) - 1,
+                        width: cell + 2, height: cellH + 2, borderRadius: 9,
+                        shadowColor: '#7A3A00', shadowOpacity: 0.4, shadowRadius: 4, shadowOffset: { width: 0, height: 3 }, elevation: 5,
+                      }}>
+                        <Image source={WOOD_SPRITES[shape.color]} resizeMode="stretch"
+                          style={{ position: 'absolute', left: 0, top: 0, width: cell + 2, height: cellH + 2 }} />
+                      </View>
                     ))}
                   </View>
                 )}
                 {shape == null && <Text style={{ fontFamily: FONT, color: C.muted, fontSize: 12 }}>USED</Text>}
-                {dead && <Text style={{ fontFamily: FONT, color: C.red, fontSize: 11, marginTop: 2 }}>NO FIT</Text>}
+                {dead && <Text style={{ fontFamily: FONT, color: C.red, fontSize: 11, position: 'absolute', bottom: 2, alignSelf: 'center', backgroundColor: 'rgba(255,255,255,0.92)', paddingHorizontal: 7, paddingVertical: 1, borderRadius: 999, overflow: 'hidden' }}>NO FIT</Text>}
                </RiseIn>
               </View>
             </View>
           );
         })}
       </View>
-      <Row>
-        <Btn label="Rotate" small onPress={rotateSelected} disabled={sel == null || over} />
-        <Btn label={`Hint (${hintsLeft})`} small onPress={useHint} disabled={over || hintsLeft === 0} />
-        <Btn label="Undo" small onPress={undoPlace} disabled={!undoSnap} />
-        <Btn label="Place Piece" small gold onPress={place} disabled={!preview || sel == null || over} />
-        <Btn label="New Game" small gold onPress={() => reset()} />
-      </Row>
-      <Row>
-        <Btn label="Easy" small gold={difficulty === 'easy'} onPress={() => { if (difficulty !== 'easy') { setDifficulty('easy'); reset('easy'); } }} />
-        <Btn label="Normal" small gold={difficulty === 'normal'} onPress={() => { if (difficulty !== 'normal') { setDifficulty('normal'); reset('normal'); } }} />
-        <Btn label="Hard" small gold={difficulty === 'hard'} onPress={() => { if (difficulty !== 'hard') { setDifficulty('hard'); reset('hard'); } }} />
-      </Row>
-      <Text style={styles.hint}>Clear {linesGoal} lines to finish the level · Drag to place, or tap a piece then the board · Gold = line clears!</Text>
+      {levelComplete ? (
+        <View style={{ flexDirection: 'row', gap: 10, width: W }}>
+          <RenderPill label="Keep Playing" icon="undo" onPress={() => setLevelComplete(false)} />
+          <RenderPill label="Next" primary icon="play" onPress={nextLevel} />
+        </View>
+      ) : over ? (
+        <View style={{ flexDirection: 'row', gap: 10, width: W }}>
+          <RenderPill label="New Game" icon="undo" onPress={() => reset()} />
+          <RenderPill label="Retry" primary icon="play" onPress={() => reset()} />
+        </View>
+      ) : (
+        <>
+          <View style={{ flexDirection: 'row', gap: 9, width: W }}>
+            <RenderPill label="Hint" primary icon="hint" badge={hintsLeft} onPress={useHint} disabled={hintsLeft === 0} />
+            <RenderPill label="Undo" primary icon="undo" onPress={undoPlace} disabled={!undoSnap} />
+            <RenderPill label="Place" primary icon="play" onPress={place} disabled={!preview || sel == null} />
+          </View>
+        </>
+      )}
       {dragShape && (
         <Animated.View pointerEvents="none" style={{
           position: 'absolute', left: 0, top: 0, width: dragPieceW, height: dragPieceH, zIndex: 50, elevation: 12,
@@ -2627,15 +3047,11 @@ export function WoodBlocksGame() {
           ],
         }}>
           {dragShape.cells.map(([dr, dc], k) => (
-            <View key={k} style={{
-              position: 'absolute', left: dc * pitch, top: dr * pitch,
-              width: cs, height: cs, borderRadius: 10,
-              backgroundColor: dragShape.color, borderWidth: 2, borderColor: 'rgba(255,247,224,0.8)', borderBottomWidth: 4, borderBottomColor: 'rgba(0,0,0,0.4)',
-              ...shadow,
-            }}>
-              <View style={{ position: 'absolute', left: 4, right: 4, top: cs * 0.32, height: 2.5, borderRadius: 2, backgroundColor: 'rgba(0,0,0,0.22)' }} />
-              <View style={{ position: 'absolute', left: 4, right: 4, top: cs * 0.62, height: 2.5, borderRadius: 2, backgroundColor: 'rgba(255,247,224,0.28)' }} />
-            </View>
+            <Image key={k} source={WOOD_SPRITES[dragShape.color]} resizeMode="stretch"
+              style={{
+                position: 'absolute', left: dc * pitch - 1, top: dr * pitchY - 1,
+                width: cs + 2, height: csH + 2,
+              }} />
           ))}
         </Animated.View>
       )}
@@ -2654,6 +3070,18 @@ const CS8 = 8;
 const other = (s: Side): Side => (s === 'red' ? 'teal' : 'red');
 const rowOf = (i: number) => Math.floor(i / CS8);
 const colOf = (i: number) => i % CS8;
+
+/** Proof-only seed: scattered mid-game like the render (teal king top,
+    red king low, a red capture on offer) instead of full start rows.
+    Normal starts and every reset deal cInitial() untouched. */
+function cProof(): (Piece | null)[] {
+  const b: (Piece | null)[] = Array(64).fill(null);
+  const put = (r: number, c: number, side: Side, king = false) => { b[r * 8 + c] = { side, king }; };
+  put(0, 1, 'teal', true); put(0, 5, 'teal'); put(1, 2, 'teal'); put(2, 1, 'teal'); put(3, 4, 'teal');
+  put(4, 3, 'red'); put(4, 7, 'red'); put(5, 0, 'red'); put(5, 6, 'red');
+  put(6, 3, 'red'); put(6, 5, 'red', true); put(7, 2, 'red');
+  return b;
+}
 
 function cInitial(): (Piece | null)[] {
   const b: (Piece | null)[] = Array(64).fill(null);
@@ -2802,31 +3230,59 @@ function CheckerPiece({ p, cs, isSel, canMove, mustCapture }: {
   useEffect(() => {
     Animated.spring(lift, { toValue: isSel ? 1 : 0, useNativeDriver: true, speed: 24, bounciness: 9 }).start();
   }, [isSel, lift]);
+  // Round-3: bigger + solid. Cells are tall (csH ~1.56cs) so a cs-wide
+  // circle read small/glassy in the proof; discs now span the full cell
+  // width and stretch 1.24x tall (perspective oval, render-like), with
+  // opaque saturated fills and only a small gloss spot.
+  const d = cs * 1.04;
+  const dark = p.side === 'red' ? '#B92A1E' : '#076B74';
+  const face = p.side === 'red' ? '#F0442E' : '#0AA79B';
+  const faceLight = p.side === 'red' ? '#FF7A5C' : '#2ED3C6';
   return (
     <Animated.View style={{
-      width: cs * 0.82, height: cs * 0.82, borderRadius: cs * 0.41,
+      width: d, height: d, borderRadius: d / 2,
       alignItems: 'center', justifyContent: 'center',
-      backgroundColor: p.side === 'red' ? '#EF4444' : '#06B6D4',
+      backgroundColor: face,
       borderWidth: isSel ? 4 : canMove && mustCapture ? 3.5 : 2.5,
-      borderColor: isSel ? C.gold2 : canMove && mustCapture ? C.gold : 'rgba(255,247,224,0.9)',
-      borderBottomWidth: isSel ? 5 : 4, borderBottomColor: p.side === 'red' ? 'rgba(110,10,10,0.65)' : 'rgba(4,60,80,0.65)',
+      borderColor: isSel ? '#FFB800' : canMove && mustCapture ? C.gold : dark,
+      borderBottomWidth: isSel ? 7 : 6, borderBottomColor: dark,
       overflow: 'hidden', ...shadow,
       transform: [
-        { translateY: lift.interpolate({ inputRange: [0, 1], outputRange: [0, -cs * 0.09] }) },
-        { scale: lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.13] }) },
+        { translateY: lift.interpolate({ inputRange: [0, 1], outputRange: [0, -cs * 0.1] }) },
+        { scaleY: lift.interpolate({ inputRange: [0, 1], outputRange: [1.24, 1.38] }) },
+        { scaleX: lift.interpolate({ inputRange: [0, 1], outputRange: [1, 1.1] }) },
       ],
     }}>
-      <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.45)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.22)']}
+      <LinearGradient pointerEvents="none" colors={[faceLight, face, dark]}
         locations={[0, 0.45, 1]} start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
-        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: cs * 0.41 }} />
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: d / 2 }} />
+      {/* Raised inner disc with its own rim (render's concentric checker) */}
       <View style={{
-        width: cs * 0.56, height: cs * 0.56, borderRadius: cs * 0.28,
-        alignItems: 'center', justifyContent: 'center',
-        borderWidth: 2, borderColor: 'rgba(0,0,0,0.3)',
-        backgroundColor: 'rgba(255,255,255,0.22)',
+        width: d * 0.7, height: d * 0.7, borderRadius: d * 0.35,
+        alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+        borderWidth: 2.5, borderColor: dark,
+        borderBottomWidth: 4.5, borderBottomColor: dark,
+        backgroundColor: face,
       }}>
-        {p.king && <Icon name="crown" size={Math.round(cs * 0.48)} color={C.gold2} />}
+        <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.28)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.22)']}
+          locations={[0, 0.5, 1]} start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
+          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: d * 0.35 }} />
+        <View style={{
+          width: d * 0.46, height: d * 0.46, borderRadius: d * 0.23,
+          alignItems: 'center', justifyContent: 'center',
+          borderWidth: 1.5, borderColor: p.king ? '#FFE9A8' : 'rgba(255,255,255,0.45)',
+          backgroundColor: p.king ? 'rgba(255,201,60,0.35)' : faceLight,
+        }}>
+          {p.king && (
+            <View style={{ shadowColor: '#B97F06', shadowOpacity: 0.55, shadowRadius: 3, shadowOffset: { width: 0, height: 1.5 }, elevation: 3, transform: [{ scaleY: 0.82 }] }}>
+              <Icon name="crown" size={Math.round(cs * 0.58)} color="#FFC93C" />
+            </View>
+          )}
+        </View>
       </View>
+      {/* Domed gloss: broad top sheen, hot specular spot, bottom rim light */}
+      <View pointerEvents="none" style={{ position: 'absolute', left: d * 0.16, top: d * 0.07, width: d * 0.34, height: d * 0.15, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-18deg' }] }} />
+      <View pointerEvents="none" style={{ position: 'absolute', left: d * 0.24, top: d * 0.1, width: d * 0.14, height: d * 0.07, borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.9)', transform: [{ rotate: '-18deg' }] }} />
     </Animated.View>
   );
 }
@@ -2834,12 +3290,13 @@ function CheckerPiece({ p, cs, isSel, canMove, mustCapture }: {
 /** Breathing destination marker (bigger/gold for a capture landing). */
 function DestDot({ cs, capture }: { cs: number; capture: boolean }) {
   const pulse = usePulse(true, capture ? 1.28 : 1.18, capture ? 460 : 620);
-  const d = capture ? cs * 0.5 : cs * 0.36;
+  const d = capture ? cs * 0.72 : cs * 0.52;
   return (
     <Animated.View style={{
       width: d, height: d, borderRadius: cs * 0.25,
-      backgroundColor: capture ? C.gold : '#2DD4BF',
-      borderWidth: 2.5, borderColor: C.cream, borderBottomWidth: 4, borderBottomColor: 'rgba(6,60,50,0.5)',
+      backgroundColor: capture ? 'rgba(255,201,60,0.3)' : 'rgba(18,181,165,0.22)',
+      borderWidth: capture ? 4 : 3.5, borderColor: capture ? '#FFB800' : '#0FA3A3',
+      borderBottomWidth: 5, borderBottomColor: capture ? '#C98A1B' : '#0B7C86',
       ...shadow, transform: [{ scale: pulse }],
     }} />
   );
@@ -2848,11 +3305,16 @@ function DestDot({ cs, capture }: { cs: number; capture: boolean }) {
 export function CheckersGame() {
   const prog = useLevel('checkers');
   const { noteSolve, splash } = useMotivation();
-  const { W, board: boardH } = useFit(478, 230);
+  // Hero board (taller than square, like the render); chrome = shell
+  // (~248) + XP + one quiet mode/message row under the board + controls.
+  // No stat/instruction rows above the board (render fidelity).
+  const { W: fitW, board: boardH } = useFit(212, 240); // taller hero board (render)
+  const W = Math.min(560, fitW + 10);
+  const proof = isProofSeed();
   const [twoPlayer, setTwoPlayer] = useState(false);
   const [autoFlip, setAutoFlip] = useState(true);
   const [flipped, setFlipped] = useState(false);
-  const [board, setBoard] = useState<(Piece | null)[]>(cInitial);
+  const [board, setBoard] = useState<(Piece | null)[]>(() => (proof ? cProof() : cInitial()));
   const [turn, setTurn] = useState<Side>('red');
   const [sel, setSel] = useState<number | null>(null);
   const [locked, setLocked] = useState(false); // mid multi-jump
@@ -2860,7 +3322,7 @@ export function CheckersGame() {
   const [quietKings, setQuietKings] = useState(0); // half-moves with no capture and no man moving
   const [hintMove, setHintMove] = useState<CMove | null>(null);
   const [hints, setHints] = useState<Record<Side, number>>({ red: 3, teal: 3 });
-  const [msg, setMsg] = useState('You are red. Tap a piece to move.');
+  const [msg, setMsg] = useState(proof ? 'Your move — a capture is on offer.' : 'You are red. Tap a piece to move.');
   const [lastMove, setLastMove] = useState<{ from: number; to: number } | null>(null);
   const [difficulty, setDifficulty] = useState<Difficulty>('hard');
   // Snapshot taken before the current move started, for one-step Undo
@@ -2870,7 +3332,7 @@ export function CheckersGame() {
   const aiRun = useRef(0);
   // XP guards: captures already paid for (undo + re-capture earns nothing)
   // and one win bonus per game.
-  const awardedCaptures = useRef(0);
+  const awardedCaptures = useRef(proof ? 7 : 0); // proof: 7 teal already taken, never re-paid
   const winAwarded = useRef(false);
   const [runTier, setRunTier] = useState(prog.tier);
   const advancing = useRef(false);
@@ -2970,7 +3432,7 @@ export function CheckersGame() {
   useEffect(() => {
     if (!winner || twoPlayer || winAwarded.current) return;
     winAwarded.current = true;
-    if (winner === 'red') { prog.award(30 + runTier * 3); playGameSound('checkers', 'win'); }
+    if (winner === 'red') { if (!proof) prog.award(30 + runTier * 3); playGameSound('checkers', 'win'); }
     else if (winner === 'teal') playGameSound('checkers', 'error');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [winner, twoPlayer]);
@@ -3027,7 +3489,7 @@ export function CheckersGame() {
           buzz('success'); playGameSound('checkers', 'eat'); noteSolve();
           if (!twoPlayer) {
             const taken = 12 - next.filter((q) => q?.side === 'teal').length;
-            if (taken > awardedCaptures.current) { prog.award((taken - awardedCaptures.current) * 4); awardedCaptures.current = taken; }
+            if (taken > awardedCaptures.current) { if (!proof) prog.award((taken - awardedCaptures.current) * 4); awardedCaptures.current = taken; }
           }
           setMsg(twoPlayer ? `${name(mover)} — jump again!` : 'Jump again!');
           return;
@@ -3040,7 +3502,7 @@ export function CheckersGame() {
         noteSolve();
         if (!twoPlayer) {
           const taken = 12 - next.filter((q) => q?.side === 'teal').length;
-          if (taken > awardedCaptures.current) { prog.award((taken - awardedCaptures.current) * 4); awardedCaptures.current = taken; }
+          if (taken > awardedCaptures.current) { if (!proof) prog.award((taken - awardedCaptures.current) * 4); awardedCaptures.current = taken; }
         }
       }
       const progress = dest.capture !== undefined || !wasKing;
@@ -3118,49 +3580,21 @@ export function CheckersGame() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [turn, winner, twoPlayer]);
 
-  const cs = Math.max(26, Math.floor(Math.min(W - 8, boardH) / 8));
+  const cs = Math.max(26, Math.floor((W - 12) / 8));
+  const csH = Math.max(28, Math.min(Math.round(cs * 1.56), Math.floor(boardH / 8)));
   const order = displayFlip ? Array.from({ length: 64 }, (_, k) => 63 - k) : Array.from({ length: 64 }, (_, k) => k);
   const disp = (i: number) => displayFlip
     ? { r: 7 - rowOf(i), c: 7 - colOf(i) }
     : { r: rowOf(i), c: colOf(i) };
   return (
     <View style={[styles.wrap, { width: W }]}>
-      <View style={{ width: W }}><LevelBar gameId="checkers" /></View>
-      <ModeToggle twoPlayer={twoPlayer} gameId="checkers" onChange={(tp) => reset(tp)} />
-      <Row>
-        <Pill label={twoPlayer ? 'P1 TOOK' : 'YOU TOOK'} value={12 - tealCount} />
-        <Pill label={twoPlayer ? 'P2 TOOK' : 'AI TOOK'} value={12 - redCount} />
-        <Pill label="TURN" value={winner ? '—' : twoPlayer ? (turn === 'red' ? 'P1 Red' : 'P2 Teal') : turn === 'red' ? 'You' : 'Teal'} />
-      </Row>
-      {winner === 'red' ? <Banner text={twoPlayer ? 'Player 1 (Red) wins!' : 'You win the board!'} tone="teal" />
-        : winner === 'teal' ? <Banner text={twoPlayer ? 'Player 2 (Teal) wins!' : 'Teal wins this time'} tone="red" />
-        : winner === 'draw' ? <Banner text="Draw" tone="gold" />
-        : (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: turn === 'red' ? 'rgba(239,68,68,0.28)' : 'rgba(6,182,212,0.28)', borderWidth: 1.5, borderColor: turn === 'red' ? '#EF4444' : '#06B6D4', borderTopColor: 'rgba(255,255,255,0.55)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.4)', borderRadius: 999, paddingVertical: 6, paddingHorizontal: 15, ...shadow }}>
-            <View style={{ width: 16, height: 16, borderRadius: 8, backgroundColor: turn === 'red' ? '#EF4444' : '#06B6D4', borderWidth: 2, borderColor: C.cream }} />
-            <Text style={{ fontFamily: FONT, fontSize: 15, color: C.cream }}>
-              {mustCapture && humanTurn && !locked ? `${name(turn)} — capture available, you must jump!` : msg}
-            </Text>
-          </View>
-        )}
-      {winner && (twoPlayer || winner === 'red') ? (
-        <Row>
-          <Btn label="Next Level" small gold onPress={nextLevel} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : winner ? (
-        <Row>
-          <Btn label="Retry" small gold onPress={() => reset()} />
-          <Btn label="New Game" small onPress={() => reset()} />
-        </Row>
-      ) : null}
-      <Animated.View style={[styles.board, { padding: 4, borderColor: turn === 'red' ? 'rgba(239,68,68,0.65)' : 'rgba(6,182,212,0.65)', borderWidth: 3,
+      <Animated.View style={[styles.board, { padding: 6, backgroundColor: '#F9D976', borderColor: '#E9B949', borderTopColor: '#FFF3C4', borderBottomColor: '#B97F06', borderWidth: 4,
         transform: [{ perspective: 1100 }, { rotateY: flipAnim.interpolate({ inputRange: [0, 1], outputRange: ['-86deg', '0deg'] }) }] }]}>
         {/* Self-clipping texture; no parent overflow: hidden — it would
             clip the board shadow and the capture hop / kinging lift that
             rises above the top row. */}
         <BoardTexture radius={23} />
-        <View style={{ position: 'relative', flexDirection: 'row', flexWrap: 'wrap', width: cs * 8, height: cs * 8 }}>
+        <View style={{ position: 'relative', flexDirection: 'row', flexWrap: 'wrap', width: cs * 8, height: csH * 8, borderRadius: 14, overflow: 'hidden' }}>
           {order.map((i) => {
             const p = board[i];
             const dark = (rowOf(i) + colOf(i)) % 2 === 1;
@@ -3176,10 +3610,10 @@ export function CheckersGame() {
                 accessibilityRole="button"
                 accessibilityLabel={`${'abcdefgh'[colOf(i)]}${8 - rowOf(i)}${p ? ` ${p.side}${p.king ? ' king' : ''}` : ''}${isDest ? ' move here' : ''}`}>
                 <View style={{
-                  width: cs, height: cs, alignItems: 'center', justifyContent: 'center',
-                  backgroundColor: isHintDest ? 'rgba(168,85,247,0.65)' : isDest ? 'rgba(45,212,191,0.55)' : inLast ? (dark ? '#0D9488' : '#FDE68A') : dark ? '#0F766E' : '#FEF3C7',
+                  width: cs, height: csH, alignItems: 'center', justifyContent: 'center',
+                  backgroundColor: isHintDest ? '#D9C2F5' : isDest ? '#A8EBC5' : inLast ? (dark ? '#DE925F' : '#FFE9A8') : dark ? '#E39A6B' : '#FFF1DC',
                   borderWidth: isHintDest || isHintFrom ? 3 : inLast ? 2 : 0,
-                  borderColor: isHintDest || isHintFrom ? C.pink : 'rgba(245,197,66,0.8)',
+                  borderColor: isHintDest || isHintFrom ? '#9B6BFF' : '#FFB800',
                 }}>
                   {isDest && !p && <DestDot cs={cs} capture={isCaptureDest} />}
                   {p && !(animMove && animMove.to === i) && (
@@ -3196,7 +3630,7 @@ export function CheckersGame() {
               <>
                 {cap && animMove.captured && (
                   <Animated.View pointerEvents="none" style={{
-                    position: 'absolute', left: cap.c * cs, top: cap.r * cs, width: cs, height: cs,
+                    position: 'absolute', left: cap.c * cs, top: cap.r * csH, width: cs, height: csH,
                     alignItems: 'center', justifyContent: 'center', zIndex: 4,
                     opacity: slide.interpolate({ inputRange: [0, 0.45, 0.8, 1], outputRange: [1, 1, 0.25, 0] }),
                     transform: [{ scale: slide.interpolate({ inputRange: [0, 0.45, 1], outputRange: [1, 1.06, 0.15] }) }],
@@ -3205,14 +3639,14 @@ export function CheckersGame() {
                   </Animated.View>
                 )}
                 <Animated.View pointerEvents="none" style={{
-                  position: 'absolute', left: 0, top: 0, width: cs, height: cs,
+                  position: 'absolute', left: 0, top: 0, width: cs, height: csH,
                   alignItems: 'center', justifyContent: 'center', zIndex: 6,
                   transform: [
                     { translateX: slide.interpolate({ inputRange: [0, 1], outputRange: [f.c * cs, t.c * cs] }) },
                     { translateY: Animated.add(
-                      slide.interpolate({ inputRange: [0, 1], outputRange: [f.r * cs, t.r * cs] }),
+                      slide.interpolate({ inputRange: [0, 1], outputRange: [f.r * csH, t.r * csH] }),
                       // Capture = hop arc over the taken piece; plain move = slight lift.
-                      slide.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, animMove.capture !== undefined ? -cs * 0.34 : -cs * 0.07, 0] }),
+                      slide.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, animMove.capture !== undefined ? -csH * 0.34 : -csH * 0.07, 0] }),
                     ) },
                     { scale: slide.interpolate({ inputRange: [0, 0.5, 0.88, 1], outputRange: [1, animMove.capture !== undefined ? 1.16 : 1.06, 1.03, 1] }) },
                   ],
@@ -3223,20 +3657,43 @@ export function CheckersGame() {
             );
           })()}
         </View>
+        {winner ? (
+          <View pointerEvents="none" style={{ position: 'absolute', left: 14, right: 14, top: '40%', zIndex: 20, alignItems: 'center' }}>
+            <Banner text={winner === 'red' ? (twoPlayer ? 'Player 1 (Red) wins!' : 'You win the board!') : winner === 'teal' ? (twoPlayer ? 'Player 2 (Teal) wins!' : 'Teal wins this time') : 'Draw'} tone={winner === 'red' ? 'teal' : winner === 'teal' ? 'red' : 'gold'} />
+          </View>
+        ) : null}
       </Animated.View>
-      <Row>
-        {!twoPlayer && <Btn label="Easy" small gold={difficulty === 'easy'} onPress={() => { setDifficulty('easy'); if (turn === 'red' && !winner) setMsg('Easy mode — Teal plays loosely.'); }} />}
-        {!twoPlayer && <Btn label="Medium" small gold={difficulty === 'medium'} onPress={() => { setDifficulty('medium'); if (turn === 'red' && !winner) setMsg('Medium mode — Teal looks a few moves ahead.'); }} />}
-        {!twoPlayer && <Btn label="Hard" small gold={difficulty === 'hard'} onPress={() => { setDifficulty('hard'); if (turn === 'red' && !winner) setMsg('Hard mode — Teal thinks deeper.'); }} />}
-        {twoPlayer && <Btn label={autoFlip ? 'Auto-flip: On' : 'Auto-flip: Off'} small gold={autoFlip} onPress={() => setAutoFlip(!autoFlip)} />}
-        <Btn label="Flip Board" small onPress={() => { if (twoPlayer) setAutoFlip(false); setFlipped(!isFlipped); playGameSound('checkers', 'flip'); }} />
-        <Btn label={twoPlayer ? `Hint (${hints[turn]})` : 'Hint'} small onPress={useHint} disabled={!!winner || !humanTurn || locked || (twoPlayer && hints[turn] === 0)} />
-        <Btn label="Undo" small onPress={undoMove} disabled={!undoSnap} />
-        <Btn label="New Game" small gold onPress={() => reset()} />
-      </Row>
-      <Text style={styles.hint}>{twoPlayer
-        ? 'Pass-and-play on one phone: captures are mandatory and chain into multi-jumps. Auto-flip puts the player to move at the bottom. Reach the far row to be kinged.'
-        : 'Captures are mandatory and chain into multi-jumps. Reach the far row to be kinged.'}</Text>
+      {/* One quiet row under the board: mode toggle + turn/message as plain
+          text (captures taken folded into the text, no stat pills). */}
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: W, paddingHorizontal: 2 }}>
+        <ModeToggle twoPlayer={twoPlayer} gameId="checkers" onChange={(tp) => reset(tp)} />
+        <View style={{ width: 13, height: 13, borderRadius: 7, backgroundColor: turn === 'red' ? '#FF5A4E' : '#12B5A5', borderWidth: 2, borderColor: '#FFFFFF', borderBottomWidth: 3, borderBottomColor: turn === 'red' ? '#C93A2E' : '#0B7C86' }} />
+        <Text numberOfLines={1} style={{ flex: 1, fontFamily: FONT, fontSize: 12.5, color: C.muted }}>
+          {winner ? 'Done' : mustCapture && humanTurn && !locked ? `${name(turn)} — capture available, you must jump!` : msg}
+          {`  ·  ${12 - tealCount}–${12 - redCount}`}
+        </Text>
+      </View>
+      {winner ? (
+        <View style={{ flexDirection: 'row', gap: 7, width: W }}>
+          {(twoPlayer || winner === 'red')
+            ? <TinyChip label="Next Level" gold flex onPress={nextLevel} />
+            : <TinyChip label="Retry" gold flex onPress={() => reset()} />}
+          <TinyChip label="New Game" flex onPress={() => reset()} />
+        </View>
+      ) : (
+        <View style={{ flexDirection: 'row', gap: 6, width: W, justifyContent: 'center' }}>
+          {!twoPlayer && <TinyChip label={difficulty[0].toUpperCase() + difficulty.slice(1)} onPress={() => {
+            const next = difficulty === 'easy' ? 'medium' : difficulty === 'medium' ? 'hard' : 'easy';
+            setDifficulty(next);
+            if (turn === 'red' && !winner) setMsg(next === 'easy' ? 'Easy mode — Teal plays loosely.' : next === 'medium' ? 'Medium mode — Teal looks a few moves ahead.' : 'Hard mode — Teal thinks deeper.');
+          }} />}
+          {twoPlayer && <TinyChip label={autoFlip ? 'Auto-flip On' : 'Auto-flip Off'} selected={autoFlip} onPress={() => setAutoFlip(!autoFlip)} />}
+          <TinyChip small label="Flip" onPress={() => { if (twoPlayer) setAutoFlip(false); setFlipped(!isFlipped); playGameSound('checkers', 'flip'); }} />
+          <TinyChip label={twoPlayer ? `Hint (${hints[turn]})` : 'Hint'} onPress={useHint} disabled={!humanTurn || locked || (twoPlayer && hints[turn] === 0)} />
+          <TinyChip small label="Undo" onPress={undoMove} disabled={!undoSnap} />
+          <TinyChip small label="New" gold onPress={() => reset()} />
+        </View>
+      )}
       {splash}
     </View>
   );
