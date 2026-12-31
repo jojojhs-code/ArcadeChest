@@ -59,16 +59,14 @@ function ChestMark({ size = 64 }: { size?: number }) {
   );
 }
 
-export type CardRect = { x: number; y: number; w: number; h: number };
 // Card entrance stagger plays once per app session. Without this every
 // return from a game and every category filter remounted the cards at
 // opacity 0 and replayed the stagger — a visible hub flash/jump.
 let hubEntranceDone = false;
-const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g: GameDef; onPress: (g: GameDef, rect?: CardRect) => void; index: number; level?: number }) {
+const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g: GameDef; onPress: (g: GameDef) => void; index: number; level?: number }) {
   const animateIn = useRef(!hubEntranceDone).current;
   const a = useRef(new Animated.Value(animateIn ? 0 : 1)).current;
   const s = useRef(new Animated.Value(1)).current;
-  const cardRef = useRef<View>(null);
   useEffect(() => {
     hubEntranceDone = true;
     if (!animateIn) return;
@@ -77,27 +75,11 @@ const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g:
     return () => anim.stop();
   }, []);
   const { width } = useWindowDimensions(); const cardW = (Math.min(width,480) - 44) / 2;
-  const handlePress = () => {
-    buzz();
-    const el: any = cardRef.current;
-    if (!el?.measureInWindow) { onPress(g); return; }
-    // Measure the untransformed outer view (below), so the rect is the true
-    // layout rect — not shrunk/offset by the press-scale + entrance
-    // transforms on the inner card, which made the zoom clone start inset.
-    let fired = false;
-    const fallback = setTimeout(() => { if (!fired) { fired = true; onPress(g); } }, 150);
-    el.measureInWindow((x: number, y: number, w: number, h: number) => {
-      if (fired) return;
-      fired = true; clearTimeout(fallback);
-      if ([x, y, w, h].every(Number.isFinite) && w > 10 && h > 10) onPress(g, { x, y, w, h });
-      else onPress(g);
-    });
-  };
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={`Play ${g.name}`} onPress={handlePress}
+    <Pressable accessibilityRole="button" accessibilityLabel={`Play ${g.name}`} onPress={() => { buzz(); onPress(g); }}
       onPressIn={() => Animated.spring(s, { toValue: 0.96, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
       onPressOut={() => Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 28, bounciness: 10 }).start()}>
-      <View ref={cardRef} style={{ width: cardW }}>
+      <View style={{ width: cardW }}>
       <Animated.View style={[styles.card, { width: cardW, opacity: a, transform: [{ scale: s }, { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [18, 0] }) }] }]}>
         <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
         <LinearGradient colors={[g.color, '#0E7C86']} style={[styles.cardArt, g.art && {height:118}]}>
@@ -161,26 +143,34 @@ export default function App() {
   const open = GAMES.find((g) => g.id === openId);
   const today = GAMES[new Date().getDate() % GAMES.length];
 
-  const [zoom,setZoom]=useState<{g:GameDef;rect:CardRect;level?:number}|null>(null);
-  const zoomA=useRef(new Animated.Value(0)).current; // 0 card rect -> 1 covering screen
-  const zoomO=useRef(new Animated.Value(1)).current; // clone+backdrop fade-out over mounted game
+  // Game-open transition: a launch splash (game art + name) fades/scales in
+  // over the hub, the game mounts underneath it, then the splash fades out.
+  // This replaces the old card-zoom clone, which Jad reported wrong on his
+  // phone in builds 6-9: the clone's art flashed blank (fresh Image decode),
+  // then the whole card magnified ~4.4x into a giant cropped splash before
+  // crossfading to a game screen that looks nothing like the card. The
+  // splash has no measured rect and nothing to misalign — same for top and
+  // scrolled-down cards.
+  const [launch,setLaunch]=useState<{g:GameDef;level?:number}|null>(null);
+  const launchO=useRef(new Animated.Value(0)).current; // splash opacity
+  const launchS=useRef(new Animated.Value(0.94)).current; // splash content scale
   // One navigation at a time: blocks double-taps (double interstitial/meta),
-  // tapping another card mid-zoom, and Back during zoom-in (whose late
+  // tapping another card mid-transition, and Back during entry (whose late
   // completion used to reopen the game after returning to the hub).
   const navBusy=useRef(false);
   // Back tapped mid-transition is queued, never silently swallowed (the
-  // zoom overlay also stops blocking touches once the game is mounted, so
+  // splash overlay also stops blocking touches once the game is mounted, so
   // that tap reaches the button and lands here). Duplicate Back while
   // already heading to the hub is dropped, not queued into a hub re-fade.
   // The watchdog force-clears the lock if an animation/rAF callback is lost
-  // (backgrounding mid-zoom could otherwise kill navigation for good), and
+  // (backgrounding mid-transition could otherwise kill navigation), and
   // the generation token stops a late animation callback from reopening a
   // game after the watchdog/queued Back already returned to the hub.
   const pendingBack=useRef(false);
   const navTarget=useRef<string|null|undefined>(undefined); // undefined idle, null -> hub, id -> game
   const navGen=useRef(0);
   const navWatchdog=useRef<ReturnType<typeof setTimeout>|null>(null);
-  const goRef=useRef<(id: string | null, rect?: CardRect) => void>(()=>{});
+  const goRef=useRef<(id: string | null) => void>(()=>{});
   const openIdRef=useRef<string|null>(null); openIdRef.current=openId;
   const modalRef=useRef(false); modalRef.current=!!modal||paywall;
   const clearNav=(gen?:number)=>{ if(gen!==undefined&&gen!==navGen.current) return;
@@ -192,13 +182,13 @@ export default function App() {
       if(openIdRef.current) setTimeout(()=>goRef.current(null),0); } };
   // Hub scroll position survives opening a game (hub unmounts while playing).
   const hubScrollRef=useRef<ScrollView>(null); const hubScrollY=useRef(0); const hubRestore=useRef(false);
-  useEffect(()=>()=>{ zoomA.stopAnimation(); zoomO.stopAnimation(); fade.stopAnimation(); if(navWatchdog.current) clearTimeout(navWatchdog.current); },[]);
-  const go = (id: string | null, rect?: CardRect) => {
+  useEffect(()=>()=>{ launchO.stopAnimation(); launchS.stopAnimation(); fade.stopAnimation(); if(navWatchdog.current) clearTimeout(navWatchdog.current); },[]);
+  const go = (id: string | null) => {
     if(navBusy.current){ if(!id&&navTarget.current) pendingBack.current=true; return; }
     navBusy.current=true; navTarget.current=id; const gen=++navGen.current; setShowHow(false);
     if(navWatchdog.current) clearTimeout(navWatchdog.current);
     navWatchdog.current=setTimeout(()=>{ navWatchdog.current=null;
-      if(navBusy.current&&gen===navGen.current){ navGen.current++; setZoom(null); fade.setValue(1); clearNav(); } },1600);
+      if(navBusy.current&&gen===navGen.current){ navGen.current++; setLaunch(null); fade.setValue(1); clearNav(); } },1600);
     // Exactly one interstitial placement per transition, never both:
     // leaving to hub = betweenGames; entering a different game than the
     // last one played = swapGame; first entry / re-entering same = enterGame.
@@ -209,38 +199,48 @@ export default function App() {
       const n={...meta,lastPlayed:id,plays:(meta.plays||0)+1};setMeta(n);saveJSON('meta',n);
     }
     const target=id?GAMES.find(g=>g.id===id):null;
-    const rectOk=!!rect&&[rect.x,rect.y,rect.w,rect.h].every(Number.isFinite)&&rect.w>10&&rect.h>10
-      &&rect.x>-rect.w&&rect.y>-rect.h&&rect.x<winW&&rect.y<winH;
-    if(target&&rect&&rectOk){
-      // Card zoom transition, transform-only on the native driver: a clone
-      // of the whole card (art + name + tag, exactly as tapped) is laid out
-      // once at the measured rect and scaled uniformly about its centre
-      // while translating to screen centre until it covers the screen.
-      // Uniform scale = art never stretches/re-crops mid-flight; no
-      // left/top/width/height interpolation = no JS-thread layout per frame.
+    if(target){
+      // Launch splash: fades/scales in over the hub (150ms), game mounts
+      // underneath the now-opaque splash, splash holds briefly so it reads
+      // as intentional, then fades out over the mounted game (220ms).
+      // Total ~600ms, same as the old zoom, but nothing is measured,
+      // cloned or magnified, so it cannot land in the wrong place.
       hubRestore.current=true;
       fade.stopAnimation(); fade.setValue(1);
-      setZoom({g:target,rect,level:levels[target.id]}); zoomA.setValue(0); zoomO.setValue(1);
-      Animated.timing(zoomA,{toValue:1,duration:330,easing:Easing.bezier(0.22,1,0.36,1),useNativeDriver:true}).start(({finished})=>{
+      const t0=Date.now();
+      setLaunch({g:target,level:levels[target.id]});
+      launchO.stopAnimation(); launchS.stopAnimation();
+      launchO.setValue(0); launchS.setValue(0.94);
+      Animated.parallel([
+        Animated.timing(launchO,{toValue:1,duration:150,easing:Easing.out(Easing.quad),useNativeDriver:true}),
+        Animated.timing(launchS,{toValue:1,duration:300,easing:Easing.bezier(0.22,1,0.36,1),useNativeDriver:true}),
+      ]).start(({finished})=>{
         if(gen!==navGen.current) return;
-        if(!finished){ setZoom(null); clearNav(gen); return; }
-        // Swap hub -> game underneath the now screen-covering opaque clone.
-        // fade stays 1: the clone fade below is the reveal, so there is no
-        // fade-from-transparent flash of backdrop between hub and game.
+        if(!finished){ setLaunch(null); clearNav(gen); return; }
+        // Swap hub -> game underneath the opaque splash. fade stays 1:
+        // the splash fade below is the reveal, so there is no flash of
+        // backdrop between hub and game.
         setOpenId(id);
-        // Wait two frames so the game has mounted/laid out under the clone
-        // before revealing it; mount cost is hidden, not shown as a flash.
+        // Wait two frames so the game has mounted/laid out under the
+        // splash before revealing it, and hold the splash at least
+        // ~380ms from tap so it reads as a launch screen, not a flicker.
         requestAnimationFrame(()=>requestAnimationFrame(()=>{
           if(gen!==navGen.current) return;
-          Animated.timing(zoomO,{toValue:0,duration:240,easing:Easing.out(Easing.quad),useNativeDriver:true}).start(()=>{
+          const hold=Math.max(0,380-(Date.now()-t0));
+          setTimeout(()=>{
             if(gen!==navGen.current) return;
-            setZoom(null); clearNav(gen);
-          });
+            Animated.parallel([
+              Animated.timing(launchO,{toValue:0,duration:220,easing:Easing.out(Easing.quad),useNativeDriver:true}),
+              Animated.timing(launchS,{toValue:1.04,duration:220,easing:Easing.out(Easing.quad),useNativeDriver:true}),
+            ]).start(()=>{
+              if(gen!==navGen.current) return;
+              setLaunch(null); clearNav(gen);
+            });
+          },hold);
         }));
       });
       return;
     }
-    if(id) hubRestore.current=true;
     Animated.timing(fade, { toValue: 0, duration: 110, easing:Easing.out(Easing.quad), useNativeDriver: true }).start(({finished}) => {
       if(gen!==navGen.current) return;
       if(!finished){ fade.setValue(1); clearNav(gen); return; }
@@ -251,7 +251,7 @@ export default function App() {
   // Stable card press handler so memoized GameCards don't re-render on
   // every App render (juice progress, meta, levels…).
   goRef.current=go;
-  const openFromCard=useCallback((g:GameDef,rect?:CardRect)=>goRef.current(g.id,rect),[]);
+  const openFromCard=useCallback((g:GameDef)=>goRef.current(g.id),[]);
   useEffect(()=>{ if(Platform.OS!=='android') return;
     const sub=BackHandler.addEventListener('hardwareBackPress',()=>{
       if(modalRef.current) return false; // paywall/modal closes itself
@@ -346,7 +346,7 @@ export default function App() {
             <View style={styles.stats}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="star" size={17} /><Text style={styles.stat}>{totalLevels} levels</Text></View><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="flame" size={17} /><Text style={styles.stat}>{meta.streak} day streak</Text></View><Pressable accessibilityRole="button" accessibilityLabel={sound?'Mute sound':'Unmute sound'} hitSlop={10} onPress={()=>{const v=!sound;setSound(v);setSoundOn(v);saveJSON('sound',v);}}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name={sound?'sound':'mute'} size={17} /><Text style={styles.stat}>{sound?'Sound on':'Muted'}</Text></View></Pressable></View>
             {/* Always rendered (invisible until known): meta loading, or the
                 first-ever play being recorded in go(), used to insert this
-                line and shift the grid — including under a zooming clone. */}
+                line and shift the grid under the launch splash. */}
             <Text numberOfLines={1} style={[styles.last,{opacity:meta.lastPlayed?1:0}]}>Continue: {meta.lastPlayed?GAMES.find(g=>g.id===meta.lastPlayed)?.name:'—'} · {meta.plays||0} plays</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
               {CATS.map((c) => (
@@ -372,35 +372,22 @@ export default function App() {
     </LinearGradient>
       <FxOverlay />
       <JuiceOverlay mascotIdle={!open} />
-      {zoom&&(()=>{ const {g,rect,level}=zoom;
-        // Uniform scale that covers the screen from the card rect (+3%
-        // margin so scaled corner radius never exposes a screen corner).
-        const cover=Math.max(winW/rect.w,winH/rect.h)*1.03;
-        const dx=winW/2-(rect.x+rect.w/2), dy=winH/2-(rect.y+rect.h/2);
-        const chromeO=zoomA.interpolate({inputRange:[0,0.4],outputRange:[1,0],extrapolate:'clamp'});
+      {launch&&(()=>{ const {g,level}=launch;
+        const artW=Math.min(300,winW*0.74);
         return (
-        <Animated.View pointerEvents={openId?'none':'auto'} style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:zoomO}]}>
-          <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill,{backgroundColor:'#04222B',opacity:zoomA.interpolate({inputRange:[0,1],outputRange:[0,0.62]})}]} />
-          <Animated.View pointerEvents="none" style={{position:'absolute',left:rect.x,top:rect.y,width:rect.w,height:rect.h,transform:[
-            {translateX:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dx]})},
-            {translateY:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dy]})},
-            {scale:zoomA.interpolate({inputRange:[0,1],outputRange:[0.96,cover]})}]}}>
-            <View style={[styles.card,{width:rect.w,height:rect.h}]}>
-              <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{x:0.15,y:0}} end={{x:0.85,y:1}} style={styles.fill} />
-              <LinearGradient colors={[g.color,'#0E7C86']} style={[styles.cardArt,g.art&&{height:118}]}>
-                {g.art?<Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} />:null}
-                {g.art?<LinearGradient colors={['transparent','rgba(4,32,40,0.55)']} style={styles.cardShade} />:null}
-                <View pointerEvents="none" style={gloss} />
-                <Animated.View pointerEvents="none" style={[styles.fill,{opacity:chromeO}]}>
-                  <View style={styles.playTag}><Text style={styles.playTagText}>PLAY</Text></View>
-                  {level&&level>1?<View style={styles.levelTag}><Text style={styles.playTagText}>LEVEL {level}</Text></View>:null}
-                </Animated.View>
-              </LinearGradient>
-              <Animated.View pointerEvents="none" style={{opacity:chromeO}}>
-                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82} style={styles.cardName}>{g.name}</Text>
-                <Text numberOfLines={2} style={styles.cardTag}>{g.tag}</Text>
-              </Animated.View>
+        <Animated.View pointerEvents={openId?'none':'auto'} style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:launchO}]}>
+          <LinearGradient pointerEvents="none" colors={GRAD.deep} start={{x:0.15,y:0}} end={{x:0.85,y:1}} style={styles.fill} />
+          <View pointerEvents="none" style={{position:'absolute',width:420,height:420,borderRadius:210,alignSelf:'center',top:winH*0.16,backgroundColor:g.color,opacity:0.16}} />
+          <Animated.View pointerEvents="none" style={{flex:1,alignItems:'center',justifyContent:'center',paddingHorizontal:32,transform:[{scale:launchS}]}}>
+            <View style={{width:artW,height:artW*0.68,borderRadius:28,overflow:'hidden',borderWidth:2,borderColor:'rgba(255,233,168,0.9)',borderBottomWidth:5,borderBottomColor:'rgba(3,38,46,0.65)',backgroundColor:g.color,...shadow}}>
+              {g.art?<Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} />:null}
+              <LinearGradient pointerEvents="none" colors={['transparent','rgba(4,32,40,0.45)']} style={styles.cardShade} />
+              <View pointerEvents="none" style={gloss} />
+              {level&&level>1?<View style={styles.levelTag}><Text style={styles.playTagText}>LEVEL {level}</Text></View>:null}
             </View>
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.62} style={[styles.launchName,{width:winW-48}]}>{g.name}</Text>
+            <Text numberOfLines={2} style={styles.launchTag}>{g.tag}</Text>
+            <View style={{marginTop:26,alignItems:'center',gap:6}}><ChestMark size={44} /><Text style={styles.launchBrand}>ARCADE CHEST</Text></View>
           </Animated.View>
         </Animated.View>); })()}
       <Paywall visible={paywall} onClose={()=>setPaywall(false)} />
@@ -445,6 +432,9 @@ const styles = StyleSheet.create({
   how:{backgroundColor:C.panel,borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(3,38,46,0.6)',borderRadius:20,padding:14,width:'100%',...shadow},
   howText:{fontFamily:FONT,color:C.cream,fontSize:16,textAlign:'center',lineHeight:22},
   footer: { fontFamily: FONT, color: C.muted, textAlign: 'center', marginTop: 22, fontSize: 13 },
+  launchName: { fontFamily: FONT2, color: C.cream, fontSize: 34, lineHeight: 40, marginTop: 24, textAlign: 'center', textShadowColor: 'rgba(3,38,46,0.55)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
+  launchTag: { fontFamily: FONT, color: C.muted, fontSize: 16, lineHeight: 21, marginTop: 4, textAlign: 'center' },
+  launchBrand: { fontFamily: FONT, color: C.gold2, fontSize: 11, letterSpacing: 3 },
   gameHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 10 },
   backBtn: { width: 76, minHeight: 48, justifyContent: 'center', backgroundColor: 'rgba(4,40,48,0.42)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', borderRadius: 17, paddingVertical: 9, alignItems: 'center', ...shadow },
   backText: { fontFamily: FONT, color: C.gold2, fontSize: 15 },

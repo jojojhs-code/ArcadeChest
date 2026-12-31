@@ -13,7 +13,7 @@ workflows:
         bundle_identifier: com.vitaiq.arcadechest
       vars:
         BUNDLE_ID: "com.vitaiq.arcadechest"
-        BUILD_NUMBER: "9"
+        BUILD_NUMBER: "10"
       node: 22
       xcode: 26.4
       cocoapods: default
