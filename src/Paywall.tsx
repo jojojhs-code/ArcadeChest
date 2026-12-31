@@ -28,11 +28,11 @@ export default function Paywall({ visible, onClose }: { visible: boolean; onClos
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={styles.backdrop}>
-        <LinearGradient colors={['#FFF6E3', '#DFF4FB']} style={styles.sheet}>
+        <LinearGradient colors={['#17A2B0', '#0B5563']} style={styles.sheet}>
           <View style={{alignItems:'center'}}><Icon name="crown" size={54} /></View>
           <Text style={styles.title}>Remove Ads</Text>
           <Text style={styles.sub}>One payment, forever. No banners, no interruptions between games — just play.</Text>
-          {['No banner ads', 'No ads between games', 'All 19 games, fully offline'].map((t) => <View key={t} style={{flexDirection:'row',alignItems:'center',gap:8,marginVertical:2}}><Icon name="check" size={18} color="#2FE6A8" /><Text style={styles.point}>{t}</Text></View>)}
+          {['No banner ads', 'No ads between games', 'All 20 games, fully offline'].map((t) => <View key={t} style={{flexDirection:'row',alignItems:'center',gap:8,marginVertical:2}}><Icon name="check" size={18} color="#2FE6A8" /><Text style={styles.point}>{t}</Text></View>)}
           {noAds ? <View style={{flexDirection:'row',alignItems:'center',gap:8,marginTop:18}}><Icon name="check" size={20} color="#2FE6A8" /><Text style={[styles.owned,{marginTop:0}]}>Ads are already removed on this device</Text></View> : (
             <Pressable disabled={busy} onPress={buy} style={[styles.buy, busy && { opacity: 0.6 }]}>
               {busy ? <ActivityIndicator color={C.ink} /> : <Text style={styles.buyText}>{price ? `Remove Ads · ${price}` : purchasesConfigured() ? 'Remove Ads' : 'Remove Ads · coming soon'}</Text>}
@@ -54,7 +54,7 @@ const styles = StyleSheet.create({
   sheet: { borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 26, paddingBottom: 36, alignItems: 'center', borderWidth: 2, borderColor: C.line },
   title: { fontFamily: FONT2, color: C.cream, fontSize: 32, marginTop: 6 },
   sub: { fontFamily: FONT, color: C.muted, fontSize: 15, textAlign: 'center', marginVertical: 10, lineHeight: 21 },
-  point: { fontFamily: FONT, color: C.cream, fontSize: 16, marginVertical: 2 },
+  point: { fontFamily: FONT, color: C.gold2, fontSize: 16, marginVertical: 2 },
   owned: { fontFamily: FONT, color: '#2FE6A8', fontSize: 17, marginTop: 18 },
   buy: { backgroundColor: C.gold, borderRadius: 18, paddingVertical: 15, paddingHorizontal: 34, marginTop: 20, borderWidth: 2, borderColor: '#FFE9A8', minWidth: 260, alignItems: 'center', ...shadow },
   buyText: { fontFamily: FONT, color: C.ink, fontSize: 18 },

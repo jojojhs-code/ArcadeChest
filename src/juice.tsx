@@ -1303,7 +1303,7 @@ export function DynamicBackdrop({
       {orb(280, { left: -80, bottom: -30 }, ['rgba(255,143,199,0.5)', 'rgba(255,143,199,0)'], warmOpacity, driftX, driftYRev)}
       {orb(340, { left: '18%', top: '30%' }, [tint, fadeOut(tint)], tintOpacity, driftY, driftXRev)}
       <LinearGradient
-        colors={['rgba(3,38,46,0)', 'rgba(185,126,16,0.10)']}
+        colors={['rgba(3,38,46,0)', 'rgba(3,38,46,0.38)']}
         style={styles.backdropShade}
       />
     </View>
@@ -1437,7 +1437,7 @@ const styles = StyleSheet.create({
     width: 64,
     height: 12,
     borderRadius: 6,
-    backgroundColor: 'rgba(255,255,255,0.85)',
+    backgroundColor: 'rgba(3,38,46,0.35)',
   },
   foot: {
     position: 'absolute',

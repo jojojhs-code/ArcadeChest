@@ -188,7 +188,7 @@ export function BoardTexture({ tint = 'rgba(255,255,255,0.06)', radius = 20 }: {
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { borderRadius: radius, overflow: 'hidden' }]}>
       <Dots color={tint} />
-      <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.13)', 'transparent', 'rgba(185,126,16,0.06)']} start={{ x: 0.2, y: 0 }} end={{ x: 0.8, y: 1 }} style={StyleSheet.absoluteFill} />
+      <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.13)', 'transparent', 'rgba(3,38,46,0.16)']} start={{ x: 0.2, y: 0 }} end={{ x: 0.8, y: 1 }} style={StyleSheet.absoluteFill} />
     </View>
   );
 }
@@ -303,7 +303,7 @@ export function Atmosphere({ tint = '#4FF0DC', rays = false }: { tint?: string; 
 
 /** Edge vignette above content (never blocks touch). */
 export function Vignette() {
-  const edge = 'rgba(120,80,20,0.07)';
+  const edge = 'rgba(3,32,40,0.34)';
   return (
     <View pointerEvents="none" style={[StyleSheet.absoluteFill, { zIndex: 40 }]}>
       <LinearGradient pointerEvents="none" colors={[edge, 'transparent']} style={{ position: 'absolute', left: 0, right: 0, top: 0, height: 90 }} />

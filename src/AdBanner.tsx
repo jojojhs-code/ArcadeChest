@@ -32,9 +32,7 @@ export default function AdBanner({ placement = 'bannerHub' }: { placement?: Bann
       </View>
     );
   }
-  // Placeholder only in native dev builds; web/QA collapses like native
-  // no-fill so screenshots match the player layout (real banner on native).
-  if (Platform.OS === 'web' || !__DEV__) return null;
+  if (Platform.OS !== 'web' && !__DEV__) return null; // never show placeholder to players
   return <View style={[styles.wrap, styles.placeholder]}><Text style={styles.text}>AD · banner ({placement})</Text></View>;
 }
 const styles = StyleSheet.create({

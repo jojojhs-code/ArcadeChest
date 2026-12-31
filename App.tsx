@@ -9,7 +9,7 @@ import { startAdsConfigSync } from './src/adsConfig';
 import { StatusBar } from 'expo-status-bar';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useFonts } from 'expo-font';
-import { C, FONT, FONT2, GRAD, WORLD, gloss, shadow } from './src/theme';
+import { C, FONT, FONT2, GRAD, gloss, shadow } from './src/theme';
 import { buzz, loadJSON, saveJSON, setSoundOn } from './src/ui';
 import { peekLevel, setXpBoost, xpBoostGame } from './src/progress';
 import { DynamicBackdrop, IdleBob, JuiceOverlay, mascotReact, onJuice, rewardReveal, setTension } from './src/juice';
@@ -20,7 +20,7 @@ import { ACHIEVEMENTS, DAILY_GOAL_XP, HubModal, THEMES, computeStats, metaStyles
 import { SnakeGame, Game2048, MemoryGame, TicTacToeGame, Connect4Game } from './src/games/arcade';
 import { SudokuGame, MinesweeperGame, SolitaireGame, WordGame, HangmanGame } from './src/games/puzzle';
 import { MatchingNumbersGame, WarshipGame, WoodBlocksGame, CheckersGame } from './src/games/board';
-import { BoltSortGame, PetQueensGame } from './src/games/newgames1';
+import { BoltSortGame, PetQueensGame, ArenaSnakeGame } from './src/games/newgames1';
 import { ArrowEscapeGame, MazeRollerGame, HelixBounceGame } from './src/games/newgames2';
 
 type GameDef = { id: string; name: string; tag: string; color: string; cat: string; Comp: React.ComponentType; art?: any };
@@ -41,34 +41,12 @@ const GAMES: GameDef[] = [
   { id: 'checkers', name: 'Checkers', tag: 'Jump and king your pieces', color: '#F05252', cat: '2 Player', Comp: CheckersGame, art: require('./assets/cards/checkers.jpg') },
   { id: 'boltsort', name: 'Bolt Sort', tag: 'Sort nuts by color', color: '#8E9AAF', cat: 'Brain', Comp: BoltSortGame, art: require('./assets/cards/boltsort.jpg') },
   { id: 'petqueens', name: 'Pet Queens', tag: 'A pet in every row & column', color: '#FF8FAB', cat: 'Brain', Comp: PetQueensGame, art: require('./assets/cards/petqueens.jpg') },
+  { id: 'arenasnake', name: 'Arena Snake', tag: 'Grow, dodge rival snakes', color: '#00C853', cat: 'Arcade', Comp: ArenaSnakeGame, art: require('./assets/cards/arenasnake.jpg') },
   { id: 'arrowescape', name: 'Arrow Escape', tag: 'Slide every arrow out', color: '#FFB300', cat: 'Brain', Comp: ArrowEscapeGame, art: require('./assets/cards/arrowescape.jpg') },
   { id: 'mazeroller', name: 'Maze Roller', tag: 'Paint every path', color: '#26C6DA', cat: 'Brain', Comp: MazeRollerGame, art: require('./assets/cards/mazeroller.jpg') },
   { id: 'helixbounce', name: 'Helix Bounce', tag: 'Bounce down the tower', color: '#AB47BC', cat: 'Arcade', Comp: HelixBounceGame, art: require('./assets/cards/helixbounce.jpg') },
 ];
-const SCENERY:Record<string,{top:any;bottom:any;bg:any}>={
-  'matching':{top:require('./assets/scenery/matching-title.jpg'),bottom:require('./assets/scenery/matching-bottom.jpg'),bg:require('./assets/scenery/matching-bg.jpg')},
-  'warship':{top:require('./assets/scenery/warship-title.jpg'),bottom:require('./assets/scenery/warship-bottom.jpg'),bg:require('./assets/scenery/warship-bg.jpg')},
-  'snake':{top:require('./assets/scenery/snake-title.jpg'),bottom:require('./assets/scenery/snake-bottom.jpg'),bg:require('./assets/scenery/snake-bg.jpg')},
-  '2048':{top:require('./assets/scenery/2048-title.jpg'),bottom:require('./assets/scenery/2048-bottom.jpg'),bg:require('./assets/scenery/2048-bg.jpg')},
-  'sudoku':{top:require('./assets/scenery/sudoku-title.jpg'),bottom:require('./assets/scenery/sudoku-bottom.jpg'),bg:require('./assets/scenery/sudoku-bg.jpg')},
-  'mines':{top:require('./assets/scenery/mines-title.jpg'),bottom:require('./assets/scenery/mines-bottom.jpg'),bg:require('./assets/scenery/mines-bg.jpg')},
-  'memory':{top:require('./assets/scenery/memory-title.jpg'),bottom:require('./assets/scenery/memory-bottom.jpg'),bg:require('./assets/scenery/memory-bg.jpg')},
-  'tictac':{top:require('./assets/scenery/tictac-title.jpg'),bottom:require('./assets/scenery/tictac-bottom.jpg'),bg:require('./assets/scenery/tictac-bg.jpg')},
-  'connect4':{top:require('./assets/scenery/connect4-title.jpg'),bottom:require('./assets/scenery/connect4-bottom.jpg'),bg:require('./assets/scenery/connect4-bg.jpg')},
-  'solitaire':{top:require('./assets/scenery/solitaire-title.jpg'),bottom:require('./assets/scenery/solitaire-bottom.jpg'),bg:require('./assets/scenery/solitaire-bg.jpg')},
-  'word':{top:require('./assets/scenery/word-title.jpg'),bottom:require('./assets/scenery/word-bottom.jpg'),bg:require('./assets/scenery/word-bg.jpg')},
-  'blocks':{top:require('./assets/scenery/blocks-title.jpg'),bottom:require('./assets/scenery/blocks-bottom.jpg'),bg:require('./assets/scenery/blocks-bg.jpg')},
-  'hangman':{top:require('./assets/scenery/hangman-title.jpg'),bottom:require('./assets/scenery/hangman-bottom.jpg'),bg:require('./assets/scenery/hangman-bg.jpg')},
-  'checkers':{top:require('./assets/scenery/checkers-title.jpg'),bottom:require('./assets/scenery/checkers-bottom.jpg'),bg:require('./assets/scenery/checkers-bg.jpg')},
-  'boltsort':{top:require('./assets/scenery/boltsort-title.jpg'),bottom:require('./assets/scenery/boltsort-bottom.jpg'),bg:require('./assets/scenery/boltsort-bg.jpg')},
-  'petqueens':{top:require('./assets/scenery/petqueens-title.jpg'),bottom:require('./assets/scenery/petqueens-bottom.jpg'),bg:require('./assets/scenery/petqueens-bg.jpg')},
-  'arrowescape':{top:require('./assets/scenery/arrowescape-title.jpg'),bottom:require('./assets/scenery/arrowescape-bottom.jpg'),bg:require('./assets/scenery/arrowescape-bg.jpg')},
-  'mazeroller':{top:require('./assets/scenery/mazeroller-title.jpg'),bottom:require('./assets/scenery/mazeroller-bottom.jpg'),bg:require('./assets/scenery/mazeroller-bg.jpg')},
-  'helixbounce':{top:require('./assets/scenery/helixbounce-title.jpg'),bottom:require('./assets/scenery/helixbounce-bottom.jpg'),bg:require('./assets/scenery/helixbounce-bg.jpg')},
-};
-const BAR_HEADER=new Set(['solitaire','hangman','checkers','boltsort','arrowescape','mazeroller','helixbounce']);
-const BAR_PILL_LEFT:Record<string,string>={solitaire:'52%',hangman:'47%',checkers:'40%',boltsort:'43%',arrowescape:'44%',mazeroller:'49%',helixbounce:'47%'};
-const HOW:Record<string,string>={matching:'Tap two numbers equal or adding to 10 — across, down or diagonally, even through cleared numbers. Undo, Hint and Add have counts.',warship:'Tap a square to fire. Hit every enemy ship before your shots run out.',snake:'Swipe to steer. Eat food to grow, avoid walls and yourself.', '2048':'Swipe to slide tiles. Equal tiles merge — reach 2048!',sudoku:'Fill 1-9 in every row, column and 3×3 box.',mines:'Reveal safe squares. Numbers count touching mines — flag the mines.',memory:'Flip two cards. Match all pairs in few moves.',tictac:'Get 3 in a row before the AI.',connect4:'Drop discs, connect 4 in any direction.',solitaire:'Build foundations Ace to King by suit.',word:'Guess the 5-letter word in 6 tries. Colors show closeness.',blocks:'Place pieces to fill full lines and clear them.',hangman:'Guess letters before 6 misses.',checkers:'Move diagonally, jump to capture, king your pieces.',boltsort:'Tap a bolt, then another to move top nuts. Sort each color onto one bolt.',petqueens:'Place one pet in every row, column and color region. Pets cannot touch, even diagonally.',arrowescape:'Tap an arrow to slide it out. Blocked arrows cannot move — clear the board.',mazeroller:'Swipe to roll. You paint every cell you cross — paint the whole maze.',helixbounce:'Drag or tap sides to rotate the tower. Fall through gaps, avoid red.'};
+const HOW:Record<string,string>={matching:'Tap two numbers equal or adding to 10 — across, down or diagonally, even through cleared numbers. Undo, Hint and Add have counts.',warship:'Tap a square to fire. Hit every enemy ship before your shots run out.',snake:'Swipe to steer. Eat food to grow, avoid walls and yourself.', '2048':'Swipe to slide tiles. Equal tiles merge — reach 2048!',sudoku:'Fill 1-9 in every row, column and 3×3 box.',mines:'Reveal safe squares. Numbers count touching mines — flag the mines.',memory:'Flip two cards. Match all pairs in few moves.',tictac:'Get 3 in a row before the AI.',connect4:'Drop discs, connect 4 in any direction.',solitaire:'Build foundations Ace to King by suit.',word:'Guess the 5-letter word in 6 tries. Colors show closeness.',blocks:'Place pieces to fill full lines and clear them.',hangman:'Guess letters before 6 misses.',checkers:'Move diagonally, jump to capture, king your pieces.',boltsort:'Tap a bolt, then another to move top nuts. Sort each color onto one bolt.',petqueens:'Place one pet in every row, column and color region. Pets cannot touch, even diagonally.',arenasnake:'Steer with swipe or drag. Eat orbs to grow, avoid rival snakes and walls.',arrowescape:'Tap an arrow to slide it out. Blocked arrows cannot move — clear the board.',mazeroller:'Swipe to roll. You paint every cell you cross — paint the whole maze.',helixbounce:'Drag or tap sides to rotate the tower. Fall through gaps, avoid red.'};
 const CATS = ['All', 'Brain', 'Numbers', '2 Player', 'Arcade', 'Words', 'Cards'];
 
 
@@ -122,9 +100,9 @@ const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g:
       <View ref={cardRef} style={{ width: cardW }}>
       <Animated.View style={[styles.card, { width: cardW, opacity: a, transform: [{ scale: s }, { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [18, 0] }) }] }]}>
         <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
-        <LinearGradient colors={[g.color, '#FFF3D6']} style={[styles.cardArt, g.art && {height:118}]}>
+        <LinearGradient colors={[g.color, '#0E7C86']} style={[styles.cardArt, g.art && {height:118}]}>
           {g.art ? <Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} /> : null}
-          {g.art ? <LinearGradient colors={['transparent','rgba(255,255,255,0)']} style={styles.cardShade} /> : null}
+          {g.art ? <LinearGradient colors={['transparent','rgba(4,32,40,0.55)']} style={styles.cardShade} /> : null}
           <View pointerEvents="none" style={gloss} />
           <GlassShine radius={0} />
           <ShineSweep delay={index * 260} period={5200} />
@@ -257,30 +235,23 @@ export default function App() {
   </>);
   const theme=THEMES.find(t=>t.id===themeId)||THEMES[0];
   return (<>
-    <LinearGradient colors={open?[...(WORLD[open.id]?.bg||theme.colors)]:[...theme.colors]} style={styles.root}>
-      {open&&open.id!=='blocks'&&SCENERY[open.id]&&<><Image source={SCENERY[open.id].bg} style={[styles.fill,{width:'100%',height:'100%',opacity:1}]} resizeMode="cover" /><View pointerEvents="none" style={[styles.fill,{backgroundColor:'rgba(255,255,255,0)'}]} /><Image source={SCENERY[open.id].bottom} style={styles.sceneryBottom} resizeMode="cover" /></>}
-      <StatusBar style="dark" />
+    <LinearGradient colors={[...theme.colors]} style={styles.root}>
+      <StatusBar style="light" />
       <Atmosphere tint={open ? open.color : '#4FF0DC'} rays={!open} />
       <DynamicBackdrop tint={open ? open.color : '#FFC93C'} progress={open ? Math.max(juiceProgress, ((levels[open.id]||1)%10)/10) : juiceProgress} />
       <Animated.View style={{ flex: 1, opacity: fade, transform: [{ translateY: fade.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) },
           { scale: punch.interpolate({ inputRange: [0, 1], outputRange: [1, 1.025] }) },
           { translateX: punch.interpolate({ inputRange: [0, 0.35, 0.65, 1], outputRange: [0, -5, 5, 0] }) }] }}>
         {open ? (
-          <View style={[styles.screen,{paddingTop:compact?10:16}]}>
-            <View style={[styles.titleWrap,BAR_HEADER.has(open.id)&&{height:64}]}>
-              {SCENERY[open.id]&&<Image source={SCENERY[open.id].top} style={styles.titleImg} resizeMode="cover" />}
-              <Pressable onPress={() => go(null)} style={[styles.backBtn,styles.cornerBtn,{left:8}]}><View style={{flexDirection:'row',alignItems:'center',gap:2}}><Icon name="back" size={12} color={C.cream} /></View></Pressable>
-              <Pressable onPress={()=>setShowHow(!showHow)} style={[styles.backBtn,styles.cornerBtn,{right:8}]}><Text style={[styles.backText,{fontSize:13}]}>?</Text></Pressable>
-              {BAR_HEADER.has(open.id)&&<View pointerEvents="none" style={[styles.barPills,{left:(BAR_PILL_LEFT[open.id]||'48%') as any,width:undefined}]}>
-                <View style={[styles.headPill,{backgroundColor:'#E8FBF7',borderColor:'#BFEFE7'}]}><Text style={styles.levelPillText}>LEVEL {levels[open.id]||1}</Text></View>
-                <View style={[styles.headPill,{borderColor:'#FFC93C',flexDirection:'row',gap:5}]}><Text style={styles.starsText}>★★★</Text><Text style={[styles.starsText,{color:'#7A4A00'}]}>{totalLevels*10}</Text></View>
-              </View>}
+          <View style={[styles.screen,{paddingTop:compact?40:52}]}>
+            <View style={styles.gameHeader}>
+              <Pressable onPress={() => go(null)} style={styles.backBtn}><View style={{flexDirection:'row',alignItems:'center',gap:2}}><Icon name="back" size={15} color={C.gold2} /><Text style={styles.backText}>Games</Text></View></Pressable>
+              <View style={{ flex: 1, alignItems: 'center' }}>
+                <View style={{flexDirection:'row',alignItems:'center',gap:8}}><ChestMark size={34} /><Text style={styles.gameTitle}>{open.name}</Text></View>
+                <Text style={styles.gameTag}>{open.tag} · offline</Text>
+              </View>
+              <Pressable onPress={()=>setShowHow(!showHow)} style={styles.backBtn}><Text style={styles.backText}>? How</Text></Pressable>
             </View>
-            {!BAR_HEADER.has(open.id)&&<View pointerEvents="none" style={styles.pillRowBelow}>
-              <View style={[styles.headPill,{backgroundColor:'#0E9B8E',borderColor:'#BFEFE7'}]}><Text style={[styles.levelPillText,{color:'#FFFFFF',fontSize:15}]}>LEVEL {levels[open.id]||1}</Text></View>
-              <View style={[styles.headPill,{borderColor:'#FFC93C'}]}><Text style={[styles.starsText,{fontSize:19}]}>★★★</Text></View>
-              <View style={[styles.headPill,{borderColor:'#FFC93C',flexDirection:'row',gap:5}]}><View style={{width:20,height:20,borderRadius:10,backgroundColor:'#FFC93C',borderWidth:2,borderColor:'#E09A06',alignItems:'center',justifyContent:'center'}}><Text style={{fontFamily:FONT,color:'#8A5A00',fontSize:11}}>★</Text></View><Text style={[styles.starsText,{color:'#7A4A00',fontSize:16}]}>{totalLevels*10}</Text></View>
-            </View>}
             <View style={styles.gameBody}>
               <BoardTexture radius={28} />
               {showHow&&<View style={styles.how}><Text style={styles.howText}>{HOW[open.id]}</Text></View>}
@@ -298,7 +269,7 @@ export default function App() {
                 <Text style={styles.logo}>{'Arcade '}<Text style={{ color: C.gold }}>Chest</Text></Text>
                 <Text style={styles.subtitle}>Offline Games · No WiFi Mini Games</Text>
               </View>
-              <View style={styles.countBadge}><Text style={styles.countText}>19{'\n'}games</Text></View>
+              <View style={styles.countBadge}><Text style={styles.countText}>20{'\n'}games</Text></View>
             </View>
 
             <Pressable onPress={() => go(today.id)}>
@@ -339,7 +310,7 @@ export default function App() {
             <Pressable onPress={claimHints} style={styles.rewardBtn}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name={noAds?'hint':'play'} size={18} color={C.ink} /><Text style={styles.rewardText}>{noAds?'Claim 3 free hints':'Watch ad · +3 hints / undo'}</Text></View></Pressable>
             <Pressable onPress={()=>setPaywall(true)} style={styles.noAdsBtn}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name={noAds?'check':'crown'} size={19} color={noAds?'#2FE6A8':undefined} /><Text style={styles.noAdsText}>{noAds?'Ads removed':'Remove Ads'}</Text></View></Pressable>
             <AdBanner placement="bannerHub" />
-            <Text style={styles.footer}>All 19 games work fully offline · No account needed</Text>
+            <Text style={styles.footer}>All 20 games work fully offline · No account needed</Text>
           </ScrollView>
         )}
       </Animated.View>
@@ -355,7 +326,7 @@ export default function App() {
         const chromeO=zoomA.interpolate({inputRange:[0,0.4],outputRange:[1,0],extrapolate:'clamp'});
         return (
         <Animated.View pointerEvents="auto" style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:zoomO}]}>
-          <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill,{backgroundColor:'#FFF6E3',opacity:zoomA.interpolate({inputRange:[0,1],outputRange:[0,0.62]})}]} />
+          <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill,{backgroundColor:'#04222B',opacity:zoomA.interpolate({inputRange:[0,1],outputRange:[0,0.62]})}]} />
           <Animated.View pointerEvents="none" style={{position:'absolute',left:rect.x,top:rect.y,width:rect.w,height:rect.h,transform:[
             {translateX:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dx]})},
             {translateY:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dy]})},
@@ -364,7 +335,7 @@ export default function App() {
               <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{x:0.15,y:0}} end={{x:0.85,y:1}} style={styles.fill} />
               <LinearGradient colors={[g.color,'#0E7C86']} style={[styles.cardArt,g.art&&{height:118}]}>
                 {g.art?<Image source={g.art} style={styles.cardImg} resizeMode="cover" fadeDuration={0} />:null}
-                {g.art?<LinearGradient colors={['transparent','rgba(255,255,255,0)']} style={styles.cardShade} />:null}
+                {g.art?<LinearGradient colors={['transparent','rgba(4,32,40,0.55)']} style={styles.cardShade} />:null}
                 <View pointerEvents="none" style={gloss} />
                 <Animated.View pointerEvents="none" style={[styles.fill,{opacity:chromeO}]}>
                   <View style={styles.playTag}><Text style={styles.playTagText}>PLAY</Text></View>
@@ -392,51 +363,39 @@ const styles = StyleSheet.create({
   screen: { flex: 1, paddingTop: 52 },
   hub: { paddingTop: 56, paddingHorizontal: 16, paddingBottom: 36, alignSelf: 'center', width: '100%', maxWidth: 480 },
   hero: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 16 },
-  logo: { fontFamily: FONT2, color: C.cream, fontSize: 34, lineHeight: 38, textShadowColor: 'rgba(255,255,255,0.9)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
+  logo: { fontFamily: FONT2, color: C.cream, fontSize: 34, lineHeight: 38, textShadowColor: 'rgba(3,38,46,0.55)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
   subtitle: { fontFamily: FONT, color: C.muted, fontSize: 13 },
-  countBadge: { backgroundColor: 'rgba(255,255,255,0.88)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.55)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.4)', borderRadius: 18, paddingVertical: 6, paddingHorizontal: 11, ...shadow },
-  countText: { fontFamily: FONT, color: C.cream, fontSize: 13, textAlign: 'center', lineHeight: 16 },
+  countBadge: { backgroundColor: 'rgba(4,40,48,0.42)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.55)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.4)', borderRadius: 18, paddingVertical: 6, paddingHorizontal: 11, ...shadow },
+  countText: { fontFamily: FONT, color: C.gold2, fontSize: 13, textAlign: 'center', lineHeight: 16 },
   today: { borderRadius: 27, padding: 18, flexDirection: 'row', alignItems: 'center', borderWidth: 2, borderColor: '#FFF3C4', borderBottomWidth: 5, borderBottomColor: '#9A6A06', overflow: 'hidden', ...shadow },
   todayLabel: { fontFamily: FONT, color: '#7A5200', fontSize: 11, letterSpacing: 2 },
   todayName: { fontFamily: FONT2, color: C.ink, fontSize: 26, lineHeight: 30 },
   todayTag: { fontFamily: FONT, color: '#5E4305', fontSize: 14 },
   todayArt: { width: 104, height: 72, borderRadius: 19, borderWidth: 2, borderColor: 'rgba(255,243,196,0.95)', borderBottomWidth: 4, borderBottomColor: 'rgba(122,82,0,0.55)' },
   chips: { gap: 8, paddingVertical: 16, paddingRight: 8 },
-  chip: { backgroundColor: 'rgba(255,255,255,0.88)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.42)', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 16, ...shadow },
+  chip: { backgroundColor: 'rgba(4,40,48,0.4)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.42)', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 16, ...shadow },
   chipOn: { backgroundColor: C.gold, borderColor: '#FFF3C4', borderBottomColor: '#9A6A06' },
   chipText: { fontFamily: FONT, color: C.cream, fontSize: 14 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
-  card: { backgroundColor: C.panel, borderRadius: 25, borderWidth: 2, borderColor: 'rgba(255,201,60,0.65)', borderTopColor: 'rgba(255,255,255,0.65)', borderBottomWidth: 5, borderBottomColor: 'rgba(185,126,16,0.55)', overflow: 'hidden', ...shadow },
+  card: { backgroundColor: C.panel, borderRadius: 25, borderWidth: 2, borderColor: 'rgba(210,245,248,0.5)', borderTopColor: 'rgba(255,255,255,0.65)', borderBottomWidth: 5, borderBottomColor: 'rgba(3,38,46,0.65)', overflow: 'hidden', ...shadow },
   cardArt: { height: 92, alignItems: 'center', justifyContent: 'center' },
   cardImg: { position:'absolute', top:0,left:0,right:0,bottom:0, width:'100%', height:'100%' }, cardShade:{position:'absolute',left:0,right:0,bottom:0,height:46},
   levelTag: { position: 'absolute', top: 9, left: 9, backgroundColor: '#2FE6A8', borderRadius: 999, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.85)', borderBottomWidth: 3, borderBottomColor: 'rgba(6,80,55,0.55)', paddingVertical: 2, paddingHorizontal: 9, ...shadow }, playTag: { position: 'absolute', top: 9, right: 9, backgroundColor: C.gold, borderRadius: 999, borderWidth: 1.5, borderColor: '#FFF3C4', borderBottomWidth: 3, borderBottomColor: '#9A6A06', paddingVertical: 2, paddingHorizontal: 9, ...shadow },
   playTagText: { fontFamily: FONT, color: C.ink, fontSize: 10, letterSpacing: 1 },
   cardName: { fontFamily: FONT, color: C.cream, fontSize: 17, paddingHorizontal: 12, paddingTop: 10 },
   cardTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, paddingHorizontal: 12, paddingBottom: 12, paddingTop: 2 },
-  surprise:{marginTop:12,flexDirection:'row',alignItems:'center',gap:12,backgroundColor:'rgba(255,240,246,0.95)',borderWidth:2,borderColor:'#FFC93C',borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(60,30,0,0.6)',borderRadius:22,padding:14,...shadow}, boostTag:{backgroundColor:C.gold,borderRadius:999,paddingVertical:3,paddingHorizontal:9,borderWidth:1.5,borderColor:'#FFF3C4'},
-  daily:{marginTop:12,backgroundColor:'rgba(255,255,255,0.92)',borderWidth:2,borderColor:'#2FE6A8',borderTopColor:'rgba(190,255,230,0.85)',borderBottomWidth:4,borderBottomColor:'rgba(6,80,55,0.6)',borderRadius:22,padding:14,...shadow}, dailyTitle:{fontFamily:FONT,color:C.cream,fontSize:17}, dailySub:{fontFamily:FONT,color:C.muted,fontSize:13.5,lineHeight:17,minHeight:34,marginTop:2}, hubBtns:{flexDirection:'row',gap:10,marginTop:12}, hubBtn:{flex:1,backgroundColor:'rgba(255,255,255,0.92)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.5)',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',borderRadius:19,paddingVertical:12,alignItems:'center',...shadow}, hubBtnText:{fontFamily:FONT,color:C.cream,fontSize:15}, stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(255,255,255,0.92)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.45)',borderBottomWidth:3,borderBottomColor:'rgba(0,0,0,0.42)',borderRadius:19,padding:12,...shadow},
-  stat:{fontFamily:FONT,color:C.cream,fontSize:14}, last:{fontFamily:FONT,color:C.muted,textAlign:'center',marginTop:8,fontSize:13},
-  how:{backgroundColor:C.panel,borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(185,126,16,0.55)',borderRadius:20,padding:14,width:'100%',...shadow},
+  surprise:{marginTop:12,flexDirection:'row',alignItems:'center',gap:12,backgroundColor:'rgba(90,40,120,0.45)',borderWidth:2,borderColor:'#FFC93C',borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(60,30,0,0.6)',borderRadius:22,padding:14,...shadow}, boostTag:{backgroundColor:C.gold,borderRadius:999,paddingVertical:3,paddingHorizontal:9,borderWidth:1.5,borderColor:'#FFF3C4'},
+  daily:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:2,borderColor:'#2FE6A8',borderTopColor:'rgba(190,255,230,0.85)',borderBottomWidth:4,borderBottomColor:'rgba(6,80,55,0.6)',borderRadius:22,padding:14,...shadow}, dailyTitle:{fontFamily:FONT,color:C.cream,fontSize:17}, dailySub:{fontFamily:FONT,color:C.muted,fontSize:13.5,lineHeight:17,minHeight:34,marginTop:2}, hubBtns:{flexDirection:'row',gap:10,marginTop:12}, hubBtn:{flex:1,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.5)',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',borderRadius:19,paddingVertical:12,alignItems:'center',...shadow}, hubBtnText:{fontFamily:FONT,color:C.gold2,fontSize:15}, stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(4,40,48,0.4)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.45)',borderBottomWidth:3,borderBottomColor:'rgba(0,0,0,0.42)',borderRadius:19,padding:12,...shadow},
+  stat:{fontFamily:FONT,color:C.gold2,fontSize:14}, last:{fontFamily:FONT,color:C.muted,textAlign:'center',marginTop:8,fontSize:13},
+  how:{backgroundColor:C.panel,borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(3,38,46,0.6)',borderRadius:20,padding:14,width:'100%',...shadow},
   howText:{fontFamily:FONT,color:C.cream,fontSize:16,textAlign:'center',lineHeight:22},
   footer: { fontFamily: FONT, color: C.muted, textAlign: 'center', marginTop: 22, fontSize: 13 },
   gameHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 10 },
-  titleWrap:{height:84,marginHorizontal:6,borderRadius:24,overflow:'hidden',borderWidth:2,borderColor:'rgba(255,255,255,0.9)',borderBottomWidth:4,borderBottomColor:'rgba(185,126,16,0.5)',...shadow},
-  titleImg:{position:'absolute',left:0,right:0,top:0,width:'100%',height:'100%'},
-  barPills:{position:'absolute',right:6,top:13,flexDirection:'row',gap:6},
-  pillRowBelow:{flexDirection:'row',gap:8,marginHorizontal:10,marginTop:7},
-  sceneryHeader:{height:116,marginHorizontal:6,borderRadius:26,overflow:'hidden',borderWidth:2,borderColor:'rgba(255,255,255,0.9)',borderBottomWidth:4,borderBottomColor:'rgba(185,126,16,0.5)',...shadow},
-  cornerBtn:{position:'absolute',top:6,width:31,height:31,borderRadius:999,alignItems:'center',justifyContent:'center',paddingVertical:3,opacity:0.88,zIndex:3},
-  pillRow:{position:'absolute',left:34,right:34,bottom:5,flexDirection:'row',gap:6},
-  headPill:{flex:1,minHeight:34,justifyContent:'center',alignItems:'center',backgroundColor:'rgba(255,255,255,0.97)',borderRadius:999,borderWidth:2,paddingVertical:3,paddingHorizontal:8,...shadow},
-  levelPillText:{fontFamily:FONT,color:'#0B7C86',fontSize:13,letterSpacing:0.5},
-  starsText:{fontFamily:FONT,color:'#E09A06',fontSize:15},
-  sceneryBottom:{position:'absolute',left:0,right:0,bottom:0,width:'100%',height:110,opacity:0.95},
-  backBtn: { width: 68, backgroundColor: 'rgba(255,255,255,0.88)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', borderRadius: 17, paddingVertical: 9, alignItems: 'center', ...shadow },
-  backText: { fontFamily: FONT, color: C.cream, fontSize: 15 },
-  gameTitle: { fontFamily: FONT2, color: '#0B7C86', fontSize: 34, lineHeight: 38, textAlign:'center', textShadowColor: 'rgba(255,255,255,0.9)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
+  backBtn: { width: 76, backgroundColor: 'rgba(4,40,48,0.42)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', borderRadius: 17, paddingVertical: 9, alignItems: 'center', ...shadow },
+  backText: { fontFamily: FONT, color: C.gold2, fontSize: 15 },
+  gameTitle: { fontFamily: FONT2, color: C.cream, fontSize: 25, lineHeight: 29, textShadowColor: 'rgba(3,38,46,0.55)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
   gameTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, textAlign: 'center' },
-  gameBody: { paddingHorizontal: 4, paddingBottom: 10, paddingTop:5, flex: 1, justifyContent: 'flex-start', alignItems: 'center', alignSelf: 'center', width: '100%', maxWidth: 520, overflow: 'hidden', gap: 6 },
+  gameBody: { paddingHorizontal: 12, paddingBottom: 16, flex: 1, justifyContent: 'flex-start', alignItems: 'center', alignSelf: 'center', width: '100%', maxWidth: 520, overflow: 'hidden', gap: 10 },
   rewardBtn:{marginTop:18,backgroundColor:C.gold,borderRadius:20,paddingVertical:13,alignItems:'center',borderWidth:2,borderColor:'#FFF3C4',borderBottomWidth:5,borderBottomColor:'#9A6A06',...shadow},
-  rewardText:{fontFamily:FONT,color:C.ink,fontSize:16}, noAdsBtn:{marginTop:12,backgroundColor:'rgba(255,255,255,0.92)',borderRadius:20,paddingVertical:13,alignItems:'center',borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',...shadow}, noAdsText:{fontFamily:FONT,color:C.cream,fontSize:16},
+  rewardText:{fontFamily:FONT,color:C.ink,fontSize:16}, noAdsBtn:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderRadius:20,paddingVertical:13,alignItems:'center',borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',...shadow}, noAdsText:{fontFamily:FONT,color:C.gold2,fontSize:16},
 });
-

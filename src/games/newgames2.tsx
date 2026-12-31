@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Image, PanResponder, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Animated, PanResponder, Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { C, FONT, FONT2, shadow } from '../theme';
-import { Banner, buzz, interstitialPlacementForLabel, loadJSON, playGameSound, rnd, saveJSON, shuffle } from '../ui';
+import { Banner, Btn, Pill, Row, loadJSON, playGameSound, rnd, saveJSON, shuffle } from '../ui';
 import { setTension } from '../juice';
-import { useLevel, useMotivation } from '../progress';
-import { showInterstitialAdAsync, showRewardedAd } from '../ads';
+import { LevelBar, useLevel, useMotivation } from '../progress';
+import { showRewardedAd } from '../ads';
 import { RotateMark, TriMark } from '../icons';
 import { hasNoAdsEntitlement } from '../adsConfig';
-import { burst } from '../fx';
+import { BoardTexture, GlassShine, burst } from '../fx';
 
 /**
  * Arrow Escape, Maze Roller and Helix Bounce.
@@ -18,13 +18,14 @@ import { burst } from '../fx';
  * use the full width; on 360x640 they shrink instead of scrolling.
  */
 const V = {
-  board: '#FFFBF0', boardEdge: '#E9DFFC', cellA: '#FFFFFF', cellB: '#F3EFFF',
-  cream: '#FFF7E0', ink: '#0B4A57', cyan: '#22B8E6', teal: '#12C2B2',
-  green: '#2ED573', gold: '#FFB800', orange: '#FF9F2E', pink: '#FF6FA5',
-  red: '#FF5A4E', coral: '#FF6B57', purple: '#9B6BFF', blue: '#3FA9F5', muted: '#4E7A85',
+  board: '#0A3A56', boardEdge: '#1B7FA8', cellA: '#11506E', cellB: '#0E4763',
+  cream: '#FFF7E0', ink: '#0B2B3A', cyan: '#22D3EE', teal: '#2DE1C2',
+  green: '#3DDC84', gold: '#FFC93C', orange: '#FF8A3D', pink: '#FF5C8A',
+  red: '#FF5A4E', purple: '#8B5CF6', blue: '#38BDF8', muted: '#BFE9F2',
 };
 
 /* ---- premium shading helpers (visual only) ---- */
+type Grad = [string, string, string];
 function rgb(hex: string): [number, number, number] {
   const h = hex.replace('#', '');
   return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
@@ -86,11 +87,34 @@ function Gloss({ w, h, opacity = 0.55 }: { w: number; h: number; opacity?: numbe
   );
 }
 
-function useBoard(reserve: number, cap = 444) {
+/** Ambient painted backdrop: deep gradient wash + soft colour glows + vignette. */
+function Backdrop({ colors, w, h }: { colors: Grad; w: number; h: number }) {
+  return (
+    <>
+      <LinearGradient colors={colors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
+        style={StyleSheet.absoluteFill} pointerEvents="none" />
+      <View pointerEvents="none" style={{
+        position: 'absolute', width: w * 0.85, height: w * 0.85, borderRadius: w * 0.43,
+        left: -w * 0.34, top: -w * 0.4, backgroundColor: alpha(V.cyan, 0.16),
+      }} />
+      <View pointerEvents="none" style={{
+        position: 'absolute', width: w * 0.75, height: w * 0.75, borderRadius: w * 0.38,
+        right: -w * 0.32, bottom: -w * 0.36, backgroundColor: alpha(V.purple, 0.2),
+      }} />
+      <View pointerEvents="none" style={{
+        position: 'absolute', width: w * 0.5, height: w * 0.5, borderRadius: w * 0.25,
+        right: w * 0.04, top: -w * 0.22, backgroundColor: alpha(V.gold, 0.1),
+      }} />
+      <LinearGradient pointerEvents="none"
+        colors={['rgba(255,255,255,0.14)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.28)']}
+        locations={[0, 0.35, 1]} style={StyleSheet.absoluteFill} />
+    </>
+  );
+}
+
+function useBoard(reserve: number, cap = 432) {
   const { width, height } = useWindowDimensions();
-  // Boards are the hero (shell owns scenery/header): claim nearly the
-  // full width instead of leaving a wide quiet margin either side.
-  const bw = Math.max(216, Math.min(cap, Math.min(width, 480) - 18));
+  const bw = Math.max(216, Math.min(cap, Math.min(width, 480) - 32));
   const board = Math.max(216, Math.min(bw, height - reserve));
   return { bw, board, width, height, compact: height < 700 };
 }
@@ -100,112 +124,6 @@ function Overlay({ text, tone }: { text: string; tone: 'gold' | 'red' | 'teal' }
     <View pointerEvents="none" style={styles.overlay}>
       <Banner text={text} tone={tone} />
     </View>
-  );
-}
-
-/** Render bottom controls (18/19/20): white Hint + Undo circles with
- *  teal glyphs and labels, big gold Next pill. Next stays bright like
- *  the renders; it is disabled (not dimmed) until the level is won.
- *  Ad placement is fired with the original Btn label, as Helix does. */
-function fireAd(label: string) {
-  const placement = interstitialPlacementForLabel(label);
-  if (placement) void showInterstitialAdAsync(placement);
-}
-function CircleBtn({ label, adLabel, disabled, onPress, children }: {
-  label: string; adLabel: string; disabled?: boolean;
-  onPress: () => void; children: React.ReactNode;
-}) {
-  return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label}
-      disabled={disabled}
-      onPress={() => { buzz(); onPress(); fireAd(adLabel); }}
-      style={{ alignItems: 'center', gap: 1, opacity: disabled ? 0.45 : 1 }}>
-      <View style={{
-        width: 60, height: 60, borderRadius: 999, backgroundColor: '#FFFFFF',
-        borderWidth: 2.5, borderColor: '#12B5A5', borderBottomWidth: 4.5, borderBottomColor: '#0E9C8F',
-        alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-        shadowColor: '#0B7C86', shadowOpacity: 0.3, shadowRadius: 7,
-        shadowOffset: { width: 0, height: 4 }, elevation: 5,
-      }}>
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: '10%', right: '10%', top: 3, height: 14,
-          borderRadius: 999, backgroundColor: 'rgba(190,245,235,0.85)',
-        }} />
-        {children}
-      </View>
-      <Text style={{ fontFamily: FONT, fontSize: 12, color: '#0B7C86' }}>{label}</Text>
-    </Pressable>
-  );
-}
-function BulbMark() {
-  return (
-    <View pointerEvents="none" style={{ width: 30, height: 34, alignItems: 'center' }}>
-      <View style={{
-        width: 23, height: 23, borderRadius: 12, backgroundColor: '#12B5A5',
-        borderWidth: 2, borderColor: '#0E9C8F', alignItems: 'center',
-      }}>
-        <View style={{ width: 7, height: 5, borderRadius: 3, marginTop: 3, backgroundColor: 'rgba(255,255,255,0.9)' }} />
-      </View>
-      <View style={{ width: 11, height: 4, borderRadius: 2, marginTop: 1, backgroundColor: '#0E9C8F' }} />
-      <View style={{ width: 8, height: 3, borderRadius: 2, marginTop: 1.5, backgroundColor: '#0E9C8F' }} />
-      {[[-13, 2, '-40deg'], [13, 2, '40deg'], [0, -6, '0deg']].map(([dx, dy, rot], i) => (
-        <View key={i} style={{
-          position: 'absolute', left: 13 + (dx as number), top: 4 + (dy as number),
-          width: 3.5, height: 8, borderRadius: 2, backgroundColor: '#12B5A5',
-          transform: [{ rotate: rot as string }],
-        }} />
-      ))}
-    </View>
-  );
-}
-function NextPill({ enabled, onPress }: { enabled: boolean; onPress: () => void }) {
-  return (
-    <Pressable accessibilityRole="button" accessibilityLabel="Next Level"
-      disabled={!enabled}
-      onPress={() => { buzz(); onPress(); fireAd('Next Level'); }}
-      style={{ flex: 1, marginLeft: 14 }}>
-      <View style={{
-        height: 60, borderRadius: 999, overflow: 'hidden',
-        flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5,
-        backgroundColor: '#FFB800', borderWidth: 2.5, borderColor: '#FFE9A8',
-        borderBottomWidth: 4.5, borderBottomColor: '#C47F02',
-        shadowColor: '#C47F02', shadowOpacity: 0.4, shadowRadius: 8,
-        shadowOffset: { width: 0, height: 4 }, elevation: 6,
-      }}>
-        <LinearGradient pointerEvents="none" colors={['#FFD93C', '#FFB800', '#F59E0B']}
-          start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: '8%', right: '8%', top: 3, height: 14,
-          borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.6)',
-        }} />
-        <Text style={{
-          fontFamily: FONT, fontSize: 22, color: '#FFFFFF',
-          textShadowColor: 'rgba(122,82,0,0.45)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2,
-        }}>Next</Text>
-        <TriMark dir="right" size={16} color="#FFFFFF" />
-        <TriMark dir="right" size={16} color="#FFFFFF" />
-      </View>
-    </Pressable>
-  );
-}
-/** Quiet secondary action riding inside the board corner. */
-function CornerPill({ label, onPress, side }: {
-  label: string; onPress: () => void; side: 'left' | 'right';
-}) {
-  return (
-    <Pressable accessibilityRole="button" accessibilityLabel={label}
-      onPress={() => { buzz(); onPress(); fireAd(label); }}
-      style={{
-        position: 'absolute', bottom: 8, zIndex: 30,
-        left: side === 'left' ? 8 : undefined,
-        right: side === 'right' ? 8 : undefined,
-        backgroundColor: 'rgba(255,255,255,0.88)', borderRadius: 999,
-        borderWidth: 1.5, borderColor: 'rgba(18,165,150,0.45)',
-        paddingVertical: 3, paddingHorizontal: 10,
-      }}>
-      <Text style={{ fontFamily: FONT, fontSize: 10.5, color: '#0B4A57' }}>{label}</Text>
-    </Pressable>
   );
 }
 
@@ -221,7 +139,7 @@ function PadBtn({ label, onPress, size = 52, children }: {
       accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={4}
       onPressIn={() => spring(0.88)} onPressOut={() => spring(1)}>
       <Animated.View style={[styles.padBtn, { width: size, height: size * 0.86, transform: [{ scale: s }] }]}>
-        <LinearGradient colors={['#FFFFFF', '#FFF9EC', '#FFE9C9']}
+        <LinearGradient colors={[shade('#17A2B0', 0.42), '#12808F', shade('#0B5563', -0.25)]}
           start={{ x: 0, y: 0 }} end={{ x: 0.6, y: 1 }} style={StyleSheet.absoluteFill} />
         <Gloss w={size} h={size * 0.86} opacity={0.5} />
         <View pointerEvents="none" style={styles.padLip} />
@@ -252,12 +170,7 @@ const DIR_NAME = ['up', 'down', 'left', 'right'];
 /* reach a dead board. Every generated puzzle is also run through     */
 /* solveArrowPuzzle() before it is dealt.                             */
 /*                                                                    */
-/* Level scaling (level = prog.level, capped at 57): early boards are
- * short/simple, late boards long + complicated (Jad):
- *   L1  10x14, ~24 arrows, avg len ~4.5, max 7
- *   L20 11x16, avg len ~6, max 10
- *   L40 13x18, avg len ~7.6, max 13
- *   L57 14x21, ~28 arrows, avg len ~9, max 16, ~86% filled */
+/* Level scaling (level = prog.level, capped at 57):                  */
 /*   L1  10x14, 22 arrows, avg len ~5.1, ~80% filled                  */
 /*   L10 10x15, 23 arrows, avg len ~5.3                               */
 /*   L20 11x16, 25 arrows, avg len ~5.6                               */
@@ -269,10 +182,7 @@ const DIR_NAME = ['up', 'down', 'left', 'right'];
 
 type ArrowPath = { id: number; cells: number[]; dir: Dir; color: string };
 type ArrowPuzzle = { cols: number; rows: number; arrows: ArrowPath[]; level: number };
-// Render-18 rainbow, hues spread around the wheel (index order is
-// roughly hue order) so the colouring pass can keep touching arrows
-// far apart in hue, not merely different.
-const ARROW_COLORS = ['#FF6B6B', '#FF8A3D', '#FFC93C', '#8BD450', '#3ED97E', '#14C8B8', '#4AA8FF', '#7C8CFF', '#A78BFA', '#FF7EB6'];
+const ARROW_COLORS = [V.cyan, V.orange, V.pink, V.green, V.gold, V.purple, V.blue, V.teal];
 const ARROW_FREE_HINTS = 2;
 
 function arrowConfig(level: number) {
@@ -280,11 +190,11 @@ function arrowConfig(level: number) {
   const t = (L - 1) / 56;
   const cols = 10 + Math.min(4, Math.floor((L - 1) / 11));
   const rows = 14 + Math.min(7, Math.floor((L - 1) / 8));
-  const fill = 0.78 + 0.08 * t;
-  const avgLen = 4.5 + 4.5 * t; // Jad: long complicated paths as levels progress
+  const fill = 0.8 + 0.06 * t;
+  const avgLen = 5 + 2 * t;
   const targetCells = Math.round(cols * rows * fill);
   const count = Math.round(targetCells / avgLen);
-  return { level: L, cols, rows, targetCells, count, lenMin: Math.round(3 + 3 * t), lenMax: Math.round(7 + 9 * t) };
+  return { level: L, cols, rows, targetCells, count, lenMin: 4, lenMax: Math.round(8 + 3 * t) };
 }
 
 /** Cells in the straight ray from a head cell to the board edge. */
@@ -515,54 +425,18 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
     // of target is still dense and fully solvable.
     if (Date.now() - started > 450 && best.length >= count - 2) break;
   }
-  // Colour greedily: each arrow takes the colour whose hue sits
-  // farthest from every already-coloured arrow it touches (palette
-  // index is hue order, so index distance is hue distance), with a
-  // usage penalty so the whole rainbow gets used. Touching arrows
-  // therefore never share a colour and rarely sit in neighbouring
-  // hues (teal-on-green, orange-on-yellow) that merge visually.
+  // Colour greedily so touching arrows rarely share a colour.
   const occAll = new Map<number, number>();
   best.forEach((a, id) => a.cells.forEach((c) => occAll.set(c, id)));
-  const neighbours: Set<number>[] = best.map(() => new Set<number>());
-  best.forEach((a, id) => {
-    a.cells.forEach((c) => {
-      const cx = c % cols;
-      const cy = Math.floor(c / cols);
-      for (let k = 0; k < 4; k++) {
-        const ax = cx + DELTA[k].x;
-        const ay = cy + DELTA[k].y;
-        if (ax < 0 || ax >= cols || ay < 0 || ay >= rows) continue;
-        const nid = occAll.get(ay * cols + ax);
-        if (nid !== undefined && nid !== id) neighbours[id].add(nid);
-      }
-    });
+  const usage = new Map<string, number>();
+  const arrows: ArrowPath[] = best.map((a, id) => {
+    const ranked = shuffle(ARROW_COLORS).sort(
+      (p, q) => (usage.get(p) || 0) - (usage.get(q) || 0),
+    );
+    const color = ranked[0];
+    usage.set(color, (usage.get(color) || 0) + 1);
+    return { id, cells: a.cells, dir: a.dir, color };
   });
-  const usage = new Array<number>(ARROW_COLORS.length).fill(0);
-  const colorIdx = new Array<number>(best.length).fill(-1);
-  // Most-connected arrows first: they have the fewest good choices.
-  const colourOrder = best.map((_, id) => id)
-    .sort((p, q) => neighbours[q].size - neighbours[p].size);
-  colourOrder.forEach((id) => {
-    const taken = [...neighbours[id]]
-      .map((nid) => colorIdx[nid]).filter((ci) => ci >= 0);
-    let bestCi = 0;
-    let bestScore = -Infinity;
-    for (let ci = 0; ci < ARROW_COLORS.length; ci++) {
-      const hueDist = taken.length
-        ? Math.min(...taken.map((t) => {
-          const d = Math.abs(t - ci);
-          return Math.min(d, ARROW_COLORS.length - d);
-        }))
-        : ARROW_COLORS.length / 2;
-      const score = hueDist * 10 - usage[ci] * 3 + Math.random() * 4;
-      if (score > bestScore) { bestScore = score; bestCi = ci; }
-    }
-    colorIdx[id] = bestCi;
-    usage[bestCi]++;
-  });
-  const arrows: ArrowPath[] = best.map((a, id) => ({
-    id, cells: a.cells, dir: a.dir, color: ARROW_COLORS[colorIdx[id]],
-  }));
   // Second pass: recolour any arrow that ended up matching a touching
   // neighbour, if a spare colour exists.
   const byIdColor = new Map(arrows.map((a) => [a.id, a]));
@@ -589,35 +463,15 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
   });
   const puzzle: ArrowPuzzle = { cols, rows, arrows, level: cfg.level };
   // Verify with the solver; reverse construction guarantees this
-  // passes, but never deal a board the solver cannot clear, and
-  // never deal a near-empty board (win only fires on the last slide,
-  // so an empty board would be unwinnable). Retry a bounded number
-  // of times, then fall back to a simple board that is solvable by
-  // construction: straight arrows on alternate rows, heads at the
-  // right edge pointing out, so every head ray is already clear.
-  const solved = arrows.length >= 8 && solveArrowPuzzle(puzzle) !== null;
-  if ((!solved || arrows.length < count - 4) && depth < 6) {
-    return genArrows(level, depth + 1);
-  }
-  if (!solved) {
-    const fb: ArrowPath[] = [];
-    for (let y = 0; y < rows; y += 2) {
-      const cells = [cols - 4, cols - 3, cols - 2, cols - 1].map((x) => y * cols + x);
-      fb.push({ id: fb.length, cells, dir: 3, color: ARROW_COLORS[fb.length % ARROW_COLORS.length] });
-    }
-    return { cols, rows, arrows: fb, level: cfg.level };
-  }
+  // passes, but never deal a board the solver cannot clear.
+  // Bounded: unbounded recursion here would freeze/crash the game if
+  // generation ever produced an unsolvable board repeatedly.
+  if (!solveArrowPuzzle(puzzle) && depth < 3) return genArrows(level, depth + 1);
   return puzzle;
 }
 
-/** One winding rainbow arrow: smooth chunky tube with a big head,
- *  as in render 18. The body is drawn as straight runs joined by
- *  round joints (not per-cell capsules), so bends are one continuous
- *  tube with no scalloped seams. Layers, back to front: warm cast
- *  shadow, deep outline, saturated body, light crest band, dark
- *  lower band, white gloss streak, then the arrowhead (shadow,
- *  outline, face, lighter core, tip gloss). Light always comes from
- *  the top-left of the screen, whichever way a run travels.
+/** One winding candy arrow: slim rounded body with white candy dots,
+ *  gloss highlight and a small round-cornered head with a cute face.
  *  exitT (0..1) slides it out head-first, body following its path. */
 const ArrowShape = React.memo(function ArrowShape({ arrow, cols, rows, cell, tone, exitT, ghost = false }: {
   arrow: ArrowPath; cols: number; rows: number; cell: number;
@@ -656,150 +510,194 @@ const ArrowShape = React.memo(function ArrowShape({ arrow, cols, rows, cell, ton
   }
   const px = pts.map((p) => ({ x: p.x * cell, y: p.y * cell }));
   const color = tone === 'hint' ? V.gold : tone === 'blocked' ? V.red : arrow.color;
-  // Tube ~0.67 of a cell (render 18): chunky, but a clear cream
-  // channel stays between neighbouring arrows so each one reads as
-  // its own arrow instead of merging into its neighbours.
-  const thick = cell * (tone === 'hint' ? 0.46 : 0.38); // Jad: slimmer, solid, organized (was 0.67 fat)
-  // Compress collinear cell points into straight runs; joints remain
-  // only at the tail, the bends and the head.
-  const joints = [px[0]];
-  for (let i = 1; i < px.length - 1; i++) {
-    const ax = px[i].x - px[i - 1].x;
-    const ay = px[i].y - px[i - 1].y;
-    const bx = px[i + 1].x - px[i].x;
-    const by = px[i + 1].y - px[i].y;
-    if (Math.abs(ax * by - ay * bx) > 0.01 || ax * bx + ay * by <= 0) joints.push(px[i]);
-  }
-  joints.push(px[px.length - 1]);
-  const runs: { key: number; mx: number; my: number; len: number; ang: number; perpX: number; perpY: number }[] = [];
-  for (let i = 0; i < joints.length - 1; i++) {
-    const p = joints[i];
-    const q = joints[i + 1];
+  // Slim candy body (was 0.52 of a cell): breathing room between the
+  // dense winding arrows so each path reads on its own.
+  const thick = cell * (tone === 'hint' ? 0.42 : 0.34);
+  const segs = [];
+  for (let i = 0; i < px.length - 1; i++) {
+    const p = px[i];
+    const q = px[i + 1];
     const len = Math.hypot(q.x - p.x, q.y - p.y);
     if (len < 0.5) continue;
-    const ux = (q.x - p.x) / len;
-    const uy = (q.y - p.y) / len;
-    // Perpendicular pointing to the shaded side (screen down/right);
-    // the gloss side is its opposite (screen up/left) for every run.
-    let perpX = -uy;
-    let perpY = ux;
-    if (perpY < -0.001 || (Math.abs(perpY) <= 0.001 && perpX < 0)) {
-      perpX = -perpX;
-      perpY = -perpY;
-    }
-    runs.push({
-      key: i, mx: (p.x + q.x) / 2, my: (p.y + q.y) / 2, len,
-      ang: (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI, perpX, perpY,
+    segs.push({
+      key: i,
+      mx: (p.x + q.x) / 2,
+      my: (p.y + q.y) / 2,
+      len,
+      ang: (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI,
+      perpX: -(q.y - p.y) / len,
+      perpY: (q.x - p.x) / len,
     });
   }
   const headPt = px[px.length - 1];
-  const headCx = headPt.x + DELTA[arrow.dir].x * cell * 0.3;
-  const headCy = headPt.y + DELTA[arrow.dir].y * cell * 0.3;
-  // Head ~1.55x the tube width (render 18), so direction reads at a
-  // glance even on the densest high-level boards.
-  const headW = cell * 0.68;
-  const headLen = headW * 0.82;
+  const headCx = headPt.x + DELTA[arrow.dir].x * cell * 0.14;
+  const headCy = headPt.y + DELTA[arrow.dir].y * cell * 0.14;
+  const headSize = cell * 0.66;
+  // Gentle squash-and-stretch while escaping: stretches along travel
+  // mid-slide, settles back as it leaves. Static arrows stay still.
   const stretch = exitT !== null ? 1 + Math.sin(Math.min(1, exitT) * Math.PI) * 0.14 : 1;
   const headRot = [0, 180, 270, 90][arrow.dir];
   const triangle = (size: number, fill: string) => (
     <View style={{
       width: 0, height: 0,
       borderLeftWidth: size / 2, borderRightWidth: size / 2,
-      borderBottomWidth: size * 0.82,
+      borderBottomWidth: size * 0.84,
       borderLeftColor: 'transparent', borderRightColor: 'transparent',
       borderBottomColor: fill,
       transform: [{ rotate: `${headRot}deg` }],
     }} />
   );
-  // One tube layer at a given width/offset: run rectangles plus a
-  // round joint at every bend/tail/head, all one solid colour so the
-  // overlaps are invisible and the tube reads as a single shape.
-  const tube = (w: number, fill: string, dx: number, dy: number, prefix: string) => [
-    ...runs.map((r) => (
-      <View key={prefix + 'r' + r.key} style={{
-        position: 'absolute', left: r.mx - (r.len + 1) / 2 + dx, top: r.my - w / 2 + dy,
-        width: r.len + 1, height: w, borderRadius: Math.min(w / 2, cell * 0.12),
-        backgroundColor: fill,
-        transform: [{ rotate: `${r.ang}deg` }],
-      }} />
-    )),
-    ...joints.map((p, i) => (
-      <View key={prefix + 'j' + i} style={{
-        position: 'absolute', left: p.x - w / 2 + dx, top: p.y - w / 2 + dy,
-        width: w, height: w, borderRadius: w / 2, backgroundColor: fill,
-      }} />
-    )),
-  ];
-  // A shading band along one side of every run, inset from the bends
-  // so it fades into the joint instead of ending in a hard seam.
-  const band = (side: number, off: number, h: number, inset: number, fill: string, prefix: string) =>
-    runs.filter((r) => r.len > thick * 0.8).map((r) => {
-      const len2 = Math.max(thick * 0.4, r.len - inset);
-      return (
-        <View key={prefix + r.key} style={{
-          position: 'absolute',
-          left: r.mx + r.perpX * side * off - len2 / 2,
-          top: r.my + r.perpY * side * off - h / 2,
-          width: len2, height: h, borderRadius: h / 2, backgroundColor: fill,
-          transform: [{ rotate: `${r.ang}deg` }],
-        }} />
-      );
-    });
-  const headView = (withDetail: boolean) => (
-    <View style={{
-      position: 'absolute', left: headCx - headW / 2, top: headCy - headW / 2,
-      width: headW, height: headW, alignItems: 'center', justifyContent: 'center',
-      transform: [{ scaleX: DELTA[arrow.dir].x !== 0 ? stretch : 2 - stretch },
-        { scaleY: DELTA[arrow.dir].y !== 0 ? stretch : 2 - stretch }],
-    }}>
-      {withDetail ? (
-        <View style={{ position: 'absolute', top: cell * 0.1 }}>{triangle(headW * 1.1, 'rgba(146,110,60,0.32)')}</View>
-      ) : null}
-      {withDetail ? (
-        <View style={{ position: 'absolute' }}>{triangle(headW * 1.12, shade(color, -0.26))}</View>
-      ) : null}
-      {triangle(headW, color)}
-      {withDetail ? (
-        <View style={{
-          position: 'absolute',
-          left: headW / 2 - headW * 0.31 + DELTA[arrow.dir].x * headLen * 0.1,
-          top: headW / 2 - headW * 0.31 + DELTA[arrow.dir].y * headLen * 0.1,
-          width: headW * 0.62, height: headW * 0.62,
-          alignItems: 'center', justifyContent: 'center', opacity: 0.9,
-        }}>
-          {triangle(headW * 0.62, shade(color, 0.26))}
-        </View>
-      ) : null}
-      {withDetail ? (
-        <View style={{
-          position: 'absolute',
-          left: headW / 2 + DELTA[arrow.dir].x * headLen * 0.2 - cell * 0.16,
-          top: headW / 2 + DELTA[arrow.dir].y * headLen * 0.2 - cell * 0.15,
-          width: headW * 0.3, height: headW * 0.16, borderRadius: headW * 0.08,
-          backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-18deg' }],
-        }} />
-      ) : null}
-    </View>
-  );
   if (ghost) {
     return (
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        {tube(thick, color, 0, 0, 'g')}
-        {headView(false)}
+        {segs.map((s) => (
+          <View key={'g' + s.key} style={{
+            position: 'absolute', left: s.mx - s.len / 2, top: s.my - thick / 2,
+            width: s.len, height: thick, borderRadius: thick / 2,
+            backgroundColor: color,
+            transform: [{ rotate: `${s.ang}deg` }],
+          }} />
+        ))}
+        <View style={{
+          position: 'absolute', left: headCx - headSize / 2, top: headCy - headSize / 2,
+          width: headSize, height: headSize,
+          alignItems: 'center', justifyContent: 'center',
+        }}>
+          {triangle(headSize, color)}
+        </View>
       </View>
     );
   }
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-      {tone === 'hint' ? tube(thick + cell * 0.3, '#FFE3A1', 0, 0, 'glow') : null}
-      {/* cast shadow: solid warm tan, so run/joint overlaps never
-          double-darken into seams */}
-      {tube(thick + cell * 0.05, '#EAD9BC', cell * 0.03, cell * 0.1, 'cast')}
-      {/* deep outline */}
-      {tube(thick + cell * 0.09, shade(color, -0.27), 0, 0, 'out')}
-      {/* saturated body */}
-      {tube(thick, color, 0, 0, 'body')}
-      {headView(true)}
+      {tone === 'hint' ? segs.map((s) => (
+        <View key={'glow' + s.key} style={{
+          position: 'absolute', left: s.mx - s.len / 2, top: s.my - (thick + 10) / 2,
+          width: s.len, height: thick + 10, borderRadius: (thick + 10) / 2,
+          backgroundColor: alpha(V.gold, 0.38),
+          transform: [{ rotate: `${s.ang}deg` }],
+        }} />
+      )) : null}
+      {segs.map((s) => (
+        <View key={'out' + s.key} style={{
+          position: 'absolute', left: s.mx - s.len / 2, top: s.my - (thick + 2.4) / 2,
+          width: s.len, height: thick + 2.4, borderRadius: (thick + 2.4) / 2,
+          backgroundColor: shade(color, -0.4),
+          transform: [{ rotate: `${s.ang}deg` }],
+        }} />
+      ))}
+      {segs.map((s) => (
+        <View key={'body' + s.key} style={{
+          position: 'absolute', left: s.mx - s.len / 2, top: s.my - thick / 2,
+          width: s.len, height: thick, borderRadius: thick / 2,
+          backgroundColor: color,
+          transform: [{ rotate: `${s.ang}deg` }],
+        }} />
+      ))}
+      {/* soft under-shade so the slim body still feels round */}
+      {segs.map((s) => (
+        <View key={'sh' + s.key} style={{
+          position: 'absolute',
+          left: s.mx - s.perpX * thick * 0.24 - s.len / 2,
+          top: s.my - s.perpY * thick * 0.24 - thick * 0.13,
+          width: s.len, height: thick * 0.26, borderRadius: thick * 0.13,
+          backgroundColor: 'rgba(0,0,0,0.18)',
+          transform: [{ rotate: `${s.ang}deg` }],
+        }} />
+      ))}
+      {segs.map((s) => (
+        <View key={'hi' + s.key} style={{
+          position: 'absolute',
+          left: s.mx + s.perpX * thick * 0.2 - s.len / 2,
+          top: s.my + s.perpY * thick * 0.2 - thick * 0.11,
+          width: s.len, height: thick * 0.22, borderRadius: thick * 0.11,
+          backgroundColor: 'rgba(255,255,255,0.55)',
+          transform: [{ rotate: `${s.ang}deg` }],
+        }} />
+      ))}
+      {px.slice(0, -1).map((p, i) => (
+        <View key={'joint' + i} style={{
+          position: 'absolute', left: p.x - thick / 2, top: p.y - thick / 2,
+          width: thick, height: thick, borderRadius: thick / 2,
+          backgroundColor: color,
+        }} />
+      ))}
+      {/* candy dots sprinkled along the body (skip the head cell) */}
+      {px.slice(0, -1).map((p, i) => (
+        <View key={'dot' + i} style={{
+          position: 'absolute',
+          left: p.x - thick * 0.13 + (i % 2 ? thick * 0.1 : -thick * 0.1),
+          top: p.y - thick * 0.13 + (i % 2 ? -thick * 0.08 : thick * 0.08),
+          width: thick * 0.26, height: thick * 0.26, borderRadius: thick * 0.13,
+          backgroundColor: 'rgba(255,255,255,0.75)',
+        }} />
+      ))}
+      {/* tail cap dot */}
+      <View style={{
+        position: 'absolute', left: px[0].x - thick * 0.16, top: px[0].y - thick * 0.16,
+        width: thick * 0.32, height: thick * 0.32, borderRadius: thick * 0.16,
+        backgroundColor: 'rgba(255,255,255,0.85)',
+      }} />
+      {/* arrowhead: soft outline triangle, glossy top, cute face.
+          The face lives in a layer rotated with the head, so the eyes
+          always look toward the direction of escape. */}
+      <View style={{
+        position: 'absolute', left: headCx - headSize / 2, top: headCy - headSize / 2,
+        width: headSize, height: headSize,
+        alignItems: 'center', justifyContent: 'center',
+        shadowColor: tone === 'hint' ? V.gold : shade(color, -0.25),
+        shadowOpacity: tone === 'hint' ? 0.95 : 0.45,
+        shadowRadius: tone === 'hint' ? 12 : 4,
+        shadowOffset: { width: 0, height: 2 }, elevation: 5,
+        transform: [{ scaleX: DELTA[arrow.dir].x !== 0 ? stretch : 2 - stretch },
+          { scaleY: DELTA[arrow.dir].y !== 0 ? stretch : 2 - stretch }],
+      }}>
+        <View style={{ position: 'absolute' }}>{triangle(headSize * 1.14, shade(color, -0.4))}</View>
+        {triangle(headSize, color)}
+        <View style={{
+          position: 'absolute', width: headSize, height: headSize,
+          transform: [{ rotate: `${headRot}deg` }],
+        }}>
+          {/* gloss near the tip */}
+          <View style={{
+            position: 'absolute', left: headSize * 0.38, top: headSize * 0.16,
+            width: headSize * 0.24, height: headSize * 0.13, borderRadius: headSize * 0.07,
+            backgroundColor: 'rgba(255,255,255,0.65)', transform: [{ rotate: '-18deg' }],
+          }} />
+          {/* eyes looking toward the tip */}
+          {[-1, 1].map((side) => (
+            <View key={side} style={{
+              position: 'absolute', top: headSize * 0.44,
+              left: headSize * (side < 0 ? 0.3 : 0.58),
+              width: headSize * 0.13, height: headSize * 0.17,
+              borderRadius: headSize * 0.07, backgroundColor: '#12303E',
+              overflow: 'hidden',
+            }}>
+              <View style={{
+                position: 'absolute', left: '18%', top: '10%',
+                width: '42%', height: '34%', borderRadius: 999, backgroundColor: '#FFFFFF',
+              }} />
+            </View>
+          ))}
+          {/* blush */}
+          {[-1, 1].map((side) => (
+            <View key={'b' + side} style={{
+              position: 'absolute', top: headSize * 0.62,
+              left: headSize * (side < 0 ? 0.2 : 0.68),
+              width: headSize * 0.14, height: headSize * 0.08, borderRadius: headSize * 0.04,
+              backgroundColor: 'rgba(255,120,160,0.55)',
+            }} />
+          ))}
+          {/* smile */}
+          <View style={{
+            position: 'absolute', left: headSize * 0.42, top: headSize * 0.56,
+            width: headSize * 0.16, height: headSize * 0.16, borderRadius: headSize * 0.08,
+            borderWidth: Math.max(1.2, headSize * 0.045), borderColor: '#12303E',
+            borderTopColor: 'transparent', borderLeftColor: 'transparent',
+            borderRightColor: 'transparent',
+          }} />
+        </View>
+      </View>
     </View>
   );
 });
@@ -871,7 +769,7 @@ function ArrowSlideLayer({ arrow, cols, rows, cell, boardW, boardH, duration, re
 /** Drawn hearts (no emoji): two lobes + a rotated square point. */
 function Hearts({ hearts }: { hearts: number }) {
   const heart = (filled: boolean, key: number) => {
-    const fill = filled ? '#FF5A6E' : '#F6DCE2';
+    const fill = filled ? '#FF5A6E' : 'rgba(255,255,255,0.2)';
     return (
       <View key={key} style={{ width: 17, height: 16 }}>
         <View style={{
@@ -897,32 +795,24 @@ function Hearts({ hearts }: { hearts: number }) {
   };
   return (
     <View style={{
-      flexDirection: 'row', alignItems: 'center', gap: 3,
-      backgroundColor: 'rgba(255,255,255,0.92)', borderRadius: 999,
-      borderWidth: 1.5, borderColor: 'rgba(18,165,150,0.35)',
-      borderBottomColor: 'rgba(233,160,40,0.55)',
-      paddingVertical: 5, paddingHorizontal: 11,
+      backgroundColor: 'rgba(0,0,0,0.28)', borderWidth: 1.5, borderColor: C.line,
+      borderRadius: 14, paddingVertical: 6, paddingHorizontal: 12,
+      alignItems: 'center', minWidth: 76,
     }}>
-      {[0, 1, 2].map((i) => heart(i < hearts, i))}
+      <Text style={{ fontFamily: FONT, color: C.muted, fontSize: 10, letterSpacing: 1 }}>HEARTS</Text>
+      <View style={{ flexDirection: 'row', gap: 3, marginTop: 3 }}>
+        {[0, 1, 2].map((i) => heart(i < hearts, i))}
+      </View>
     </View>
   );
 }
 
-function arrowProofLevel(): number {
-  try {
-    const loc = (globalThis as { location?: { search?: string } }).location;
-    const q = new URLSearchParams(loc?.search ?? '');
-    if (q.get('proof') === '1') return Math.max(1, Math.min(57, Number(q.get('level')) || 1));
-  } catch { /* native */ }
-  return 0;
-}
 export function ArrowEscapeGame() {
   const prog = useLevel('arrowescape');
-  const [proofLevel] = useState(arrowProofLevel);
   const { noteSolve, celebrate, splash } = useMotivation();
-  const { bw, width, height, compact } = useBoard(262);
-  const [levelSnap, setLevelSnap] = useState(proofLevel || 1);
-  const [puzzle, setPuzzle] = useState<ArrowPuzzle>(() => genArrows(proofLevel || 1));
+  const { bw, width, height, compact } = useBoard(300);
+  const [levelSnap, setLevelSnap] = useState(1);
+  const [puzzle, setPuzzle] = useState<ArrowPuzzle>(() => genArrows(1));
   const [alive, setAlive] = useState<number[]>(() => puzzle.arrows.map((a) => a.id));
   const [history, setHistory] = useState<number[]>([]);
   const [moves, setMoves] = useState(0);
@@ -938,7 +828,7 @@ export function ArrowEscapeGame() {
   const [slide, setSlide] = useState<{ id: number; reverse: boolean; duration: number; seq: number } | null>(null);
   const [won, setWon] = useState(false);
   const [over, setOver] = useState(false);
-  const [msg, setMsg] = useState('Tap an arrow with a clear path out!');
+  const [msg, setMsg] = useState('Tap an arrow whose head has a clear run to the edge!');
   const lockRef = useRef(false);
   const advancingRef = useRef(false);
   const hintBusyRef = useRef(false);
@@ -958,7 +848,7 @@ export function ArrowEscapeGame() {
     setFreeHints(ARROW_FREE_HINTS); setHintsUsed(0);
     setHintId(null); setBlockedId(null); setSlide(null);
     setWon(false); setOver(false);
-    setMsg('Tap an arrow with a clear path out!');
+    setMsg('Tap an arrow whose head has a clear run to the edge!');
     lockRef.current = false;
     advancingRef.current = false;
     winAwardedRef.current = false;
@@ -977,7 +867,7 @@ export function ArrowEscapeGame() {
   // Level loads async: if it arrives before the player has touched the
   // opening board, re-deal at the real level instead of the level-1 board.
   useEffect(() => {
-    if (!proofLevel && prog.level > 1 && levelSnap === 1 && moves === 0 && history.length === 0 && !won) {
+    if (prog.level > 1 && levelSnap === 1 && moves === 0 && history.length === 0 && !won) {
       newPuzzle(prog.level);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1012,9 +902,6 @@ export function ArrowEscapeGame() {
     if (lockRef.current || won || over || hearts <= 0 || !aliveSet.has(a.id)) return;
     setHintId(null);
     if (!pathClear(a)) {
-      // Lock input for the shake: without this, rapid taps on a
-      // blocked arrow each cost a heart, draining all 3 in <250ms.
-      lockRef.current = true;
       const nextHearts = hearts - 1;
       setHearts(nextHearts);
       setBlockedId(a.id);
@@ -1030,8 +917,7 @@ export function ArrowEscapeGame() {
         Animated.timing(shake, { toValue: 1, duration: 70, useNativeDriver: true }),
         Animated.timing(shake, { toValue: 0, duration: 50, useNativeDriver: true }),
       ]).start(() => {
-        if (boardGenRef.current !== gen) return; // new board meanwhile (it reset the lock)
-        lockRef.current = false;
+        if (boardGenRef.current !== gen) return; // restarted/new board meanwhile
         setBlockedId((b) => (b === a.id ? null : b));
         if (nextHearts <= 0) setOver(true);
       });
@@ -1080,7 +966,7 @@ export function ArrowEscapeGame() {
       const head = a.cells[a.cells.length - 1];
       const fx = a.dir === 2 ? 0 : a.dir === 3 ? 1 : ((head % puzzle.cols) + 0.5) / puzzle.cols;
       const fy = a.dir === 0 ? 0 : a.dir === 1 ? 1 : (Math.floor(head / puzzle.cols) + 0.5) / puzzle.rows;
-      const cellPx = Math.min(bw / puzzle.cols, Math.max(300, height - (compact ? 252 : 262)) / puzzle.rows);
+      const cellPx = Math.min(bw / puzzle.cols, Math.max(300, height - (compact ? 300 : 306)) / puzzle.rows);
       burst('sparkle', {
         x: 0.5 + (fx - 0.5) * ((cellPx * puzzle.cols) / width),
         y: Math.max(0.05, Math.min(0.95, (216 + fy * cellPx * puzzle.rows) / height)),
@@ -1179,57 +1065,40 @@ export function ArrowEscapeGame() {
   };
 
   const { cols, rows } = puzzle;
-  // Stat row removed (shell owns LEVEL/stars/score pills): the board
-  // claims that height, hearts/left ride as a tiny in-board pill.
-  const availH = Math.max(280, height - (compact ? 232 : 242)); // info row above board included
-  const cell = Math.min((bw + 14) / cols, availH / rows);
+  const availH = Math.max(300, height - (compact ? 300 : 306));
+  const cell = Math.min(bw / cols, availH / rows);
   const boardW = cell * cols;
   const boardH = cell * rows;
   const hintLabel = freeHints > 0 ? `Hint (${freeHints})`
     : hasNoAdsEntitlement() ? 'Hint' : 'Hint · Ad';
   return (
     <View style={styles.wrap}>
-      {/* message + hearts ride above the board (render 18 header),
-          never covering arrows the player needs to read/tap */}
-      <View style={{
-        flexDirection: 'row', alignItems: 'center', gap: 8, width: boardW, height: 30,
-      }}>
-        <View style={{
-          flex: 1, backgroundColor: 'rgba(255,255,255,0.9)', borderRadius: 999,
-          borderWidth: 1.5, borderColor: 'rgba(18,165,150,0.35)',
-          paddingVertical: 4, paddingHorizontal: 12,
-        }}>
-          <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 11, color: '#0B4A57' }}>{msg}</Text>
-        </View>
+      <View style={{ width: bw }}><LevelBar gameId="arrowescape" /></View>
+      <Row>
         <Hearts hearts={hearts} />
-        <View style={{
-          backgroundColor: 'rgba(255,255,255,0.9)', borderRadius: 999,
-          borderWidth: 1.5, borderColor: 'rgba(233,160,40,0.45)',
-          paddingVertical: 5, paddingHorizontal: 10,
-        }}>
-          <Text style={{ fontFamily: FONT, fontSize: 11, color: '#0B4A57' }}>{alive.length} left</Text>
-        </View>
-      </View>
+        <Pill label="LEFT" value={alive.length} />
+        <Pill label="MOVES" value={moves} />
+      </Row>
       <View style={[styles.board, { width: boardW, height: boardH }]}>
-        {/* warm cream tray like render 18: no grid, no texture dots —
-            the chunky arrows are the picture. Sparse gold/lavender
-            sparkles only in the empty channels. */}
-        <LinearGradient colors={['#FFFDF4', '#FFF6E0', '#FFEDD2']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.7, y: 1 }} style={StyleSheet.absoluteFill} />
-        {Array.from({ length: 22 }, (_, i) => {
-          const sz = 2 + hash01(i, 31) * 3;
-          return (
-            <View key={'sp' + i} pointerEvents="none" style={{
-              position: 'absolute', left: hash01(i, 32) * boardW, top: hash01(i, 33) * boardH,
-              width: sz, height: sz, borderRadius: sz / 2,
-              backgroundColor: i % 3 ? 'rgba(255,184,0,0.4)' : 'rgba(167,139,250,0.4)',
-            }} />
-          );
-        })}
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: 5, top: 5, right: 5, bottom: 5, borderRadius: 25,
-          borderWidth: 2, borderColor: 'rgba(233,190,110,0.35)',
-        }} />
+        <Backdrop colors={['#123B6E', '#0B3A5C', '#072A44']} w={boardW} h={boardH} />
+        {/* Textured surface + glass sheen over the backdrop, under the
+            arrows (first child would hide under the opaque backdrop).
+            Board clips (overflow hidden, radius 27); pointerEvents none
+            inside both, so tap targets above are untouched. */}
+        <BoardTexture tint="rgba(140,225,255,0.07)" radius={27} />
+        <GlassShine radius={27} />
+        {Array.from({ length: cols - 1 }, (_, i) => (
+          <View key={'gv' + i} pointerEvents="none" style={{
+            position: 'absolute', left: (i + 1) * cell, top: 0, width: 1, height: boardH,
+            backgroundColor: 'rgba(160,225,255,0.07)',
+          }} />
+        ))}
+        {Array.from({ length: rows - 1 }, (_, i) => (
+          <View key={'gh' + i} pointerEvents="none" style={{
+            position: 'absolute', left: 0, top: (i + 1) * cell, width: boardW, height: 1,
+            backgroundColor: 'rgba(160,225,255,0.07)',
+          }} />
+        ))}
         {puzzle.arrows.filter((a) => aliveSet.has(a.id) && slide?.id !== a.id).map((a) => {
           const tone = blockedId === a.id ? 'blocked' : hintId === a.id ? 'hint' : 'normal';
           return (
@@ -1263,23 +1132,31 @@ export function ArrowEscapeGame() {
               }} />
           )),
         )}
-        <CornerPill label={over ? 'Retry' : 'Restart'} side="left" onPress={restart} />
-        <CornerPill label="New" side="right"
-          onPress={() => { playGameSound('arrowescape', 'flip'); newPuzzle(prog.level); }} />
         {won ? <Overlay text="All arrows escaped!" tone="gold" /> : null}
         {over ? <Overlay text="Out of hearts!" tone="red" /> : null}
         {splash}
       </View>
-      <View style={{ flexDirection: 'row', alignItems: 'flex-start', width: bw, paddingHorizontal: 4 }}>
-        <CircleBtn label="Hint" adLabel={hintLabel} disabled={won || over} onPress={hint}>
-          <BulbMark />
-        </CircleBtn>
-        <View style={{ width: 12 }} />
-        <CircleBtn label="Undo" adLabel="Undo" disabled={!history.length || won || over} onPress={undo}>
-          <RotateMark dir="left" size={30} color="#0E9C8F" />
-        </CircleBtn>
-        <NextPill enabled={won} onPress={nextLevel} />
-      </View>
+      <Text style={[styles.msg, { width: bw }]} numberOfLines={1}>{msg}</Text>
+      <Row>
+        <Btn label="Undo" small disabled={!history.length || won || over} onPress={undo} />
+        <Btn label={hintLabel} small disabled={won || over} onPress={hint} />
+        {won ? (
+          <>
+            <Btn label="New" small
+              onPress={() => { playGameSound('arrowescape', 'flip'); newPuzzle(prog.level); }} />
+            <Btn label="Next Level" small gold onPress={nextLevel} />
+          </>
+        ) : (
+          <>
+            <Btn label={over ? 'Retry' : 'Restart'} small gold={over} onPress={restart} />
+            <Btn label="New" small
+              onPress={() => { playGameSound('arrowescape', 'flip'); newPuzzle(prog.level); }} />
+          </>
+        )}
+      </Row>
+      {height >= 880 ? (
+        <Text style={styles.sub}>Arrows slide out head-first, body following the path. Blocked taps cost a heart.</Text>
+      ) : null}
     </View>
   );
 }
@@ -1301,25 +1178,20 @@ type Maze = {
 /**
  * Level scaling (level = prog.level): the maze grows in bands and
  * loops get rarer, so coverage needs more planning.
- *   L1-7 11x19 · L8-14 11x21 · L15-21 13x21 · L22-28 13x23
- *   L29-35 15x23 · L36-57+ 15x25 (taller portrait board filling
- *   the screen like render 19, denser wall field,
- *   render 19 — the board is the hero, not a sparse plaza)
- *   loop knock-out chance 0.025 (L1) -> 0.01 (L57): few knock-outs
- *   keep the walls dense and continuous like render 19 (open plazas
- *   read sparse/thin), and coverage stays high because defined
- *   corridors give the ball stopping points.
+ *   L1-7 9x11 · L8-14 9x13 · L15-21 11x13 · L22-28 11x15
+ *   L29-35 13x15 · L36-42 13x17 · L43-49 15x17 · L50-57+ 15x19
+ *   loop knock-out chance 0.28 (L1) -> 0.16 (L57)
  */
 function mazeConfig(level: number): { cols: number; rows: number; loopChance: number } {
   const L = Math.max(1, Math.min(57, level));
   const bands: [number, number, number][] = [
-    [1, 13, 21], [8, 13, 23], [15, 15, 23], [22, 15, 25],
-    [29, 15, 25], [36, 15, 25],
+    [1, 9, 11], [8, 9, 13], [15, 11, 13], [22, 11, 15],
+    [29, 13, 15], [36, 13, 17], [43, 15, 17], [50, 15, 19],
   ];
-  let cols = 11;
-  let rows = 13;
+  let cols = 9;
+  let rows = 11;
   bands.forEach(([from, c, r]) => { if (L >= from) { cols = c; rows = r; } });
-  return { cols, rows, loopChance: 0.025 - 0.015 * ((L - 1) / 56) };
+  return { cols, rows, loopChance: 0.28 - 0.12 * ((L - 1) / 56) };
 }
 
 function slidePath(
@@ -1406,18 +1278,20 @@ function genMaze(level: number): Maze {
   return best;
 }
 
-/** One maze cell, neighbour-aware (render 19): walls are CONTINUOUS
- *  cream bars, not separated blocks — a wall cell extends flush into
- *  wall neighbours and only insets (with rounded ends) where it faces
- *  floor, with a teal extrusion lip on its exposed south face and a
- *  cast shadow. Paint likewise flows flush into painted neighbours,
- *  so the red trail is one glossy ribbon. Unpainted floor is bare
- *  saturated blue (the board itself); unreachable floor is dimmed.
- *  nb/paintNb bitmask: N=1 S=2 W=4 E=8. Memoised on those bits. */
-const MazeCell = React.memo(function MazeCell({ i, cell, isWall, isPainted, isTarget, nb, paintNb }: {
+/** One maze cell. Walls are SEPARATED rounded blocks: a clear gap of
+ *  dark board shows around every block, each block has its own top
+ *  face, side lip and drop shadow, and neighbouring blocks vary
+ *  slightly in hue — so walls never melt into one connected mass and
+ *  the pale/teal floor path reads instantly between them. Floor tiles
+ *  are wider than wall blocks (smaller inset) so the path itself
+ *  looks like the route. Memoised so roll steps only re-render the
+ *  cells that actually changed. */
+const WALL_HUES = ['#8B5CF6', '#7C5CFC', '#9668F0', '#6D6BF2', '#845EF7'];
+const MazeCell = React.memo(function MazeCell({ i, cell, isWall, isPainted, isTarget }: {
   i: number; cell: number; isWall: boolean; isPainted: boolean; isTarget: boolean;
-  nb: number; paintNb: number;
 }) {
+  // Fresh paint spreads in (scale + fade on the native driver)
+  // instead of popping on the frame the ball crosses the cell.
   const paintPop = useRef(new Animated.Value(1)).current;
   const wasPainted = useRef(isPainted);
   useEffect(() => {
@@ -1430,222 +1304,209 @@ const MazeCell = React.memo(function MazeCell({ i, cell, isWall, isPainted, isTa
     wasPainted.current = isPainted;
   }, [isPainted, paintPop]);
   if (isWall) {
-    const n = !!(nb & 1), so = !!(nb & 2), w = !!(nb & 4), e = !!(nb & 8);
-    // Thick cream bars (render 19): the wall OVERFLOWS its cell into
-    // exposed floor by 22% a side, so walls are ~1.44 cells thick and
-    // corridors narrow to ~0.56 cell — carved channels between chunky
-    // joined bars, not equal tiles on a grid (round-2 read inverted:
-    // wide saturated-blue channels, thin checker-cream walls). Walls
-    // render in a pass above floor/paint, so the overflow tucks the
-    // trail under them.
-    const over = cell * 0.26;
-    const lip = so ? 0 : cell * 0.23; // deep teal extrusion underside (3D wall, render 19)
-    const lipR = e ? 0 : cell * 0.12; // teal east face
-    const rEnd = cell * 0.34, rJoin = 0; // flush joins: no scalloped seams
-    const radii = {
-      borderTopLeftRadius: !n && !w ? rEnd : rJoin,
-      borderTopRightRadius: !n && !e ? rEnd : rJoin,
-      borderBottomLeftRadius: !so && !w ? rEnd : rJoin,
-      borderBottomRightRadius: !so && !e ? rEnd : rJoin,
-    };
+    const hue = WALL_HUES[Math.floor(hash01(i, 21) * WALL_HUES.length) % WALL_HUES.length];
+    const inset = Math.max(2.5, cell * 0.13); // the separating gap
+    const lip = Math.max(2, cell * 0.13);
+    const r = cell * 0.3;
     return (
-      <View pointerEvents="none" style={{
-        position: 'absolute',
-        left: w ? 0 : -over, right: e ? 0 : -over,
-        top: n ? 0 : -over, bottom: so ? 0 : -over,
-        ...radii,
-        backgroundColor: '#1FA396',
-        // No per-cell shadow/elevation: it stamped a seam line across
-        // every joined wall. One cast-shadow pass under all walls
-        // (in the board render) shadows the union instead.
-      }}>
-        <View style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, ...radii, overflow: 'hidden' }}>
-        {/* teal extrusion, visible as the bottom lip + exposed ends */}
-        <LinearGradient colors={['#45DEC9', '#1FA396', '#0E7A6E']}
-          start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }} style={StyleSheet.absoluteFill} />
-        {/* cream top face: SOLID, not a per-cell gradient — the
-            repeating gradient stamped a checker pattern across joined
-            walls (round-2), breaking the continuous-bar read. */}
+      <View style={{ flex: 1, padding: inset }}>
+        {/* drop shadow pool under the block */}
+        <View pointerEvents="none" style={{
+          position: 'absolute', left: inset + 1, right: inset - 1,
+          top: inset + lip + 2, bottom: inset - 2,
+          borderRadius: r, backgroundColor: 'rgba(0,0,0,0.45)',
+        }} />
         <View style={{
-          position: 'absolute', left: 0, right: lipR, top: 0, bottom: lip,
-          ...radii, overflow: 'hidden', backgroundColor: '#FFF6DE',
+          flex: 1, borderRadius: r, backgroundColor: shade(hue, -0.58),
+          shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 4,
+          shadowOffset: { width: 0, height: 3 }, elevation: 4,
         }}>
-          {/* bevel: bright top edge, warm shade rolling into the lip,
-              so joined bars read as one thick 3D wall, not flat cream */}
-          {!n ? <View style={{ position: 'absolute', left: 0, right: 0, top: 0, height: cell * 0.1, backgroundColor: 'rgba(255,255,255,0.95)' }} /> : null}
-          {!w ? <View style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: cell * 0.07, backgroundColor: 'rgba(255,255,255,0.55)' }} /> : null}
-          {!so ? <View style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: cell * 0.16, backgroundColor: 'rgba(214,178,110,0.5)' }} /> : null}
-          {!e ? <View style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: cell * 0.09, backgroundColor: 'rgba(214,178,110,0.45)' }} /> : null}
-        </View>
+          <LinearGradient colors={[shade(hue, 0.52), hue, shade(hue, -0.3)]}
+            start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }}
+            style={{
+              position: 'absolute', left: 0, right: 0, top: 0, bottom: lip,
+              borderRadius: r, overflow: 'hidden',
+              borderWidth: 1, borderColor: 'rgba(235,228,255,0.65)',
+              borderBottomColor: 'rgba(40,20,90,0.55)',
+            }}>
+            {/* inset lit top face, like a rounded cushion */}
+            <LinearGradient colors={['rgba(255,255,255,0.42)', 'rgba(255,255,255,0.05)']}
+              style={{
+                position: 'absolute', top: cell * 0.06, left: cell * 0.08,
+                right: cell * 0.08, height: cell * 0.34, borderRadius: cell * 0.18,
+              }} />
+            <View pointerEvents="none" style={{
+              position: 'absolute', top: cell * 0.13, left: cell * 0.16,
+              width: cell * 0.15, height: cell * 0.09, borderRadius: cell * 0.05,
+              backgroundColor: 'rgba(255,255,255,0.8)',
+            }} />
+            {/* tiny gem stud so each block reads as its own piece */}
+            <View pointerEvents="none" style={{
+              position: 'absolute', bottom: cell * 0.1, alignSelf: 'center',
+              width: Math.max(2.5, cell * 0.09), height: Math.max(2.5, cell * 0.09),
+              borderRadius: cell * 0.05, backgroundColor: 'rgba(255,233,168,0.75)',
+            }} />
+          </LinearGradient>
         </View>
       </View>
     );
   }
   if (isPainted) {
-    const n = !!(paintNb & 1), so = !!(paintNb & 2), w = !!(paintNb & 4), e = !!(paintNb & 8);
-    const inset = cell * 0.12; // ribbon ~0.76 cell wide, glossy red trail (render 19)
-    const rEnd = cell * 0.38, rJoin = cell * 0.04;
     return (
-      <Animated.View pointerEvents="none" style={{
-        position: 'absolute',
-        left: w ? 0 : inset, right: e ? 0 : inset,
-        top: n ? 0 : inset, bottom: so ? 0 : inset,
-        borderTopLeftRadius: !n && !w ? rEnd : rJoin,
-        borderTopRightRadius: !n && !e ? rEnd : rJoin,
-        borderBottomLeftRadius: !so && !w ? rEnd : rJoin,
-        borderBottomRightRadius: !so && !e ? rEnd : rJoin,
-        opacity: paintPop.interpolate({ inputRange: [0, 1], outputRange: [0.3, 1] }),
-        transform: [{ scale: paintPop.interpolate({ inputRange: [0, 1], outputRange: [0.7, 1] }) }],
-        backgroundColor: '#C93424', // dark wet edge under the gloss
+      <Animated.View style={{
+        flex: 1, padding: Math.max(1, cell * 0.045),
+        opacity: paintPop.interpolate({ inputRange: [0, 1], outputRange: [0.25, 1] }),
+        transform: [{ scale: paintPop.interpolate({ inputRange: [0, 1], outputRange: [0.55, 1] }) }],
       }}>
-        <View style={{
-          position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, overflow: 'hidden',
-          borderTopLeftRadius: !n && !w ? rEnd : rJoin,
-          borderTopRightRadius: !n && !e ? rEnd : rJoin,
-          borderBottomLeftRadius: !so && !w ? rEnd : rJoin,
-          borderBottomRightRadius: !so && !e ? rEnd : rJoin,
-        }}>
-        <LinearGradient colors={['#FF9A7A', '#FF5A4E', '#E63E2E']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }} style={StyleSheet.absoluteFill} />
-        {/* wet sheen + splatter flecks */}
-        <View style={{
-          position: 'absolute', top: cell * 0.08, left: cell * (0.08 + hash01(i, 1) * 0.4),
-          width: cell * 0.42, height: cell * 0.16, borderRadius: cell * 0.08,
-          backgroundColor: 'rgba(255,255,255,0.62)', transform: [{ rotate: '-14deg' }],
-        }} />
-        {[0, 1].map((k) => (
-          <View key={k} style={{
-            position: 'absolute',
-            left: cell * (0.15 + hash01(i, k + 2) * 0.65),
-            top: cell * (0.2 + hash01(i, k + 7) * 0.6),
-            width: cell * 0.09, height: cell * 0.09, borderRadius: cell * 0.05,
-            backgroundColor: k ? 'rgba(170,45,30,0.35)' : 'rgba(255,255,255,0.45)',
-          }} />
-        ))}
-        </View>
+        <LinearGradient colors={[shade(V.teal, 0.45), V.teal, shade('#0E9E8A', -0.2)]}
+          start={{ x: 0, y: 0 }} end={{ x: 0.8, y: 1 }}
+          style={{
+            flex: 1, borderRadius: cell * 0.3, overflow: 'hidden',
+            borderWidth: 1, borderColor: 'rgba(200,255,244,0.65)',
+            borderBottomColor: 'rgba(4,80,70,0.5)',
+          }}>
+          {/* wet-paint sheen sweeping diagonally */}
+          <LinearGradient pointerEvents="none"
+            colors={['rgba(255,255,255,0)', 'rgba(255,255,255,0.42)', 'rgba(255,255,255,0)']}
+            start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
+            style={{
+              position: 'absolute', top: -cell * 0.2, left: cell * (0.05 + hash01(i, 1) * 0.3),
+              width: cell * 0.34, height: cell * 1.4, transform: [{ rotate: '24deg' }],
+            }} />
+          {[0, 1, 2].map((k) => (
+            <View key={k} pointerEvents="none" style={{
+              position: 'absolute',
+              left: cell * (0.12 + hash01(i, k + 2) * 0.68),
+              top: cell * (0.12 + hash01(i, k + 7) * 0.68),
+              width: cell * (0.07 + hash01(i, k + 12) * 0.09),
+              height: cell * (0.07 + hash01(i, k + 12) * 0.09),
+              borderRadius: cell * 0.08,
+              backgroundColor: k === 2 ? 'rgba(4,90,80,0.35)' : 'rgba(255,255,255,0.42)',
+            }} />
+          ))}
+          <LinearGradient pointerEvents="none"
+            colors={['rgba(0,0,0,0)', 'rgba(0,60,55,0.3)']}
+            style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: cell * 0.36 }} />
+        </LinearGradient>
       </Animated.View>
     );
   }
   if (isTarget) {
-    // Bare blue corridor: only a faint guide dot, no tile.
     return (
-      <View pointerEvents="none" style={{
-        position: 'absolute', left: 0, right: 0, top: 0, bottom: 0,
-        alignItems: 'center', justifyContent: 'center',
-      }}>
-        <View style={{
-          width: Math.max(3, cell * 0.08), height: Math.max(3, cell * 0.08),
-          borderRadius: cell * 0.04, backgroundColor: 'rgba(255,255,255,0.28)',
-        }} />
+      <View style={{ flex: 1, padding: Math.max(1, cell * 0.045) }}>
+        <LinearGradient colors={['#FFF6DE', '#F7E7BE', '#EBD29E']}
+          start={{ x: 0, y: 0 }} end={{ x: 0.7, y: 1 }}
+          style={{
+            flex: 1, borderRadius: cell * 0.3, overflow: 'hidden',
+            borderWidth: 1, borderColor: 'rgba(170,128,55,0.45)',
+            borderBottomColor: 'rgba(140,100,40,0.55)',
+            alignItems: 'center', justifyContent: 'center',
+            shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 2,
+            shadowOffset: { width: 0, height: 1.5 }, elevation: 2,
+          }}>
+          <View pointerEvents="none" style={{
+            position: 'absolute', top: 1.5, left: cell * 0.14, right: cell * 0.14, height: 2,
+            borderRadius: 1, backgroundColor: 'rgba(255,255,255,0.75)',
+          }} />
+          <View pointerEvents="none" style={{
+            width: cell * 0.17, height: cell * 0.17, borderRadius: cell * 0.09,
+            backgroundColor: 'rgba(214,164,65,0.45)',
+            borderWidth: 1, borderColor: 'rgba(170,128,55,0.35)',
+          }} />
+        </LinearGradient>
       </View>
     );
   }
-  // Floor the ball can never paint: dimmed blue, clearly off-route.
+  // Floor the ball can never paint: dim stepping stone, clearly not
+  // part of the route.
   return (
-    <View pointerEvents="none" style={{
-      position: 'absolute', left: 0, right: 0, top: 0, bottom: 0,
-      backgroundColor: 'rgba(11,90,160,0.13)',
-    }} />
+    <View style={{ flex: 1, padding: Math.max(1, cell * 0.06) }}>
+      <View style={{
+        flex: 1, borderRadius: cell * 0.28,
+        backgroundColor: 'rgba(255,255,255,0.06)',
+        borderWidth: 1, borderColor: 'rgba(255,255,255,0.09)',
+      }} />
+    </View>
   );
 });
 
-/** Chunky 5-point gold star (render 19 hero): five rotated points
- *  over a round core, dark-gold outline pass + pale inner pass. */
-function GoldStar({ size }: { size: number }) {
-  const layer = (scale: number, fill: string, dy = 0) => (
-    <View pointerEvents="none" style={{
-      position: 'absolute', left: size * (1 - scale) / 2, top: size * (1 - scale) / 2 + dy,
-      width: size * scale, height: size * scale,
-    }}>
-      {[0, 1, 2, 3, 4].map((k) => (
-        <View key={k} style={{
-          position: 'absolute', left: 0, top: 0, width: size * scale, height: size * scale,
-          alignItems: 'center', transform: [{ rotate: `${k * 72}deg` }],
-        }}>
-          <View style={{
-            width: 0, height: 0,
-            borderLeftWidth: size * scale * 0.21, borderRightWidth: size * scale * 0.21,
-            borderBottomWidth: size * scale * 0.52,
-            borderLeftColor: 'transparent', borderRightColor: 'transparent',
-            borderBottomColor: fill,
-          }} />
-        </View>
-      ))}
-      <View style={{
-        position: 'absolute', left: size * scale * 0.3, top: size * scale * 0.3,
-        width: size * scale * 0.4, height: size * scale * 0.4,
-        borderRadius: size * scale * 0.2, backgroundColor: fill,
-      }} />
-    </View>
-  );
-  return (
-    <View pointerEvents="none" style={{ width: size, height: size }}>
-      {layer(1, 'rgba(160,95,0,0.45)', size * 0.05)}
-      {layer(1, '#E09A06')}
-      {layer(0.88, '#FFC93C')}
-      {layer(0.58, '#FFE27A')}
-      <View style={{
-        position: 'absolute', left: size * 0.34, top: size * 0.2,
-        width: size * 0.2, height: size * 0.11, borderRadius: size * 0.06,
-        backgroundColor: 'rgba(255,255,255,0.9)', transform: [{ rotate: '-24deg' }],
-      }} />
-    </View>
-  );
-}
-
-/** Hero paint ball (render 19): big plain glossy red sphere, a
- *  darker rolling band that rotates with travel, one strong specular
- *  highlight, ground shadow, squash on wall thump. No face. */
+/** Glossy paint ball: ground shadow, rolling stripe that rotates with
+ *  travel, cute face, and a squash when it thumps into a wall. */
 function RollerBall({ cell, angle = 0, squash = 0 }: {
   cell: number; angle?: number; squash?: number;
 }) {
-  const d = cell * 1.3; // hero ball (render 19), overlaps the channel walls
+  const d = cell * 0.8;
   return (
     <View pointerEvents="none" style={{ width: cell, height: cell, alignItems: 'center', justifyContent: 'center' }}>
       <View style={{
-        position: 'absolute', bottom: cell * 0.01, width: d * (0.88 + squash * 0.16), height: d * 0.26,
-        borderRadius: d * 0.2, backgroundColor: 'rgba(11,80,140,0.45)',
+        position: 'absolute', bottom: cell * 0.03, width: d * (0.86 + squash * 0.18), height: d * 0.24,
+        borderRadius: d * 0.2, backgroundColor: 'rgba(0,0,0,0.42)',
       }} />
-      <LinearGradient colors={['#FF9A86', '#FF5A4E', '#D63A2A']}
-        start={{ x: 0.22, y: 0 }} end={{ x: 0.85, y: 1 }}
+      <LinearGradient colors={[shade(V.pink, 0.55), V.pink, shade('#D81B60', -0.22)]}
+        start={{ x: 0.18, y: 0 }} end={{ x: 0.85, y: 1 }}
         style={{
           width: d, height: d, borderRadius: d / 2, overflow: 'hidden',
-          borderWidth: 1.5, borderColor: 'rgba(255,220,210,0.8)',
-          shadowColor: '#A02A1A', shadowOpacity: 0.55, shadowRadius: 7,
-          shadowOffset: { width: 0, height: 3 }, elevation: 7,
+          borderWidth: 2, borderColor: 'rgba(255,227,238,0.9)',
+          shadowColor: shade(V.pink, -0.2), shadowOpacity: 0.6, shadowRadius: 7,
+          shadowOffset: { width: 0, height: 3 }, elevation: 6,
+          alignItems: 'center', justifyContent: 'center',
           transform: [{ scaleX: 1 + squash * 0.16 }, { scaleY: 1 - squash * 0.18 }],
         }}>
-        {/* rolling band + paint flecks rotate as the ball travels */}
+        {/* rolling stripe + dots rotate as the ball travels */}
         <View pointerEvents="none" style={{
-          position: 'absolute', left: -d * 0.12, top: -d * 0.12, width: d * 1.24, height: d * 1.24,
+          position: 'absolute', left: -d * 0.1, top: -d * 0.1, width: d * 1.2, height: d * 1.2,
           transform: [{ rotate: `${angle}deg` }],
         }}>
+          <LinearGradient colors={['#FFFFFF', V.cream, shade(V.gold, -0.12)]}
+            start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }}
+            style={{
+              position: 'absolute', left: 0, top: d * 0.5,
+              width: d * 1.2, height: Math.max(3, cell * 0.16), opacity: 0.95,
+            }} />
           <View style={{
-            position: 'absolute', left: 0, top: d * 0.56,
-            width: d * 1.24, height: d * 0.2,
-            backgroundColor: 'rgba(190,45,30,0.45)',
+            position: 'absolute', left: d * 0.24, top: d * 0.2,
+            width: d * 0.13, height: d * 0.13, borderRadius: d * 0.07,
+            backgroundColor: 'rgba(255,255,255,0.85)',
           }} />
           <View style={{
-            position: 'absolute', left: d * 0.26, top: d * 0.3,
-            width: d * 0.12, height: d * 0.12, borderRadius: d * 0.06,
-            backgroundColor: 'rgba(255,255,255,0.55)',
-          }} />
-          <View style={{
-            position: 'absolute', right: d * 0.24, bottom: d * 0.26,
-            width: d * 0.1, height: d * 0.1, borderRadius: d * 0.05,
-            backgroundColor: 'rgba(160,35,22,0.5)',
+            position: 'absolute', right: d * 0.22, bottom: d * 0.18,
+            width: d * 0.11, height: d * 0.11, borderRadius: d * 0.06,
+            backgroundColor: 'rgba(255,255,255,0.7)',
           }} />
         </View>
-        {/* fixed specular + rim bounce light */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', top: d * 0.1, left: d * 0.16,
-          width: d * 0.36, height: d * 0.22, borderRadius: d * 0.16,
-          backgroundColor: 'rgba(255,255,255,0.92)', transform: [{ rotate: '-24deg' }],
+        {/* face stays upright while the stripe rolls beneath it */}
+        {[-1, 1].map((side) => (
+          <View key={side} style={{
+            position: 'absolute', top: d * 0.34,
+            left: d * (side < 0 ? 0.3 : 0.58),
+            width: d * 0.12, height: d * 0.16, borderRadius: d * 0.06,
+            backgroundColor: '#3A1226', overflow: 'hidden',
+          }}>
+            <View style={{
+              position: 'absolute', left: '18%', top: '10%', width: '42%', height: '34%',
+              borderRadius: 999, backgroundColor: '#FFFFFF',
+            }} />
+          </View>
+        ))}
+        {[-1, 1].map((side) => (
+          <View key={'b' + side} style={{
+            position: 'absolute', top: d * 0.54,
+            left: d * (side < 0 ? 0.18 : 0.7),
+            width: d * 0.14, height: d * 0.08, borderRadius: d * 0.04,
+            backgroundColor: 'rgba(255,170,200,0.75)',
+          }} />
+        ))}
+        <View style={{
+          position: 'absolute', left: d * 0.43, top: d * 0.5,
+          width: d * 0.14, height: d * 0.14, borderRadius: d * 0.07,
+          borderWidth: Math.max(1.2, d * 0.04), borderColor: '#3A1226',
+          borderTopColor: 'transparent', borderLeftColor: 'transparent',
+          borderRightColor: 'transparent',
         }} />
         <View pointerEvents="none" style={{
-          position: 'absolute', bottom: d * 0.06, right: d * 0.14,
-          width: d * 0.3, height: d * 0.13, borderRadius: d * 0.08,
-          backgroundColor: 'rgba(255,190,170,0.65)', transform: [{ rotate: '-20deg' }],
+          position: 'absolute', top: d * 0.08, left: d * 0.14,
+          width: d * 0.34, height: d * 0.2, borderRadius: d * 0.16,
+          backgroundColor: 'rgba(255,255,255,0.9)', transform: [{ rotate: '-24deg' }],
         }} />
       </LinearGradient>
     </View>
@@ -1758,94 +1619,22 @@ function MazeBallLayer({ anim, cell, startAngle, onPaint, onDone }: {
   );
 }
 
-/** Proof seed (?proof=1, web screenshot harness): Maze opens staged
- *  like render 19 — red ball mid-maze at the end of a glossy red
- *  paint trail, gold star clear at the home dock (round-2 had ball
- *  docked ON the star, 1% painted, no trail). The trail is a real
- *  BFS floor route from the dock, so it always threads the corridors
- *  of whatever maze was dealt. Awards/saves/advance are guarded in
- *  proof, like Helix. Evaluated per mount (SPA-added proof param). */
-function isMazeProofSeed(): boolean {
-  try {
-    const loc = (globalThis as { location?: { search?: string; hash?: string; href?: string } }).location;
-    const url = `${loc?.search ?? ''} ${loc?.hash ?? ''} ${loc?.href ?? ''}`;
-    return /[?&#]proof=(?:1|true)\b/.test(url);
-  } catch { return false; }
-}
-
-function makeMazeProof(): {
-  maze: Maze; pos: { x: number; y: number }; painted: Set<number>; moves: number;
-} {
-  const maze = genMaze(1);
-  const { cols, rows, walls } = maze;
-  // BFS over floor from the dock, remembering parents for the route.
-  const prev = new Map<number, number>();
-  const dist = new Map<number, number>([[cols + 1, 0]]);
-  const queue = [{ x: 1, y: 1 }];
-  while (queue.length) {
-    const cur = queue.shift() as { x: number; y: number };
-    const ci = cur.y * cols + cur.x;
-    for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
-      const nx = cur.x + DELTA[d].x;
-      const ny = cur.y + DELTA[d].y;
-      if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
-      const ni = ny * cols + nx;
-      if (walls[ni] || dist.has(ni)) continue;
-      dist.set(ni, (dist.get(ci) ?? 0) + 1);
-      prev.set(ni, ci);
-      queue.push({ x: nx, y: ny });
-    }
-  }
-  // Ball stops centre-right (render 19), trail long enough to read:
-  // floor cell nearest that spot with an 16-36 cell route home.
-  let bestIdx = cols + 1;
-  let bestScore = Infinity;
-  dist.forEach((d, i) => {
-    if (d < 16 || d > 36) return;
-    const x = i % cols, y = Math.floor(i / cols);
-    const score = Math.hypot(x - cols * 0.58, y - rows * 0.52) + Math.abs(d - 26) * 0.15;
-    if (score < bestScore) { bestScore = score; bestIdx = i; }
-  });
-  const route: number[] = [];
-  let cur = bestIdx;
-  while (cur !== cols + 1) {
-    route.unshift(cur);
-    cur = prev.get(cur) as number;
-  }
-  route.unshift(cols + 1);
-  // Rolls ≈ direction changes along the route.
-  let moves = 1;
-  for (let i = 2; i < route.length; i++) {
-    if (route[i] - route[i - 1] !== route[i - 1] - route[i - 2]) moves++;
-  }
-  return {
-    maze,
-    pos: { x: bestIdx % cols, y: Math.floor(bestIdx / cols) },
-    painted: new Set(route),
-    moves,
-  };
-}
-
 export function MazeRollerGame() {
-  const [PROOF] = useState(isMazeProofSeed);
-  const [proofSeed] = useState(() => (PROOF ? makeMazeProof() : null));
   const prog = useLevel('mazeroller');
   const { noteSolve, celebrate, splash } = useMotivation();
-  const { bw, width, height, compact } = useBoard(330);
+  const { bw, width, height, compact } = useBoard(368);
   const [levelSnap, setLevelSnap] = useState(1);
-  const [maze, setMaze] = useState<Maze>(() => proofSeed?.maze ?? genMaze(1));
-  const [pos, setPos] = useState(() => proofSeed?.pos ?? { x: 1, y: 1 });
+  const [maze, setMaze] = useState<Maze>(() => genMaze(1));
+  const [pos, setPos] = useState({ x: 1, y: 1 });
   // Current/last glide; per-frame ball position lives in
   // MazeBallLayer so the maze grid does not re-render at 60fps.
   const [anim, setAnim] = useState<MazeAnim | null>(null);
-  const [painted, setPainted] = useState<Set<number>>(
-    () => proofSeed?.painted ?? new Set([maze.cols + 1]),
-  );
-  const [moves, setMoves] = useState(() => proofSeed?.moves ?? 0);
+  const [painted, setPainted] = useState<Set<number>>(() => new Set([maze.cols + 1]));
+  const [moves, setMoves] = useState(0);
   const [won, setWon] = useState(false);
   const [hintDir, setHintDir] = useState<Dir | null>(null);
   const [bestMoves, setBestMoves] = useState(0);
-  const [msg, setMsg] = useState('Swipe to roll — paint every sky cell!');
+  const [msg, setMsg] = useState('Swipe to roll — paint every pale cell!');
   const rollingRef = useRef(false);
   const advancingRef = useRef(false);
   const animSeqRef = useRef(0);
@@ -1885,7 +1674,7 @@ export function MazeRollerGame() {
     setPos({ x: 1, y: 1 });
     setPainted(new Set([mz.cols + 1]));
     setMoves(0); setWon(false); setHintDir(null);
-    setMsg('Swipe to roll — paint every sky cell!');
+    setMsg('Swipe to roll — paint every pale cell!');
     advancingRef.current = false;
     // Restarting the same maze keeps milestone/win guards, so XP cannot be
     // farmed by repainting the same corridors.
@@ -1894,15 +1683,15 @@ export function MazeRollerGame() {
   /** Solved -> Next Level: advance the persistent level, then deal a
    *  fresh maze at that harder level. */
   const nextLevel = useCallback(async () => {
-    if (PROOF || advancingRef.current) return; // proof: never advance saved level
+    if (advancingRef.current) return;
     advancingRef.current = true;
     playGameSound('mazeroller', 'flip');
     const level = await prog.advance();
     startMaze(level, true);
-  }, [prog, startMaze, PROOF]);
+  }, [prog, startMaze]);
 
   useEffect(() => {
-    if (!PROOF && prog.level > 1 && levelSnap === 1 && moves === 0 && painted.size <= 1 && !won) {
+    if (prog.level > 1 && levelSnap === 1 && moves === 0 && painted.size <= 1 && !won) {
       startMaze(prog.level, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1919,7 +1708,7 @@ export function MazeRollerGame() {
       if (p >= mark && !milestonesRef.current.has(mark)) {
         milestonesRef.current.add(mark);
         crossedMark = true;
-        if (!PROOF) prog.award(5); // proof: staged trail earns nothing
+        prog.award(5);
         noteSolve();
         setMsg(`${mark}% painted — keep rolling!`);
       }
@@ -1930,7 +1719,7 @@ export function MazeRollerGame() {
       // roll's central 'success' sparkle fired in this same tick and
       // would otherwise swallow it. Skipped on the winning roll —
       // the win confetti already covers that moment.
-      const cellPx = Math.min(bw / mz.cols, Math.max(280, height - 330) / mz.rows);
+      const cellPx = Math.min(bw / mz.cols, Math.max(280, height - 372) / mz.rows);
       const fx = end ? (end.x + 0.5) / mz.cols : 0.5;
       const fy = end ? (end.y + 0.5) / mz.rows : 0.5;
       const bx = 0.5 + (fx - 0.5) * ((cellPx * mz.cols) / width);
@@ -1939,7 +1728,7 @@ export function MazeRollerGame() {
       setTimeout(() => {
         if (mazeGenRef.current !== gen) return; // restarted/new maze meanwhile
         burst('sparkle', {
-          x: bx, y: by, colors: [V.coral, V.gold, V.cream], count: 20, power: 0.8,
+          x: bx, y: by, colors: [V.teal, V.gold, V.cream], count: 20, power: 0.8,
         });
       }, 700);
     }
@@ -1950,17 +1739,17 @@ export function MazeRollerGame() {
       celebrate('Maze painted!');
       if (!winAwardedRef.current) {
         winAwardedRef.current = true;
-        if (!PROOF) prog.award(26 + levelSnap);
+        prog.award(26 + levelSnap);
       }
       setBestMoves((b) => {
         if (b === 0 || nextMoves < b) {
-          if (!PROOF) saveJSON(`mazeroller-best-${mz.cols}x${mz.rows}`, nextMoves);
+          saveJSON(`mazeroller-best-${mz.cols}x${mz.rows}`, nextMoves);
           return nextMoves;
         }
         return b;
       });
     }
-  }, [noteSolve, celebrate, prog, levelSnap, bw, width, height, PROOF]);
+  }, [noteSolve, celebrate, prog, levelSnap, bw, width, height]);
 
   const roll = useCallback((dir: Dir) => {
     const st = stateRef.current;
@@ -2124,166 +1913,37 @@ export function MazeRollerGame() {
     playGameSound('mazeroller', 'error');
   };
 
-  // Three decorative coins, spread by quadrant over paintable cells
-  // away from the dock; deterministic per maze so they never jump.
-  const coinCells = useMemo(() => {
-    const spots = [...maze.target].filter((i) => {
-      const x = i % maze.cols, y = Math.floor(i / maze.cols);
-      return x > 2 && y > 2 && x < maze.cols - 1 && y < maze.rows - 1;
-    }).sort((a, b) => hash01(a, 77) - hash01(b, 77));
-    const picked: number[] = [];
-    for (const i of spots) {
-      const x = i % maze.cols, y = Math.floor(i / maze.cols);
-      if (picked.every((j) => Math.abs((j % maze.cols) - x) + Math.abs(Math.floor(j / maze.cols) - y) > maze.cols * 0.55)) {
-        picked.push(i);
-      }
-      if (picked.length >= 3) break;
-    }
-    return picked;
-  }, [maze]);
-  // Stat row removed (shell owns LEVEL/stars/score pills): board
-  // claims the height; painted/rolls ride as a tiny in-board pill.
-  const cell = Math.min((bw + 2) / maze.cols, Math.max(300, height - (compact ? 206 : 216)) / maze.rows);
+  const cell = Math.min(bw / maze.cols, Math.max(280, height - 372) / maze.rows);
   const boardW = cell * maze.cols;
   const boardH = cell * maze.rows;
+  const padSize = compact ? 46 : 52;
   return (
     <View style={styles.wrap}>
-      {/* blue tray frame with gold rim (render 19) around the maze */}
-      <View style={{
-        padding: 7, borderRadius: 36, overflow: 'hidden',
-        borderWidth: 2.5, borderColor: '#7ED6FF', borderBottomColor: '#C9920A',
-        shadowColor: '#0B6FA8', shadowOpacity: 0.45, shadowRadius: 14,
-        shadowOffset: { width: 0, height: 7 }, elevation: 9,
-      }}>
-        <LinearGradient pointerEvents="none" colors={['#4FC3FF', '#1E9BE0', '#0E7CC4']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.6, y: 1 }}
-          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-      <View style={[styles.board, { width: boardW, height: boardH, borderRadius: 27 }]} {...pan.panHandlers}>
-        {/* light sky-blue tray (render 19): corridors are this blue,
-            thick cream walls/paint/ball sit ON it. Round-3 lightened
-            from saturated blue, which dominated round-2 and made the
-            maze read blue-on-cream instead of cream-on-blue. */}
-        <LinearGradient colors={['#B8E9FF', '#82CDF7', '#55B6EF']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.6, y: 1 }} style={StyleSheet.absoluteFill} />
-        <LinearGradient pointerEvents="none"
-          colors={['rgba(255,255,255,0.28)', 'rgba(255,255,255,0)', 'rgba(11,90,160,0.22)']}
-          locations={[0, 0.35, 1]} style={StyleSheet.absoluteFill} />
-        {/* Layered passes (render 19): floor/paint first, one cast
-            shadow for the whole wall union, then the thick cream
-            walls overflowing into the channels. A single interleaved
-            pass let later floor cells paint over wall overflow and
-            per-cell shadows segmented every bar. */}
-        {([0, 1, 2] as const).map((pass) => maze.walls.map((isWall, i) => {
-          if (pass === 0 && isWall) return null;
-          if (pass > 0 && !isWall) return null;
+      <View style={{ width: bw }}><LevelBar gameId="mazeroller" /></View>
+      <Row>
+        <Pill label="PAINTED" value={`${pct}%`} />
+        <Pill label="ROLLS" value={moves} />
+        <Pill label="BEST" value={bestMoves ? `${bestMoves} rolls` : '—'} />
+      </Row>
+      <View style={[styles.board, { width: boardW, height: boardH }]} {...pan.panHandlers}>
+        <Backdrop colors={['#1B1140', '#0D2748', '#051A30']} w={boardW} h={boardH} />
+        {/* Textured surface + glass sheen over the backdrop (visible in
+            the gaps between wall blocks), under the cells and ball.
+            Board clips (overflow hidden, radius 27); pointerEvents none
+            inside both, so the pan handler is untouched. */}
+        <BoardTexture tint="rgba(180,160,255,0.07)" radius={27} />
+        <GlassShine radius={27} />
+        {maze.walls.map((isWall, i) => {
           const x = i % maze.cols, y = Math.floor(i / maze.cols);
-          const wallAt = (dx: number, dy: number) => {
-            const nx = x + dx, ny = y + dy;
-            return nx < 0 || ny < 0 || nx >= maze.cols || ny >= maze.rows
-              || maze.walls[ny * maze.cols + nx];
-          };
-          const paintAt = (dx: number, dy: number) => {
-            const nx = x + dx, ny = y + dy;
-            return nx >= 0 && ny >= 0 && nx < maze.cols && ny < maze.rows
-              && painted.has(ny * maze.cols + nx);
-          };
-          const nb = (wallAt(0, -1) ? 1 : 0) | (wallAt(0, 1) ? 2 : 0)
-            | (wallAt(-1, 0) ? 4 : 0) | (wallAt(1, 0) ? 8 : 0);
-          const paintNb = (paintAt(0, -1) ? 1 : 0) | (paintAt(0, 1) ? 2 : 0)
-            | (paintAt(-1, 0) ? 4 : 0) | (paintAt(1, 0) ? 8 : 0);
-          if (pass === 1) {
-            // Cast shadow of the wall union, offset down-right; wall
-            // tops in pass 2 cover the parts falling on other walls.
-            const over = cell * 0.26;
-            const r = cell * 0.34;
-            return (
-              <View key={'sh' + i} pointerEvents="none" style={{
-                position: 'absolute', left: x * cell, top: y * cell,
-                width: cell, height: cell, zIndex: 2,
-              }}>
-                <View style={{
-                  position: 'absolute',
-                  left: (nb & 4 ? 0 : -over) + cell * 0.15,
-                  right: (nb & 8 ? 0 : -over) - cell * 0.15,
-                  top: (nb & 1 ? 0 : -over) + cell * 0.24,
-                  bottom: (nb & 2 ? 0 : -over) - cell * 0.24,
-                  borderTopLeftRadius: !(nb & 1) && !(nb & 4) ? r : 0,
-                  borderTopRightRadius: !(nb & 1) && !(nb & 8) ? r : 0,
-                  borderBottomLeftRadius: !(nb & 2) && !(nb & 4) ? r : 0,
-                  borderBottomRightRadius: !(nb & 2) && !(nb & 8) ? r : 0,
-                  backgroundColor: 'rgba(8,80,130,0.5)',
-                }} />
-              </View>
-            );
-          }
           return (
-            <View key={pass + '-' + i} style={{
+            <View key={i} style={{
               position: 'absolute', left: x * cell, top: y * cell, width: cell, height: cell,
-              zIndex: pass === 2 ? 3 : 1,
             }}>
               <MazeCell i={i} cell={cell} isWall={isWall}
-                isPainted={painted.has(i)} isTarget={maze.target.has(i)}
-                nb={nb} paintNb={paintNb} />
+                isPainted={painted.has(i)} isTarget={maze.target.has(i)} />
             </View>
           );
-        }))}
-        {/* gold coins on spread-out paintable cells (render 19);
-            rolling over one collects it (paint covers the cell) */}
-        {coinCells.filter((i) => !painted.has(i)).map((i) => (
-          <View key={'coin' + i} pointerEvents="none" style={{
-            position: 'absolute',
-            left: (i % maze.cols) * cell, top: Math.floor(i / maze.cols) * cell,
-            width: cell, height: cell, alignItems: 'center', justifyContent: 'center',
-            zIndex: 3,
-          }}>
-            <LinearGradient colors={['#FFE27A', '#FFC93C', '#E09A06']}
-              start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
-              style={{
-                width: cell * 0.66, height: cell * 0.66, borderRadius: cell * 0.33,
-                borderWidth: 2, borderColor: '#B97A04',
-                alignItems: 'center', justifyContent: 'center',
-                shadowColor: '#8A5A00', shadowOpacity: 0.45, shadowRadius: 4,
-                shadowOffset: { width: 0, height: 3 }, elevation: 4,
-              }}>
-              <View style={{
-                width: cell * 0.5, height: cell * 0.5, borderRadius: cell * 0.25,
-                borderWidth: 1.5, borderColor: 'rgba(185,122,4,0.65)',
-                alignItems: 'center', justifyContent: 'center',
-              }}>
-                <GoldStar size={cell * 0.46} />
-              </View>
-            </LinearGradient>
-          </View>
-        ))}
-        {/* gold star marks the home dock (render 19) */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: cell, top: cell, width: cell, height: cell,
-          alignItems: 'center', justifyContent: 'center', zIndex: 4,
-        }}>
-          <View style={{
-            position: 'absolute', width: cell * 2.3, height: cell * 2.05,
-            borderRadius: cell * 1.05, backgroundColor: 'rgba(255,214,90,0.45)',
-          }} />
-          <View style={{
-            position: 'absolute', width: cell * 1.6, height: cell * 1.6,
-            borderRadius: cell * 0.8, backgroundColor: 'rgba(255,236,170,0.6)',
-          }} />
-          {[0, 1, 2, 3].map((k) => (
-            <View key={k} style={{
-              position: 'absolute',
-              left: cell * (0.02 + hash01(k, 41) * 0.9), top: cell * (0.02 + hash01(k, 42) * 0.9),
-              width: 4, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.95)',
-            }} />
-          ))}
-          {/* 2.42 cells: big render-19 star, still inside the tray */}
-          <GoldStar size={cell * 2.42} />
-        </View>
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 5,
-          borderRadius: 27, borderWidth: 6, borderColor: 'rgba(24,130,205,0.5)',
-          borderTopColor: 'rgba(160,225,255,0.65)',
-          borderBottomColor: 'rgba(11,90,160,0.65)',
-        }} />
+        })}
         {anim ? (
           <MazeBallLayer key={anim.seq} anim={anim} cell={cell}
             startAngle={angleRef.current} onPaint={paintCrossed} onDone={animDone} />
@@ -2295,51 +1955,34 @@ export function MazeRollerGame() {
             <RollerBall cell={cell} angle={angleRef.current} squash={0} />
           </View>
         )}
-        {/* essential info only, integrated into the board corner */}
-        {/* % quieted to a tiny top-right overlay pill */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', top: 8, right: 8, zIndex: 20,
-          backgroundColor: 'rgba(255,255,255,0.9)', borderRadius: 999,
-          borderWidth: 1.5, borderColor: 'rgba(24,130,205,0.4)',
-          paddingVertical: 2, paddingHorizontal: 9,
-        }}>
-          <Text style={{ fontFamily: FONT, fontSize: 10.5, color: '#0B4A57' }}>
-            {`${pct}% · ${moves}${bestMoves ? ` · best ${bestMoves}` : ''}`}
-          </Text>
-        </View>
-        {/* instruction/hint as a slim bottom overlay, not a text row;
-            direction pad removed — swipe is the control (render 19) */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', bottom: 8, left: 0, right: 0, zIndex: 25, alignItems: 'center',
-        }}>
-          <View style={{
-            flexDirection: 'row', alignItems: 'center', gap: 5,
-            backgroundColor: 'rgba(255,255,255,0.85)', borderRadius: 999,
-            paddingVertical: 2, paddingHorizontal: 10, maxWidth: boardW * 0.7,
-          }}>
-            {hintDir !== null ? <TriMark dir={DIR_TRI[hintDir]} size={13} color={V.gold} /> : null}
-            <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 10.5, color: '#0B4A57' }}>{msg}</Text>
-          </View>
-        </View>
-        <CornerPill label="Restart" side="left"
-          onPress={() => { playGameSound('mazeroller', 'flip'); startMaze(levelSnap, false); }} />
-        <CornerPill label="New" side="right"
-          onPress={() => { playGameSound('mazeroller', 'flip'); startMaze(prog.level, true); }} />
         {won ? <Overlay text="Maze fully painted!" tone="gold" /> : null}
         {splash}
       </View>
+      <Text style={[styles.msg, { width: bw }]} numberOfLines={1}>{msg}</Text>
+      <View style={styles.padRow}>
+        <PadBtn label="Roll left" size={padSize} onPress={() => roll(2)}><TriMark dir="left" size={padSize * 0.4} color={C.cream} /></PadBtn>
+        <PadBtn label="Roll up" size={padSize} onPress={() => roll(0)}><TriMark dir="up" size={padSize * 0.4} color={C.cream} /></PadBtn>
+        <PadBtn label="Roll down" size={padSize} onPress={() => roll(1)}><TriMark dir="down" size={padSize * 0.4} color={C.cream} /></PadBtn>
+        <PadBtn label="Roll right" size={padSize} onPress={() => roll(3)}><TriMark dir="right" size={padSize * 0.4} color={C.cream} /></PadBtn>
+        {hintDir !== null ? <TriMark dir={DIR_TRI[hintDir]} size={24} color={V.gold} /> : null}
       </View>
-      <View style={{ flexDirection: 'row', alignItems: 'flex-start', width: bw, paddingHorizontal: 4 }}>
-        <CircleBtn label="Hint" adLabel="Hint" disabled={won} onPress={hint}>
-          <BulbMark />
-        </CircleBtn>
-        <View style={{ width: 12 }} />
-        {/* Undo circle = glide back to the dock (the old Home action) */}
-        <CircleBtn label="Undo" adLabel="Home" disabled={won} onPress={goHome}>
-          <RotateMark dir="left" size={30} color="#0E9C8F" />
-        </CircleBtn>
-        <NextPill enabled={won} onPress={nextLevel} />
-      </View>
+      <Row>
+        <Btn label="Hint" small disabled={won} onPress={hint} />
+        <Btn label="Home" small disabled={won} onPress={goHome} />
+        {won ? (
+          <>
+            <Btn label="New" small
+              onPress={() => { playGameSound('mazeroller', 'flip'); startMaze(prog.level, true); }} />
+            <Btn label="Next Level" small gold onPress={nextLevel} />
+          </>
+        ) : (
+          <>
+            <Btn label="Restart" small onPress={() => { playGameSound('mazeroller', 'flip'); startMaze(levelSnap, false); }} />
+            <Btn label="New" small
+              onPress={() => { playGameSound('mazeroller', 'flip'); startMaze(prog.level, true); }} />
+          </>
+        )}
+      </Row>
     </View>
   );
 }
@@ -2361,7 +2004,7 @@ export function MazeRollerGame() {
 
 const SEG = 12;
 const SEG_DEG = 360 / SEG;
-const FLOOR_COLORS = ['#FF5C7A', '#2ED67F', '#FF9E3D', '#1FCFC0', '#A87BFF', '#FF7FA5', '#35B6F2', '#FFBE2E']; // saturated pastel rings (round-3: washed flat discs -> solid candy)
+const FLOOR_COLORS = [V.cyan, V.pink, V.green, V.orange, V.purple, V.blue, V.teal];
 
 type HelixFloor = { gap: number[]; red: number[]; color: string };
 
@@ -2397,60 +2040,46 @@ function genHelixFloor(index: number, level: number): HelixFloor {
 
 const norm360 = (deg: number) => ((deg % 360) + 360) % 360;
 
-/** Proof seed (?proof=1, web screenshot harness): Helix opens already
- *  playing on the render-20 tower (no tap-to-start chip, Undo + bright
- *  Next visible), and best load/save + level advance are guarded so a
- *  proof run cannot be overwritten by a load or pollute progress.
- *  Evaluated per mount, not at module load (SPA-added proof param). */
-function isHelixProofSeed(): boolean {
-  try {
-    const loc = (globalThis as { location?: { search?: string; hash?: string; href?: string } }).location;
-    const url = `${loc?.search ?? ''} ${loc?.hash ?? ''} ${loc?.href ?? ''}`;
-    return /[?&#]proof=(?:1|true)\b/.test(url);
-  } catch { return false; }
-}
-
-/** Thick 3D ring-segment sprites (PIL-drawn, assets/sprites/
- *  helix-rings): each 30-degree segment is a glossy annulus sector
- *  with a deep extruded side wall, radial end caps at the gap and
- *  rim highlights — replacing the flat trapezoid discs. Sheets are
- *  [colour][rotation phase]; phase = tower rotation snapped to
- *  10 degrees (max 5 degrees visual error, landing segment exact).
- *  Canonical ring RX=200 RY=64 hole=0.62 wall=40; cell 120x83,
- *  segment boxes below are offsets from the ring centre. */
-const HELIX_CELL = { w: 120, h: 83 };
-const HELIX_SHEETS: number[][] = [
-  [require('../../assets/sprites/helix-rings/ring-0-p0.png'), require('../../assets/sprites/helix-rings/ring-0-p1.png'), require('../../assets/sprites/helix-rings/ring-0-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-1-p0.png'), require('../../assets/sprites/helix-rings/ring-1-p1.png'), require('../../assets/sprites/helix-rings/ring-1-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-2-p0.png'), require('../../assets/sprites/helix-rings/ring-2-p1.png'), require('../../assets/sprites/helix-rings/ring-2-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-3-p0.png'), require('../../assets/sprites/helix-rings/ring-3-p1.png'), require('../../assets/sprites/helix-rings/ring-3-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-4-p0.png'), require('../../assets/sprites/helix-rings/ring-4-p1.png'), require('../../assets/sprites/helix-rings/ring-4-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-5-p0.png'), require('../../assets/sprites/helix-rings/ring-5-p1.png'), require('../../assets/sprites/helix-rings/ring-5-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-6-p0.png'), require('../../assets/sprites/helix-rings/ring-6-p1.png'), require('../../assets/sprites/helix-rings/ring-6-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-7-p0.png'), require('../../assets/sprites/helix-rings/ring-7-p1.png'), require('../../assets/sprites/helix-rings/ring-7-p2.png')],
-  [require('../../assets/sprites/helix-rings/ring-red-p0.png'), require('../../assets/sprites/helix-rings/ring-red-p1.png'), require('../../assets/sprites/helix-rings/ring-red-p2.png')], // red danger segments
-];
-const HELIX_SEG: { dx: number; dy: number; w: number; h: number }[][] = [
-  [{dx:105,dy:-2,w:100,h:76}, {dx:60,dy:18,w:116,h:79}, {dx:-1,dy:32,w:102,h:75}, {dx:-101,dy:32,w:102,h:75}, {dx:-176,dy:18,w:116,h:79}, {dx:-205,dy:-2,w:100,h:76}, {dx:-205,dy:-34,w:100,h:76}, {dx:-176,dy:-57,w:116,h:79}, {dx:-101,dy:-67,w:102,h:75}, {dx:-1,dy:-67,w:102,h:75}, {dx:60,dy:-57,w:116,h:79}, {dx:105,dy:-34,w:100,h:76}],
-  [{dx:93,dy:5,w:108,h:78}, {dx:41,dy:23,w:114,h:79}, {dx:-35,dy:35,w:104,h:72}, {dx:-130,dy:28,w:110,h:78}, {dx:-191,dy:12,w:113,h:79}, {dx:-205,dy:-13,w:91,h:77}, {dx:-201,dy:-43,w:108,h:78}, {dx:-155,dy:-62,w:114,h:79}, {dx:-69,dy:-67,w:104,h:72}, {dx:20,dy:-66,w:110,h:78}, {dx:78,dy:-51,w:113,h:79}, {dx:114,dy:-24,w:91,h:77}],
-  [{dx:78,dy:12,w:113,h:79}, {dx:20,dy:28,w:110,h:78}, {dx:-69,dy:35,w:104,h:72}, {dx:-155,dy:23,w:114,h:79}, {dx:-201,dy:5,w:108,h:78}, {dx:-205,dy:-24,w:91,h:77}, {dx:-191,dy:-51,w:113,h:79}, {dx:-130,dy:-66,w:110,h:78}, {dx:-35,dy:-67,w:104,h:72}, {dx:41,dy:-62,w:114,h:79}, {dx:93,dy:-43,w:108,h:78}, {dx:114,dy:-13,w:91,h:77}],
-];
+/** Static stage backdrop + starfield, memoised so the 60fps render
+ *  loop only redraws the tower and ball. */
+const HelixBackdrop = React.memo(function HelixBackdrop({ stageW, stageH }: {
+  stageW: number; stageH: number;
+}) {
+  return (
+    <>
+      <Backdrop colors={['#2B1660', '#123B6E', '#0A4A5E']} w={stageW} h={stageH} />
+      {/* Static glass sheen only: this backdrop is memoised, so it adds
+          zero render-loop cost. BoardTexture is deliberately skipped
+          here — its 180 dot views would composite every frame of a
+          perf-sensitive loop. Stage clips (overflow hidden, radius 27). */}
+      <GlassShine radius={27} />
+      {Array.from({ length: 26 }, (_, i) => {
+        const sz = 1.5 + hash01(i, 21) * 2.5;
+        return (
+          <View key={'star' + i} pointerEvents="none" style={{
+            position: 'absolute',
+            left: hash01(i, 22) * stageW, top: hash01(i, 23) * stageH,
+            width: sz, height: sz, borderRadius: sz / 2,
+            backgroundColor: `rgba(255,255,255,${0.25 + hash01(i, 24) * 0.55})`,
+          }} />
+        );
+      })}
+    </>
+  );
+});
 
 export function HelixBounceGame() {
-  const [PROOF] = useState(isHelixProofSeed);
   const prog = useLevel('helixbounce');
   const { celebrate, splash } = useMotivation();
-  const { bw, height, compact } = useBoard(262);
+  const { bw, height, compact } = useBoard(300);
   const stageW = bw;
-  // Tower fills the height (render 20): no LevelBar/stat row, stage
-  // claims everything above the Undo/Next row.
-  const stageH = Math.max(380, Math.min(668, height - (compact ? 208 : 218)));
+  const stageH = Math.max(300, Math.min(452, height - (compact ? 306 : 322)));
   const [levelSnap, setLevelSnap] = useState(1);
   const [status, setStatus] = useState<'ready' | 'playing' | 'over'>('ready');
   const [cleared, setCleared] = useState(false); // target tower reached: Next Level unlocks
   const [scoreUi, setScoreUi] = useState(0);
   const [best, setBest] = useState(0);
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState('Drag to spin the tower — drop through the gaps!');
   const [, setFrame] = useState(0);
 
   const sim = useRef({
@@ -2478,28 +2107,13 @@ export function HelixBounceGame() {
     // Pre-build the whole target tower (plus headroom); the run then
     // continues endless past it, generating rings on demand.
     for (let i = 0; i < cfg.targetFloors + 12; i++) floors.push(genHelixFloor(i, cfg.level));
-    // Floor 0 must be safe under the ball at rot -75 (front segment = 5,
-    // centred under the ball; the gap sits open on the right, render 20).
-    floors[0] = { gap: [2, 3], red: cfg.level >= 16 ? [9] : [], color: FLOOR_COLORS[0] };
-    if (PROOF) {
-      // Deterministic render-20 tower: pastel rings, gaps walking
-      // round the pole, no red near the top — same shot every run.
-      for (let i = 0; i < floors.length; i++) {
-        const g = (2 + i * 5) % SEG;
-        floors[i] = {
-          gap: [g, (g + 1) % SEG],
-          red: i > 11 && i % 4 === 0 ? [(g + 6) % SEG] : [],
-          color: FLOOR_COLORS[i % FLOOR_COLORS.length],
-        };
-      }
-    }
+    // Floor 0 must be safe under the ball at rot 0 (front segment = 3).
+    floors[0] = { gap: [7, 8], red: cfg.level >= 16 ? [10] : [], color: FLOOR_COLORS[0] };
     sim.current = {
-      rot: -75, rotTarget: -75, dragging: false,
-      // Proof: ball frozen just kissing the top ring, splash at full
-      // spread (render 20). Live: launched upward as before.
-      ballY: PROOF ? -6 : 0, vy: PROOF ? 0 : -420, floorIdx: 0, score: 0, combo: 0,
-      camY: PROOF ? -46 : 0, rRot: -75, rBallY: PROOF ? -6 : 0, rCamY: PROOF ? -46 : 0, rVy: PROOF ? 0 : -420,
-      floors, status: PROOF ? 'playing' : 'ready', lastBounceSound: 0, lastSplat: 0,
+      rot: 0, rotTarget: 0, dragging: false,
+      ballY: 0, vy: -420, floorIdx: 0, score: 0, combo: 0,
+      camY: 0, rRot: 0, rBallY: 0, rCamY: 0, rVy: -420,
+      floors, status: 'ready', lastBounceSound: 0, lastSplat: 0,
       level: cfg.level, spacing: cfg.spacing, gravity: cfg.gravity,
       targetFloors: cfg.targetFloors,
     };
@@ -2508,33 +2122,32 @@ export function HelixBounceGame() {
     targetAwardedRef.current = false;
     advancingRef.current = false;
     setLevelSnap(cfg.level);
-    setStatus(PROOF ? 'playing' : 'ready'); // proof: no tap-to-start chip
-    setCleared(PROOF); // proof: render-20 bright gold Next
+    setStatus('ready');
+    setCleared(false);
     setScoreUi(0);
-    setMsg('');
-  }, [PROOF]);
+    setMsg('Drag to spin the tower — drop through the gaps!');
+  }, []);
 
   /** Tower cleared -> Next Level: advance the persistent level, then
    *  build a fresh, harder tower at that level. */
   const nextLevel = useCallback(async () => {
-    if (PROOF || advancingRef.current) return; // proof: never advance saved level
+    if (advancingRef.current) return;
     advancingRef.current = true;
     playGameSound('helixbounce', 'flip');
     const level = await progRef.current.advance();
     reset(level);
-  }, [reset, PROOF]);
+  }, [reset]);
 
   useEffect(() => { reset(1); }, [reset]);
   useEffect(() => {
-    if (PROOF) return; // proof: no load may overwrite the staged tower
     let live = true;
     loadJSON<number>('helixbounce-best', 0).then((v) => {
       if (live && v > 0) { bestRef.current = v; setBest(v); }
     });
     return () => { live = false; };
-  }, [PROOF]);
+  }, []);
   useEffect(() => {
-    if (!PROOF && prog.level > 1 && levelSnap === 1 && status === 'ready' && scoreUi === 0) reset(prog.level);
+    if (prog.level > 1 && levelSnap === 1 && status === 'ready' && scoreUi === 0) reset(prog.level);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prog.level]);
 
@@ -2542,7 +2155,7 @@ export function HelixBounceGame() {
     if (sim.current.status === 'ready') {
       sim.current.status = 'playing';
       setStatus('playing');
-      setMsg('');
+      setMsg('Avoid the red segments!');
     }
   }, []);
 
@@ -2555,16 +2168,6 @@ export function HelixBounceGame() {
   // also exactly the segment drawn at the front — what you see is
   // what lands (render rotation lags physics by <1 step, ~8ms).
   useEffect(() => {
-    if (PROOF) {
-      // Proof capture: pause on the staged photogenic frame. No rAF
-      // loop at all, so a screenshot harness settles immediately in
-      // real time instead of chasing a 60fps setState loop (the
-      // round-3 Helix shot never verified). One sync render only.
-      const s = sim.current;
-      s.rRot = s.rot; s.rBallY = s.ballY; s.rCamY = s.camY; s.rVy = s.vy;
-      setFrame((f) => f + 1);
-      return;
-    }
     let raf = 0;
     let last = performance.now();
     let acc = 0;
@@ -2574,7 +2177,7 @@ export function HelixBounceGame() {
     // stage top ~216px (shell + level bar + pills) + surface offset in
     // the stage (topPad 74 + ring RY). Approximate is fine for particles.
     const splashY = (surfaceY: number, camY: number) => Math.max(0.05, Math.min(0.95,
-      (216 + 104 + 24 + (surfaceY - camY) * 0.5) / height));
+      (216 + surfaceY - camY + 74 + Math.min(bw * 0.4, 148) * 0.3) / height));
     const stepPhysics = (h: number, now: number) => {
       const s = sim.current;
       if (s.status === 'over') return;
@@ -2610,7 +2213,7 @@ export function HelixBounceGame() {
             if (s.combo >= 3) {
               burst('splash', {
                 x: 0.5, y: splashY(surfaceY, s.camY),
-                colors: ['#FF5C7A', V.gold, V.cream], count: 16, power: 0.7,
+                colors: [V.gold, V.orange, V.cream], count: 16, power: 0.7,
               });
             }
             playGameSound('helixbounce', 'success');
@@ -2646,7 +2249,7 @@ export function HelixBounceGame() {
             if (s.score > bestRef.current) {
               bestRef.current = s.score;
               setBest(s.score);
-              if (!PROOF) saveJSON('helixbounce-best', s.score); // proof: no save
+              saveJSON('helixbounce-best', s.score);
             }
           } else {
             s.ballY = surfaceY;
@@ -2660,7 +2263,7 @@ export function HelixBounceGame() {
               s.lastSplat = now;
               burst('splash', {
                 x: 0.5, y: splashY(surfaceY, s.camY),
-                colors: ['#FF5C7A', V.gold, V.cream], count: 10, power: 0.35,
+                colors: [V.gold, V.orange, V.cream], count: 10, power: 0.35,
               });
             }
             if (now - s.lastBounceSound > 160) {
@@ -2712,7 +2315,7 @@ export function HelixBounceGame() {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [PROOF]);
+  }, []);
 
   const dragLastDxRef = useRef(0);
   const pan = useRef(
@@ -2720,7 +2323,7 @@ export function HelixBounceGame() {
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 4,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => { sim.current.dragging = true; dragLastDxRef.current = 0; startPlayingRef.current(); },
+      onPanResponderGrant: () => { sim.current.dragging = true; dragLastDxRef.current = 0; },
       onPanResponderMove: (_e, g) => {
         const s = sim.current;
         const dx = g.dx - dragLastDxRef.current;
@@ -2734,10 +2337,7 @@ export function HelixBounceGame() {
       onPanResponderRelease: (e, g) => {
         sim.current.dragging = false;
         dragLastDxRef.current = 0;
-        if (sim.current.status === 'over' && Math.abs(g.dx) < 10 && Math.abs(g.dy) < 10) {
-          playGameSound('helixbounce', 'flip');
-          resetRef.current(progRef.current.level);
-        }
+        if (Math.abs(g.dx) > 6) startPlayingRef.current();
       },
       // Terminate used to leave the stale last-dx behind (it was stored
       // on the gesture object), so the next drag's first move jumped
@@ -2747,207 +2347,185 @@ export function HelixBounceGame() {
   ).current;
   const startPlayingRef = useRef(startPlaying);
   startPlayingRef.current = startPlaying;
-  const resetRef = useRef(reset);
-  resetRef.current = reset;
+
+  const rotateBy = (deg: number) => {
+    if (sim.current.status === 'over') return;
+    startPlaying();
+    sim.current.rotTarget += deg;
+    playGameSound('helixbounce', 'move');
+  };
 
   // ---- render from sim refs ----
   const s = sim.current;
   const cx = stageW / 2;
-  // Thick 3D ring sprites (render 20): tower diameter 58% of stage,
-  // annulus hole 0.62 with the slim cream pole through it, deep
-  // extruded walls. Rotation snaps to the 10-degree sprite phases;
-  // physics/landing segment are untouched. Only the current floor
-  // and below are drawn — passed floors are gone, tower fills stage.
-  const RX = stageW * 0.29;
-  const RY = RX * 0.32;
-  const spriteScale = RX / 200; // canonical sprite RX
-  const topPad = 62;
-  const YS = Math.max(0.2, (stageH - topPad - 10) / (10.6 * s.spacing)); // taller stack, rings fill the stage
-  const ballR = stageW * 0.072; // big glossy red ball on the top ring (render 20)
-  const ballX = cx - RX * 0.34; // front-left of the pole, on the band
-  const floorCy = (i: number) => (i * s.spacing - s.rCamY) * YS + topPad;
-  const contactY = RY * 0.74; // ball rests mid-band on the front arc
-  const ballScreenY = (s.rBallY - s.rCamY) * YS + topPad + contactY - ballR * 0.78;
+  const RX = Math.min(stageW * 0.40, 148);
+  const RY = RX * 0.30;
+  const ballR = 15;
+  const topPad = 74;
+  const ballScreenY = s.rBallY - s.rCamY + topPad + RY - ballR * 0.55;
+  // Continuous stretch with vertical speed (was three discrete
+  // steps that visibly snapped at the thresholds).
   const squash = 1 + Math.tanh(s.rVy / 650) * 0.08;
   const visibleFloors: number[] = [];
-  for (let i = s.floorIdx; i < s.floorIdx + 26; i++) {
-    if (floorCy(i) < stageH + 40 && s.floors[i]) visibleFloors.push(i);
+  for (let i = Math.max(0, s.floorIdx - 2); i < s.floorIdx + 8; i++) {
+    const cy = i * s.spacing - s.rCamY + topPad;
+    if (cy > -60 && cy < stageH + 60 && s.floors[i]) visibleFloors.push(i);
   }
-  const poleStripeOffset = -(((s.rCamY * YS) % 46) + 46) % 46;
-  const domeTop = floorCy(0) - 58;
-  const surfaceScreenY = floorCy(s.floorIdx) + contactY;
+  const poleStripeOffset = -((s.rCamY % 46) + 46) % 46;
+  // Paint splatter where the ball bounces (front of its current floor);
+  // it swells as the ball nears the surface, like fresh paint spreading.
+  const surfaceScreenY = s.floorIdx * s.spacing - s.rCamY + topPad + RY;
   const splatNear = Math.max(0, Math.min(1, 1 - (s.floorIdx * s.spacing - s.rBallY) / 90));
-  const splatColor = '#FF4455';
-  // Sprite phase/shift for the snapped rotation: segment seg is
-  // drawn with canonical position pos at angle pos*30 + phase*10,
-  // which equals seg*30 + rotSnap (mod 360).
-  const rotSnap = Math.round(s.rRot / 10) * 10;
-  const helixPhase = (((rotSnap % 30) + 30) % 30) / 10;
-  const helixShift = Math.floor(rotSnap / 30);
+  const splatColor = s.floors[s.floorIdx]?.color ?? V.gold;
 
   return (
     <View style={styles.wrap}>
+      <View style={{ width: bw }}><LevelBar gameId="helixbounce" /></View>
+      <Row>
+        <Pill label="FLOORS" value={`${scoreUi}/${s.targetFloors}`} />
+        <Pill label="BEST" value={Math.max(best, scoreUi)} />
+        <Pill label="COMBO" value={s.combo > 1 ? `x${s.combo}` : '—'} />
+      </Row>
       <View style={[styles.stage, { width: stageW, height: stageH }]} {...pan.panHandlers}>
-        {/* pink-to-lavender cloud sky (render 20), not the pale shell */}
-        <LinearGradient pointerEvents="none"
-          colors={['#FFD9C9', '#FFC7DE', '#E3C8FF', '#B9D9FF']}
-          locations={[0, 0.38, 0.72, 1]}
-          start={{ x: 0.1, y: 0 }} end={{ x: 0.85, y: 1 }}
-          style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 0 }} />
-        {[[0.16, 0.1], [0.84, 0.2], [0.1, 0.42], [0.9, 0.55], [0.2, 0.78], [0.82, 0.86]].map(([fx, fy], i) => (
-          <View key={'spark' + i} pointerEvents="none" style={{
-            position: 'absolute', left: fx * stageW, top: fy * stageH, width: 5, height: 5,
-            borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.9)', zIndex: 0,
-            shadowColor: '#FFFFFF', shadowOpacity: 0.9, shadowRadius: 5, shadowOffset: { width: 0, height: 0 },
-          }} />
-        ))}
-        {/* soft clouds drifting behind the tower (sky, not a tray) */}
-        {[
-          { x: -stageW * 0.16, y: stageH * 0.05, s: 1.25, o: 0.95 },
-          { x: stageW * 0.74, y: stageH * 0.13, s: 0.85, o: 0.85 },
-          { x: stageW * 0.76, y: stageH * 0.38, s: 1.2, o: 0.9 },
-          { x: -stageW * 0.14, y: stageH * 0.46, s: 1.0, o: 0.85 },
-          { x: stageW * 0.72, y: stageH * 0.68, s: 1.15, o: 0.9 },
-          { x: -stageW * 0.1, y: stageH * 0.8, s: 1.35, o: 0.95 },
-          { x: stageW * 0.66, y: stageH * 0.88, s: 1.3, o: 0.95 },
-        ].map((cl, i) => (
-          <View key={'cloud' + i} pointerEvents="none" style={{
-            position: 'absolute', left: cl.x, top: cl.y, width: 138 * cl.s, height: 56 * cl.s,
-            opacity: cl.o, zIndex: 0,
-          }}>
-            <View style={{ position: 'absolute', left: 0, bottom: 0, width: 138 * cl.s, height: 38 * cl.s, borderRadius: 999, backgroundColor: 'rgba(255,244,248,0.95)' }} />
-            <View style={{ position: 'absolute', left: 20 * cl.s, top: 2 * cl.s, width: 54 * cl.s, height: 54 * cl.s, borderRadius: 999, backgroundColor: 'rgba(255,250,252,0.97)' }} />
-            <View style={{ position: 'absolute', left: 66 * cl.s, top: 10 * cl.s, width: 44 * cl.s, height: 44 * cl.s, borderRadius: 999, backgroundColor: 'rgba(255,240,246,0.94)' }} />
-            <View style={{ position: 'absolute', left: 10 * cl.s, bottom: 0, width: 118 * cl.s, height: 12 * cl.s, borderRadius: 999, backgroundColor: 'rgba(232,190,230,0.55)' }} />
-          </View>
-        ))}
-        {/* Discs in two passes, floors bottom-to-top within each so
-            an upper disc occludes the one below: back arc behind the
-            pole, front arc (with extruded side wall + rim gloss) in
-            front of it. The tower reads as stacked glossy rings. */}
+        <HelixBackdrop stageW={stageW} stageH={stageH} />
+        {/* Ring segments in two passes: back arc behind the pole, front
+            arc in front of it, so the tower reads as a real 3D helix. */}
         {([false, true] as const).map((frontPass) => (
           <React.Fragment key={frontPass ? 'front' : 'back'}>
             {frontPass ? (
-              <View style={[styles.pole, { left: cx - RX * 0.18, width: RX * 0.36, borderTopLeftRadius: RX * 0.18, borderTopRightRadius: RX * 0.18, top: Math.max(0, domeTop) }]}>
+              <View style={[styles.pole, { left: cx - 13 }]}>
                 <LinearGradient
-                  colors={['#C98F56', '#FFF3DC', '#FFE3B8', '#B97F45']}
+                  colors={[shade(V.purple, -0.55), shade(V.purple, 0.35), V.purple, shade(V.purple, -0.5)]}
                   locations={[0, 0.32, 0.62, 1]}
                   start={{ x: 0, y: 0.5 }} end={{ x: 1, y: 0.5 }}
                   style={StyleSheet.absoluteFill} />
                 {Array.from({ length: Math.ceil(stageH / 46) + 2 }, (_, i) => (
                   <LinearGradient key={i}
-                    colors={['rgba(255,255,255,0.6)', 'rgba(255,255,255,0.05)', 'rgba(150,95,45,0.45)']}
+                    colors={['rgba(255,255,255,0.5)', 'rgba(255,255,255,0.08)', 'rgba(0,0,0,0.3)']}
                     style={[styles.poleRing, { top: poleStripeOffset + i * 46 }]} />
                 ))}
                 <View pointerEvents="none" style={styles.poleShine} />
-                {/* domed pole top, proud of the top ring (render 20) */}
-                {domeTop > -70 ? (
-                  <View pointerEvents="none" style={{
-                    position: 'absolute', left: 0, right: 0, top: 0, height: 52,
-                    borderTopLeftRadius: RX * 0.18, borderTopRightRadius: RX * 0.18, overflow: 'hidden',
-                  }}>
-                    <LinearGradient colors={['#FFF9EC', '#FFE9CC', '#E3B98A']}
-                      start={{ x: 0.2, y: 0 }} end={{ x: 0.9, y: 1 }}
-                      style={StyleSheet.absoluteFill} />
-                    <View style={{
-                      position: 'absolute', top: 8, left: 11, width: 19, height: 11,
-                      borderRadius: 6, backgroundColor: 'rgba(255,255,255,0.9)',
-                      transform: [{ rotate: '-18deg' }],
-                    }} />
-                  </View>
-                ) : null}
               </View>
-            ) : null}
-            {[...visibleFloors].reverse().map((fi) => {
+            ) : (
+              <>
+                {/* soft drop shadow each disc casts into the depths below */}
+                {visibleFloors.map((fi) => {
+                  const cy = fi * s.spacing - s.rCamY + topPad;
+                  return (
+                    <View key={'sh' + fi} pointerEvents="none" style={{
+                      position: 'absolute', left: cx - RX, top: cy + RY * 0.55,
+                      width: RX * 2, height: RY * 1.5, borderRadius: RX,
+                      backgroundColor: 'rgba(2,10,30,0.34)', zIndex: 1,
+                    }} />
+                  );
+                })}
+              </>
+            )}
+            {visibleFloors.map((fi) => {
               const floor = s.floors[fi];
-              const colorIdx = Math.max(0, FLOOR_COLORS.indexOf(floor.color));
-              // Painter order within the pass: far side segments
-              // first, front-centre last, so walls overlap correctly.
-              const segs = Array.from({ length: SEG }, (_, seg) => seg)
-                .filter((seg) => !floor.gap.includes(seg))
-                .map((seg) => ({
-                  seg,
-                  sin: Math.sin(((rotSnap + seg * SEG_DEG + SEG_DEG / 2) * Math.PI) / 180),
-                }))
-                .filter(({ sin }) => (sin >= 0) === frontPass)
-                .sort((a, b) => a.sin - b.sin);
-              return (
-                <React.Fragment key={fi}>
-                  {segs.map(({ seg }) => {
-                    const pos = (((seg + helixShift) % SEG) + SEG) % SEG;
-                    const m = HELIX_SEG[helixPhase][pos];
-                    const sheet = HELIX_SHEETS[floor.red.includes(seg) ? 8 : colorIdx][helixPhase];
-                    return (
-                      <View key={seg} pointerEvents="none" style={{
-                        position: 'absolute',
-                        left: cx + m.dx * spriteScale,
-                        top: floorCy(fi) + m.dy * spriteScale,
-                        width: m.w * spriteScale, height: m.h * spriteScale,
-                        overflow: 'hidden', zIndex: frontPass ? 20 : 5,
+              const cy = fi * s.spacing - s.rCamY + topPad;
+              return Array.from({ length: SEG }, (_, segIdx) => {
+                const ang = ((s.rRot + segIdx * SEG_DEG + SEG_DEG / 2) * Math.PI) / 180;
+                const sin = Math.sin(ang), cos = Math.cos(ang);
+                if ((sin >= 0) !== frontPass) return null;
+                const x = cx + RX * cos;
+                const y = cy + RY * sin;
+                const isGap = floor.gap.includes(segIdx);
+                const isRed = floor.red.includes(segIdx);
+                const w = RX * 0.54;
+                const h = 11 + 6 * ((sin + 1) / 2);
+                const tangent = (Math.atan2(RY * cos, -RX * sin) * 180) / Math.PI;
+                const base = isRed ? '#FF3B30' : floor.color;
+                if (isGap) {
+                  return (
+                    <View key={fi + '-' + segIdx} pointerEvents="none" style={{
+                      position: 'absolute',
+                      left: x - w / 2, top: y - h / 2, width: w, height: h,
+                      borderRadius: h / 2,
+                      backgroundColor: 'rgba(255,255,255,0.05)',
+                      borderWidth: 1.5, borderStyle: 'dashed',
+                      borderColor: 'rgba(255,255,255,0.32)',
+                      opacity: sin < -0.35 ? 0.5 : 0.9,
+                      zIndex: frontPass ? 20 : 5,
+                      transform: [{ rotate: `${tangent}deg` }],
+                    }} />
+                  );
+                }
+                if (!frontPass) {
+                  // Back arc: deep-shaded so the tower reads round.
+                  return (
+                    <View key={fi + '-' + segIdx} pointerEvents="none" style={{
+                      position: 'absolute',
+                      left: x - w / 2, top: y - h / 2, width: w, height: h,
+                      borderRadius: h / 2,
+                      backgroundColor: shade(base, -0.42 + ((sin + 1) / 2) * 0.18),
+                      borderWidth: 1, borderColor: 'rgba(255,255,255,0.22)',
+                      opacity: sin < -0.35 ? 0.72 : 1,
+                      zIndex: 5,
+                      transform: [{ rotate: `${tangent}deg` }],
+                    }} />
+                  );
+                }
+                // Front arc: glossy gradient top over a dark underside wall,
+                // so each segment has real thickness.
+                const depth = h * 0.62;
+                return (
+                  <View key={fi + '-' + segIdx} pointerEvents="none" style={{
+                    position: 'absolute',
+                    left: x - w / 2, top: y - h / 2, width: w, height: h + depth,
+                    zIndex: 20,
+                    transform: [{ rotate: `${tangent}deg` }],
+                  }}>
+                    <View style={{
+                      position: 'absolute', left: 0, right: 0, top: depth, height: h,
+                      borderRadius: h / 2, backgroundColor: shade(base, -0.52),
+                    }} />
+                    <View
+                      style={{
+                        position: 'absolute', left: 0, right: 0, top: 0, height: h,
+                        borderRadius: h / 2, overflow: 'hidden',
+                        backgroundColor: shade(base, 0.12),
+                        borderWidth: 1.5,
+                        borderColor: isRed ? '#FFE0D8' : 'rgba(255,255,255,0.6)',
                       }}>
-                        <Image source={sheet} resizeMode="stretch" style={{
-                          position: 'absolute',
-                          left: -(pos % 4) * HELIX_CELL.w * spriteScale,
-                          top: -Math.floor(pos / 4) * HELIX_CELL.h * spriteScale,
-                          width: HELIX_CELL.w * 4 * spriteScale,
-                          height: HELIX_CELL.h * 3 * spriteScale,
+                      {isRed ? [0.18, 0.48, 0.78].map((fx, k) => (
+                        <View key={k} pointerEvents="none" style={{
+                          position: 'absolute', left: w * fx, top: -h * 0.3,
+                          width: w * 0.11, height: h * 1.7,
+                          backgroundColor: 'rgba(255,255,255,0.55)',
+                          transform: [{ rotate: '28deg' }],
                         }} />
-                      </View>
-                    );
-                  })}
-                </React.Fragment>
-              );
+                      )) : null}
+                    </View>
+                  </View>
+                );
+              });
             })}
           </React.Fragment>
         ))}
         {/* paint splatter on the disc under the ball */}
         {status !== 'over' ? (
           <View pointerEvents="none" style={{
-            position: 'absolute', left: ballX - 64, top: surfaceScreenY - 15,
-            width: 128, height: 30, zIndex: 25, opacity: 0.35 + splatNear * 0.65,
+            position: 'absolute', left: cx - 34, top: surfaceScreenY - 9,
+            width: 68, height: 18, zIndex: 25, opacity: 0.35 + splatNear * 0.6,
             transform: [{ scaleX: 0.55 + splatNear * 0.55 }, { scaleY: 0.6 + splatNear * 0.5 }],
           }}>
             <View style={{
-              position: 'absolute', left: 14, top: 3, width: 72, height: 19,
-              borderRadius: 10, backgroundColor: alpha(splatColor, 0.92),
+              position: 'absolute', left: 8, top: 2, width: 52, height: 14,
+              borderRadius: 8, backgroundColor: alpha(splatColor, 0.9),
             }} />
             <View style={{
-              position: 'absolute', left: 0, top: 8, width: 19, height: 10,
+              position: 'absolute', left: 0, top: 6, width: 13, height: 7,
               borderRadius: 4, backgroundColor: alpha(splatColor, 0.75),
             }} />
             <View style={{
-              position: 'absolute', right: 1, top: 6, width: 23, height: 11,
+              position: 'absolute', right: 1, top: 4, width: 16, height: 8,
               borderRadius: 5, backgroundColor: alpha(splatColor, 0.8),
             }} />
             <View style={{
               position: 'absolute', left: 24, top: 0, width: 7, height: 5,
               borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.5)',
             }} />
-            {[[-6, 1, 8], [122, 0, 7], [98, 19, 8], [16, 21, 7], [60, 23, 9], [34, -4, 6], [88, -5, 6]].map(([dx, dy, d], i) => (
-              <View key={'drop' + i} style={{
-                position: 'absolute', left: dx, top: dy, width: d, height: d * 0.72,
-                borderRadius: d, backgroundColor: alpha(splatColor, 0.8),
-              }} />
-            ))}
-            {/* splash crown spikes kicking up around the ball (render 20) */}
-            {[[-38, 26], [-18, 38], [4, 44], [26, 36], [44, 24]].map(([dx, len], i) => (
-              <View key={'spike' + i} style={{
-                position: 'absolute', left: 64 + dx, top: 8 - len * splatNear,
-                width: 5, height: len * splatNear, borderRadius: 999,
-                backgroundColor: alpha(splatColor, 0.85),
-                transform: [{ rotate: `${dx * 0.9}deg` }],
-              }} />
-            ))}
-            {/* white motion swooshes arcing off the bounce */}
-            {[-1, 1].map((side) => (
-              <View key={'swoosh' + side} style={{
-                position: 'absolute', top: -34, width: 74, height: 44,
-                left: side < 0 ? -26 : 80, borderRadius: 999,
-                borderWidth: 3, borderColor: 'transparent',
-                borderTopColor: `rgba(255,255,255,${0.75 * splatNear})`,
-                transform: [{ rotate: `${side * -18}deg` }],
-              }} />
-            ))}
           </View>
         ) : null}
         {/* motion trail while falling fast */}
@@ -2958,22 +2536,16 @@ export function HelixBounceGame() {
           return (
             <View key={'trail' + k} pointerEvents="none" style={{
               position: 'absolute',
-              left: ballX - ballR * (1 - k * 0.16), top: ballScreenY - ballR - k * gap,
+              left: cx - ballR * (1 - k * 0.16), top: ballScreenY - ballR - k * gap,
               width: ballR * 2 * (1 - k * 0.16), height: ballR * 2 * (1 - k * 0.16),
               borderRadius: ballR, zIndex: 29,
-              backgroundColor: alpha('#FF4455', (0.3 - k * 0.07) * speed),
+              backgroundColor: alpha(V.gold, (0.28 - k * 0.07) * speed),
             }} />
           );
         }) : null}
-        {/* soft contact shadow under the ball on the ring band */}
-        <View pointerEvents="none" style={{
-          position: 'absolute', left: ballX - ballR * 0.95, top: surfaceScreenY - ballR * 0.22,
-          width: ballR * 1.9, height: ballR * 0.5, borderRadius: 999, zIndex: 26,
-          backgroundColor: 'rgba(120,20,50,0.28)', opacity: 0.35 + splatNear * 0.65,
-        }} />
         {/* ball, always at the front of the ring */}
         <View pointerEvents="none" style={{
-          position: 'absolute', left: ballX - ballR, top: ballScreenY - ballR,
+          position: 'absolute', left: cx - ballR, top: ballScreenY - ballR,
           width: ballR * 2, height: ballR * 2, zIndex: 30,
           transform: [{ scaleY: squash }],
         }}>
@@ -2981,193 +2553,102 @@ export function HelixBounceGame() {
           <View style={{
             position: 'absolute', left: -ballR * 0.55, top: -ballR * 0.55,
             width: ballR * 3.1, height: ballR * 3.1, borderRadius: ballR * 1.55,
-            backgroundColor: alpha('#FF7A8A', 0.32),
+            backgroundColor: alpha(V.gold, 0.22),
           }} />
-          <LinearGradient colors={[shade('#FF8A9A', 0.5), '#FF4455', shade('#D91E36', -0.12)]}
+          <LinearGradient colors={[shade(V.gold, 0.62), V.gold, shade(V.orange, -0.18)]}
             start={{ x: 0.2, y: 0 }} end={{ x: 0.85, y: 1 }}
             style={[styles.helixBall, { width: ballR * 2, height: ballR * 2, borderRadius: ballR }]}>
             <View style={styles.helixShine} />
             <View pointerEvents="none" style={{
               position: 'absolute', bottom: 3, right: 5, width: 11, height: 6,
-              borderRadius: 4, backgroundColor: 'rgba(255,205,218,0.8)',
+              borderRadius: 4, backgroundColor: 'rgba(255,214,150,0.7)',
               transform: [{ rotate: '-22deg' }],
             }} />
           </LinearGradient>
         </View>
-        {/* event message (combo / cleared / red) as a slim top chip;
-            the one instruction lives on the tap-to-start chip below */}
-        {msg && status !== 'ready' ? (
-          <View pointerEvents="none" style={{
-            position: 'absolute', top: 10, left: 0, right: 0, zIndex: 40, alignItems: 'center',
-          }}>
-            <View style={{
-              backgroundColor: 'rgba(255,255,255,0.92)', borderRadius: 999,
-              borderWidth: 1.5, borderColor: 'rgba(18,165,150,0.4)',
-              paddingVertical: 3, paddingHorizontal: 14, maxWidth: stageW * 0.92,
-            }}>
-              <Text numberOfLines={1} style={{ fontFamily: FONT, fontSize: 12, color: '#0B4A57' }}>{msg}</Text>
-            </View>
-          </View>
-        ) : null}
-        {status === 'ready' ? (
-          <View pointerEvents="none" style={[styles.overlay, { bottom: 18 }]}>
-            <View style={{
-              flexDirection: 'row', alignItems: 'center', gap: 7, overflow: 'hidden',
-              borderRadius: 999, paddingVertical: 9, paddingHorizontal: 18,
-              borderWidth: 2, borderColor: '#BFF3EA', borderBottomWidth: 4, borderBottomColor: '#0B7C86',
-              shadowColor: '#0B7C86', shadowOpacity: 0.4, shadowRadius: 8,
-              shadowOffset: { width: 0, height: 4 }, elevation: 6,
-            }}>
-              <LinearGradient pointerEvents="none" colors={['#1FD6C2', '#12B5A5', '#0E9C8F']}
-                start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-                style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-              <TriMark dir="right" size={12} color="#FFFFFF" />
-              <Text style={{ fontFamily: FONT, fontSize: 14.5, color: '#FFFFFF' }}>
-                Tap to start — drag to spin!
-              </Text>
-            </View>
-          </View>
-        ) : null}
-        {status === 'over' ? (
-          <View pointerEvents="none" style={[styles.overlay, { bottom: 18 }]}>
-            <View style={{
-              borderRadius: 999, paddingVertical: 9, paddingHorizontal: 18, overflow: 'hidden',
-              borderWidth: 2, borderColor: '#FFE3EC', borderBottomWidth: 4, borderBottomColor: '#B3122F',
-              shadowColor: '#B3122F', shadowOpacity: 0.4, shadowRadius: 8,
-              shadowOffset: { width: 0, height: 4 }, elevation: 6,
-            }}>
-              <LinearGradient pointerEvents="none" colors={['#FF7186', '#E0113C']}
-                start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-                style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-              <Text style={{ fontFamily: FONT, fontSize: 14.5, color: '#FFFFFF' }}>
-                {scoreUi} floors dropped — tap to play again
-              </Text>
-            </View>
-          </View>
-        ) : null}
+        {status === 'ready' ? <Overlay text="Drag to spin — drop through gaps!" tone="teal" /> : null}
+        {status === 'over' ? <Overlay text={`${scoreUi} floors dropped!`} tone="red" /> : null}
         {splash}
       </View>
-      {/* render-20 bottom controls only: white Undo circle left,
-          big gold Next pill right (unlocks when the tower is
-          cleared). Start is the tap chip on the stage; Undo is the
-          restart. Ad placements match the labels these actions
-          carried before. */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', width: bw, paddingHorizontal: 10 }}>
-        <Pressable
-          accessibilityRole="button" accessibilityLabel="Undo"
-          onPress={() => {
-            buzz(); playGameSound('helixbounce', 'flip'); reset(prog.level);
-            const placement = interstitialPlacementForLabel('Restart');
-            if (placement) void showInterstitialAdAsync(placement);
-          }}
-          style={{ alignItems: 'center', gap: 1 }}
-        >
-          <View style={{
-            width: 62, height: 62, borderRadius: 999, backgroundColor: '#FFFFFF',
-            borderWidth: 2.5, borderColor: '#12B5A5', borderBottomWidth: 4.5, borderBottomColor: '#0E9C8F',
-            alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-            shadowColor: '#0B7C86', shadowOpacity: 0.3, shadowRadius: 7,
-            shadowOffset: { width: 0, height: 4 }, elevation: 5,
-          }}>
-            <View pointerEvents="none" style={{
-              position: 'absolute', left: '10%', right: '10%', top: 3, height: 13,
-              borderRadius: 999, backgroundColor: 'rgba(190,245,235,0.8)',
-            }} />
-            <RotateMark dir="left" size={29} color="#0E9C8F" />
-          </View>
-          <Text style={{ fontFamily: FONT, fontSize: 11.5, color: '#0B7C86' }}>Undo</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button" accessibilityLabel="Next Level"
-          disabled={!cleared}
-          onPress={() => {
-            buzz(); void nextLevel();
-            const placement = interstitialPlacementForLabel('Next Level');
-            if (placement) void showInterstitialAdAsync(placement);
-          }}
-          style={{ opacity: cleared ? 1 : 0.45 }}
-        >
-          <View style={{
-            height: 62, minWidth: 196, paddingHorizontal: 22, borderRadius: 999, overflow: 'hidden',
-            flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-            backgroundColor: '#FFB800', borderWidth: 2.5, borderColor: '#FFE9A8',
-            borderBottomWidth: 4.5, borderBottomColor: '#C47F02',
-            shadowColor: '#C47F02', shadowOpacity: 0.4, shadowRadius: 8,
-            shadowOffset: { width: 0, height: 4 }, elevation: 6,
-          }}>
-            <LinearGradient pointerEvents="none" colors={['#FFD93C', '#FFB800', '#F59E0B']}
-              start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
-              style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 }} />
-            <View pointerEvents="none" style={{
-              position: 'absolute', left: '8%', right: '8%', top: 3, height: 13,
-              borderRadius: 999, backgroundColor: 'rgba(255,255,255,0.6)',
-            }} />
-            <Text style={{
-              fontFamily: FONT, fontSize: 20, color: '#FFFFFF',
-              textShadowColor: 'rgba(122,82,0,0.45)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2,
-            }}>Next</Text>
-            <TriMark dir="right" size={15} color="#FFFFFF" />
-            <TriMark dir="right" size={15} color="#FFFFFF" />
-          </View>
-        </Pressable>
-      </View>
+      <Text style={[styles.msg, { width: bw }]} numberOfLines={1}>{msg}</Text>
+      <Row>
+        <PadBtn label="Rotate tower left" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(-36)}><RotateMark dir="left" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
+        {cleared ? (
+          <>
+            <Btn label={status === 'over' ? 'Play Again' : 'Restart'} small
+              onPress={() => { playGameSound('helixbounce', 'flip'); reset(prog.level); }} />
+            <Btn label="Next Level" gold onPress={nextLevel} />
+          </>
+        ) : status === 'over' ? (
+          <Btn label="Play Again" gold onPress={() => { playGameSound('helixbounce', 'flip'); reset(prog.level); }} />
+        ) : status === 'ready' ? (
+          <Btn label="Start" gold onPress={() => { playGameSound('helixbounce', 'tap'); startPlaying(); }} />
+        ) : (
+          <Btn label="Restart" small onPress={() => { playGameSound('helixbounce', 'flip'); reset(prog.level); }} />
+        )}
+        <PadBtn label="Rotate tower right" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(36)}><RotateMark dir="right" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
+      </Row>
+      {!compact ? <Text style={styles.sub}>Line a gap up under the ball. Red segments end the run!</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'center', gap: 6, width: '100%' },
+  wrap: { alignItems: 'center', gap: 8, width: '100%' },
   board: {
-    borderRadius: 30, overflow: 'hidden', backgroundColor: V.board,
-    borderWidth: 3.5, borderColor: '#FFFFFF', borderTopColor: '#FFFFFF',
-    borderBottomColor: 'rgba(233,160,40,0.8)',
-    shadowColor: '#8A6BC8', shadowOpacity: 0.35, shadowRadius: 14,
+    borderRadius: 27, overflow: 'hidden', backgroundColor: V.board,
+    borderWidth: 3, borderColor: 'rgba(140,225,255,0.75)', borderTopColor: 'rgba(220,250,255,0.95)',
+    borderBottomColor: 'rgba(2,26,38,0.8)',
+    shadowColor: '#06283F', shadowOpacity: 0.55, shadowRadius: 14,
     shadowOffset: { width: 0, height: 7 }, elevation: 9,
   },
   stage: {
-    // Pink cloud sky painted inside; rounded hero panel.
-    overflow: 'hidden', backgroundColor: '#FFC7DE', borderRadius: 28,
+    borderRadius: 27, overflow: 'hidden', backgroundColor: '#123B6E',
+    borderWidth: 3, borderColor: 'rgba(190,170,255,0.7)', borderTopColor: 'rgba(240,235,255,0.95)',
+    borderBottomColor: 'rgba(10,6,40,0.8)',
+    shadowColor: '#160A38', shadowOpacity: 0.55, shadowRadius: 14,
+    shadowOffset: { width: 0, height: 7 }, elevation: 9,
   },
   overlay: {
     position: 'absolute', left: 0, right: 0, bottom: 14, zIndex: 40,
     alignItems: 'center',
   },
-  msg: { fontFamily: FONT, color: C.cream, fontSize: 12.5, textAlign: 'center', minHeight: 16 },
+  msg: { fontFamily: FONT, color: C.muted, fontSize: 14, textAlign: 'center', minHeight: 19 },
+  sub: { fontFamily: FONT, color: C.muted, fontSize: 12.5, textAlign: 'center', opacity: 0.85 },
   padRow: { flexDirection: 'row', gap: 10, alignItems: 'center', justifyContent: 'center' },
   padBtn: {
-    borderWidth: 2, borderColor: 'rgba(18,165,150,0.55)', borderTopColor: '#FFFFFF',
-    borderBottomWidth: 5, borderBottomColor: 'rgba(233,160,40,0.7)', borderRadius: 19,
+    borderWidth: 2, borderColor: 'rgba(255,224,130,0.65)', borderTopColor: 'rgba(255,255,255,0.8)',
+    borderBottomWidth: 5, borderBottomColor: 'rgba(3,38,46,0.7)', borderRadius: 19,
     alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
-    shadowColor: '#8A6BC8', shadowOpacity: 0.3, shadowRadius: 7,
+    shadowColor: '#04222B', shadowOpacity: 0.5, shadowRadius: 7,
     shadowOffset: { width: 0, height: 4 }, elevation: 6,
   },
   padLip: {
     position: 'absolute', left: 0, right: 0, bottom: 0, height: 5,
-    backgroundColor: 'rgba(233,160,40,0.35)',
+    backgroundColor: 'rgba(0,0,0,0.3)',
   },
   pole: {
-    position: 'absolute', top: 0, bottom: 0, width: 62, zIndex: 10,
-    borderTopLeftRadius: 31, borderTopRightRadius: 31,
+    position: 'absolute', top: 0, bottom: 0, width: 26, zIndex: 10,
     borderLeftWidth: 2, borderRightWidth: 2,
-    borderColor: 'rgba(217,168,120,0.6)', overflow: 'hidden',
-    shadowColor: '#B87A4A', shadowOpacity: 0.3, shadowRadius: 8,
+    borderColor: 'rgba(255,255,255,0.3)', overflow: 'hidden',
+    shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 8,
     shadowOffset: { width: 0, height: 0 }, elevation: 3,
   },
   poleRing: {
     position: 'absolute', left: 0, right: 0, height: 7,
   },
   poleShine: {
-    position: 'absolute', top: 0, bottom: 0, left: 13, width: 10,
-    backgroundColor: 'rgba(255,255,255,0.65)', borderRadius: 3,
+    position: 'absolute', top: 0, bottom: 0, left: 6, width: 5,
+    backgroundColor: 'rgba(255,255,255,0.32)', borderRadius: 3,
   },
   helixBall: {
-    borderWidth: 2.5, borderColor: '#FFE3EC', overflow: 'hidden',
-    shadowColor: '#C22A4A', shadowOpacity: 0.55, shadowRadius: 8,
+    borderWidth: 2.5, borderColor: '#FFF3C4', overflow: 'hidden',
+    shadowColor: '#8A4B00', shadowOpacity: 0.55, shadowRadius: 8,
     shadowOffset: { width: 0, height: 4 }, elevation: 6,
   },
   helixShine: {
-    position: 'absolute', top: 6, left: 9, width: 17, height: 13,
-    borderRadius: 6, backgroundColor: 'rgba(255,255,255,0.92)',
+    position: 'absolute', top: 4, left: 6, width: 10, height: 8,
+    borderRadius: 5, backgroundColor: 'rgba(255,255,255,0.92)',
     transform: [{ rotate: '-24deg' }],
   },
 });
