@@ -43,6 +43,33 @@ function useAvail(reserve: number, cap = 432) {
   return { w, h, width, height, compact: height < 700, square: Math.min(w, h) };
 }
 
+/**
+ * Measured board slot (round-2 visual fix). Reserve arithmetic alone
+ * under-counted the real chrome (header inset, pill/button heights, the
+ * 9pt wrap gaps each flex spacer also attracts), so boards sized from
+ * `useAvail` alone overflowed a 390x844 screen. Instead the board lives
+ * in a flex:1 slot between the fixed chrome above and the pinned
+ * controls below, and is sized from that slot's *measured* height: the
+ * slot can only ever get the height actually left over, so the board
+ * shrinks to fit and the controls can never be pushed off-screen (this
+ * also holds with the "? How" panel open, which just makes the slot
+ * shorter). `useAvail` numbers are only the pre-measure fallback.
+ */
+function useBoardSlot(fallbackW: number, fallbackH: number) {
+  const [slot, setSlot] = useState({ w: 0, h: 0 });
+  const onLayout = useCallback((e: { nativeEvent: { layout: { width: number; height: number } } }) => {
+    const { width, height } = e.nativeEvent.layout;
+    setSlot((prev) => (Math.abs(prev.w - width) < 0.5 && Math.abs(prev.h - height) < 0.5 ? prev : { w: width, h: height }));
+  }, []);
+  return { w: slot.w || fallbackW, h: slot.h || fallbackH, onLayout };
+}
+
+/** The flex:1 slot a board is centred in; replaces the old spacer pair
+ *  (each spacer also cost two 9pt wrap gaps of phantom height). */
+const boardSlotStyle = {
+  flex: 1, alignSelf: 'stretch' as const, alignItems: 'center' as const, justifyContent: 'center' as const,
+};
+
 type Dir = 'up' | 'down' | 'left' | 'right';
 const DELTA: Record<Dir, { x: number; y: number }> = {
   up: { x: 0, y: -1 }, down: { x: 0, y: 1 }, left: { x: -1, y: 0 }, right: { x: 1, y: 0 },
@@ -112,7 +139,7 @@ const saneDuo = (t: Partial<DuoTally> | null | undefined): DuoTally => ({
  * the swipe path. Claims the gesture so the page ScrollView cannot steal
  * a steer mid-drag.
  */
-function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => void) {
+function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => void, step = 12) {
   const cb = useRef(onSwipe);
   cb.current = onSwipe;
   const tapCb = useRef(onTap);
@@ -130,7 +157,7 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
         if (e.nativeEvent.identifier !== touchId.current) return; // second finger must not steer
         const lx = (g as any)._lx ?? 0, ly = (g as any)._ly ?? 0;
         const dx = g.dx - lx, dy = g.dy - ly, ax = Math.abs(dx), ay = Math.abs(dy);
-        if (Math.max(ax, ay) < 12) return;
+        if (Math.max(ax, ay) < step) return;
         (g as any)._lx = g.dx; (g as any)._ly = g.dy; handled.current = true;
         cb.current(ax > ay ? (dx > 0 ? 'right' : 'left') : dy > 0 ? 'down' : 'up');
       },
@@ -139,7 +166,7 @@ function useSwipe(onSwipe: (d: Dir) => void, onTap?: (x: number, y: number) => v
         touchId.current = null;
         if (handled.current) return;
         const ax = Math.abs(g.dx), ay = Math.abs(g.dy);
-        if (Math.max(ax, ay) >= 12) {
+        if (Math.max(ax, ay) >= step) {
           handled.current = true;
           cb.current(ax > ay ? (g.dx > 0 ? 'right' : 'left') : g.dy > 0 ? 'down' : 'up');
         } else if (tapCb.current && Date.now() - grantAt.current < 350) {
@@ -165,19 +192,23 @@ function BoardSheen({ radius = 24 }: { radius?: number }) {
 }
 
 /** Small round-ish pressable with a spring squash, used for arrows. */
-function PadButton({ dir, label, onPress, size = 52 }: { dir: Dir; label: string; onPress: () => void; size?: number }) {
+function PadButton({ dir, label, onPress, size = 52, square = false }: { dir: Dir; label: string; onPress: () => void; size?: number; square?: boolean }) {
   const s = useRef(new Animated.Value(1)).current;
+  const firedAt = useRef(0);
   const spring = (to: number) =>
     Animated.spring(s, { toValue: to, useNativeDriver: true, speed: 45, bounciness: 8 }).start();
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label}
-      onPress={onPress} // game handler plays its own per-game sound; no generic buzz on top
-      onPressIn={() => spring(0.86)}
+      // Fire on press-IN (waiting for release feels late); the flag makes
+      // the following onPress a no-op so it can never double-fire, while
+      // still covering a missed press-in. Game handler plays its own sound.
+      onPress={() => { if (Date.now() - firedAt.current > 500) onPress(); }}
+      onPressIn={() => { spring(0.86); firedAt.current = Date.now(); onPress(); }}
       onPressOut={() => spring(1)}
       hitSlop={4}
     >
-      <Animated.View style={[styles.padBtn, { width: size, height: size * 0.82, transform: [{ scale: s }] }]}>
+      <Animated.View style={[styles.padBtn, { width: size, height: square ? size : size * 0.82, transform: [{ scale: s }] }]}>
         <LinearGradient pointerEvents="none" colors={GRAD.purple} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
         <View pointerEvents="none" style={gloss} />
         <TriMark dir={dir} size={size * 0.4} color="#FFFFFF" />
@@ -196,6 +227,160 @@ function ArrowPad({ onDir }: { onDir: (d: Dir) => void }) {
         <PadButton dir="left" label="Move left" size={size} onPress={() => onDir('left')} />
         <PadButton dir="down" label="Move down" size={size} onPress={() => onDir('down')} />
         <PadButton dir="right" label="Move right" size={size} onPress={() => onDir('right')} />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * Fixed-height in-flow status slot under a board. Banners used to float
+ * over the board's bottom edge (covering play); now they sit in their own
+ * row whose height never changes, so nothing shifts when one appears.
+ */
+function StatusSlot({ text, tone, hint, height = 46 }: { text?: string; tone?: 'gold' | 'red' | 'teal'; hint?: string; height?: number }) {
+  return (
+    <View style={{ height, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' }}>
+      {text ? <Banner key={text} text={text} tone={tone} />
+        : hint ? <Text style={{ fontFamily: FONT, fontSize: 14, color: V.muted }}>{hint}</Text> : null}
+    </View>
+  );
+}
+
+/* Snake steering choice (Jad): a proper D-pad cross OR a joystick in the
+ * middle of the control area, persisted. Both call the same steer() the
+ * board swipe uses, so sim/look are untouched. Release teal/gold/purple
+ * identity, matching PadButton. */
+type SnakeControls = 'dpad' | 'joystick';
+
+function SnakeDPad({ size, onDir }: { size: number; onDir: (d: Dir) => void }) {
+  const b = Math.floor((size - 12) / 3); // square buttons, 6pt gaps
+  const cell = (node: React.ReactNode, key: string) => (
+    <View key={key} style={{ width: b, height: b, alignItems: 'center', justifyContent: 'center' }}>{node}</View>
+  );
+  const btn = (dir: Dir, label: string) => (
+    <View style={{ width: b, height: b, alignItems: 'center', justifyContent: 'center' }}>
+      <PadButton dir={dir} label={label} size={b} square onPress={() => onDir(dir)} />
+    </View>
+  );
+  return (
+    <View accessibilityLabel="Directional pad" style={{ width: size, height: size, gap: 6 }}>
+      <View style={styles.padRow}>{cell(null, 'tl')}{btn('up', 'Steer up')}{cell(null, 'tr')}</View>
+      <View style={styles.padRow}>
+        {btn('left', 'Steer left')}
+        {cell(
+          <View pointerEvents="none" style={{
+            width: b * 0.52, height: b * 0.52, borderRadius: 999,
+            backgroundColor: V.board, borderWidth: 2, borderColor: V.gold,
+            borderBottomWidth: 4, borderBottomColor: 'rgba(2,26,38,0.75)',
+          }} />,
+          'hub')}
+        {btn('right', 'Steer right')}
+      </View>
+      <View style={styles.padRow}>{cell(null, 'bl')}{btn('down', 'Steer down')}{cell(null, 'br')}</View>
+    </View>
+  );
+}
+
+/** Joystick: drag the knob; steering fires when the drag enters a new
+ *  direction sector (dead zone in the middle), knob springs home on
+ *  release. Knob position is an Animated value — no re-render per move. */
+function SnakeJoystick({ size, onDir }: { size: number; onDir: (d: Dir) => void }) {
+  const knob = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+  const sector = useRef<Dir | null>(null);
+  const onDirRef = useRef(onDir);
+  onDirRef.current = onDir;
+  const maxR = size * 0.30;
+  const pan = useRef(PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: (_e, g) => { sector.current = null; handle(g.dx, g.dy); },
+    onPanResponderMove: (_e, g) => handle(g.dx, g.dy),
+    onPanResponderRelease: release,
+    onPanResponderTerminate: release,
+  })).current;
+  function handle(dx: number, dy: number) {
+    const dist = Math.hypot(dx, dy);
+    const cl = dist > maxR ? maxR / dist : 1;
+    knob.setValue({ x: dx * cl, y: dy * cl });
+    if (dist < size * 0.11) { sector.current = null; return; } // dead zone
+    const dir: Dir = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up');
+    if (dir !== sector.current) { sector.current = dir; onDirRef.current(dir); }
+  }
+  function release() {
+    sector.current = null;
+    Animated.spring(knob, { toValue: { x: 0, y: 0 }, useNativeDriver: true, speed: 26, bounciness: 12 }).start();
+  }
+  const knobSize = size * 0.42;
+  return (
+    <View
+      accessibilityLabel="Joystick: drag to steer"
+      {...pan.panHandlers}
+      style={{
+        width: size, height: size, borderRadius: 999, alignItems: 'center', justifyContent: 'center',
+        backgroundColor: V.board, borderWidth: 2.5, borderColor: V.boardEdge,
+        borderTopColor: 'rgba(170,240,255,0.85)', borderBottomWidth: 6, borderBottomColor: 'rgba(2,26,38,0.75)',
+        overflow: 'visible', ...shadow,
+      }}
+    >
+      <LinearGradient pointerEvents="none" colors={GRAD.deep} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }}
+        style={{ position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, borderRadius: 999 }} />
+      {(['up', 'down', 'left', 'right'] as Dir[]).map((d) => (
+        <View key={d} pointerEvents="none" style={{
+          position: 'absolute',
+          ...(d === 'up' ? { top: 7 } : d === 'down' ? { bottom: 7 } : d === 'left' ? { left: 7 } : { right: 7 }),
+          ...(d === 'up' || d === 'down' ? { left: '50%', marginLeft: -9 } : { top: '50%', marginTop: -9 }),
+        }}>
+          <TriMark dir={d} size={18} color="rgba(255,201,60,0.55)" />
+        </View>
+      ))}
+      <Animated.View pointerEvents="none" style={{
+        width: knobSize, height: knobSize, borderRadius: 999, alignItems: 'center', justifyContent: 'center',
+        overflow: 'hidden', backgroundColor: V.gold, borderWidth: 2.5, borderColor: '#FFF3C4',
+        borderBottomWidth: 6, borderBottomColor: '#9A6A06',
+        transform: knob.getTranslateTransform(), ...shadow,
+      }}>
+        <LinearGradient pointerEvents="none" colors={GRAD.gold} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
+        <View pointerEvents="none" style={gloss} />
+        <View pointerEvents="none" style={{
+          width: knobSize * 0.34, height: knobSize * 0.34, borderRadius: 999,
+          backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 2, borderColor: 'rgba(154,106,6,0.5)',
+        }} />
+      </Animated.View>
+    </View>
+  );
+}
+
+/** Obvious D-pad / Joystick choice, persisted across sessions. */
+function SnakeControlToggle({ value, onChange }: { value: SnakeControls; onChange: (v: SnakeControls) => void }) {
+  const opt = (v: SnakeControls, label: string) => {
+    const active = value === v;
+    return (
+      <Pressable key={v} accessibilityRole="button" accessibilityLabel={`${label} controls`}
+        accessibilityState={{ selected: active }} hitSlop={4}
+        onPress={() => { if (!active) { playGameSound('snake', 'flip'); onChange(v); } }}>
+        <View style={{
+          paddingVertical: 5, paddingHorizontal: 18, borderRadius: 999, overflow: 'hidden',
+          backgroundColor: active ? V.gold : 'transparent',
+        }}>
+          {active ? <LinearGradient pointerEvents="none" colors={GRAD.gold}
+            start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} /> : null}
+          <Text style={{ fontFamily: FONT, fontSize: 15, color: active ? V.ink : V.muted }}>{label}</Text>
+        </View>
+      </Pressable>
+    );
+  };
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+      <Text style={{ fontFamily: FONT, fontSize: 13, color: V.muted }}>Controls</Text>
+      <View style={{
+        flexDirection: 'row', backgroundColor: V.board, borderRadius: 999, borderWidth: 2,
+        borderColor: V.boardEdge, borderTopColor: 'rgba(170,240,255,0.85)',
+        borderBottomWidth: 4, borderBottomColor: 'rgba(2,26,38,0.75)',
+        padding: 3, gap: 3, ...shadow,
+      }}>
+        {opt('dpad', 'D-Pad')}
+        {opt('joystick', 'Joystick')}
       </View>
     </View>
   );
@@ -271,14 +456,8 @@ function Pop({ popKey, children }: { popKey: string | number; children: React.Re
   );
 }
 
-/** Banner floating over the board's bottom edge — saves a layout row. */
-function OverlayBanner({ text, tone }: { text: string; tone?: 'gold' | 'red' | 'teal' }) {
-  return (
-    <View pointerEvents="none" style={styles.overlay}>
-      <Banner key={text} text={text} tone={tone} />
-    </View>
-  );
-}
+// (OverlayBanner removed: banners now sit in the in-flow StatusSlot so
+// nothing covers the board.)
 
 /* ------------------------------------------------------------------ */
 /* Snake — fixed-timestep sim, rAF-interpolated render (no jump/flash) */
@@ -357,11 +536,22 @@ export function SnakeGame() {
   const { tier, award, advance } = useLevel('snake');
   const tierRef = useRef(tier);
   tierRef.current = tier;
-  const { height: winH } = useWindowDimensions();
-  const avail = useAvail(winH < 700 ? 398 : 414); // +LevelBar row
-  const cell = Math.floor((avail.square - 16) / S_COLS);
+  const { width: winW, height: winH } = useWindowDimensions();
+  // Jad (2026-12-31): bigger board, bigger gaming. The board now takes
+  // the full slot width (366pt at 390 wide: gameBody pads 12pt a side)
+  // with fractional cells instead of flooring to whole points, a slimmer
+  // 5pt frame, a 38pt status row and a compact 118pt controller, so the
+  // board — not the chrome — owns the screen. Board + status share the
+  // measured slot between the chips and the pinned toggle/controller,
+  // so on a short screen the board (not the D-pad) shrinks and controls
+  // stay fully on-screen. At 390x844 web: slot ~451 high, width caps
+  // the board at outer=366, cell=(366-10)/16=22.25 (was outer 336,
+  // cell 20). Fallbacks below are pre-measure only.
+  const slot = useBoardSlot(Math.min(winW, 480) - 24, Math.max(300, winH - 393));
+  const cell = Math.max(4, (Math.min(slot.w, slot.h - 38) - 10) / S_COLS);
   const boardPx = cell * S_COLS;
-  const outer = boardPx + 16;
+  const outer = boardPx + 10;
+  const controlSize = winH < 700 ? 104 : 118; // D-pad and joystick share it
 
   // Segment positions live in Animated.ValueXYs painted from the rAF loop
   // (transform only, native side) — NOT React state. The old design set
@@ -398,6 +588,7 @@ export function SnakeGame() {
   const [won, setWon] = useState(false);
   const [dirUi, setDirUi] = useState<Dir>('right');
   const [diff, setDiff] = useStoredState<SnakeDiff>('ac-snake-diff', 'classic', oneOf('chill', 'classic', 'turbo'));
+  const [controls, setControls] = useStoredState<SnakeControls>('ac-snake-controls', 'dpad', oneOf('dpad', 'joystick'));
   const [best, updateBest] = useBest(diff === 'classic' ? 'snake' : `snake-${diff}`);
   const [eatFx, setEatFx] = useState<{ x: number; y: number; key: number } | null>(null);
 
@@ -573,12 +764,15 @@ export function SnakeGame() {
   const steer = useCallback((d: Dir) => {
     if (statusRef.current === 'over' || statusRef.current === 'paused') return;
     const q = queueSnakeDir(queueRef.current, dirRef.current, d);
-    if (q !== queueRef.current) {
+    const accepted = q !== queueRef.current;
+    if (accepted) {
       if (queueRef.current.length === 0) setDirUi(d); // eyes turn now: swipe registers instantly
       queueRef.current = q;
       playGameSound('snake', 'move');
     }
-    if (statusRef.current === 'ready') {
+    // From ready, only an accepted turn (or straight ahead) starts the
+    // run — pressing the illegal reverse must not launch the snake.
+    if (statusRef.current === 'ready' && (accepted || d === dirRef.current)) {
       accRef.current = 0;
       statusRef.current = 'playing';
       setStatus('playing');
@@ -668,7 +862,7 @@ export function SnakeGame() {
 
   const dim = status === 'over' && !won;
   return (
-    <View style={styles.wrap}>
+    <View style={[styles.wrap, { gap: 5 }]}>
       <LevelBar gameId="snake" />
       <Row>
         <AnimatedPill label="SCORE" value={`${score}/${goal}`} />
@@ -680,7 +874,9 @@ export function SnakeGame() {
         value={diff}
         onChange={changeDiff}
       />
-
+      {/* Board + status row centred in the measured slot between the
+          chips and the pinned toggle/controls. */}
+      <View style={boardSlotStyle} onLayout={slot.onLayout}>
       <View style={{ width: outer, height: outer }}>
         <View
           ref={boardViewRef}
@@ -690,7 +886,7 @@ export function SnakeGame() {
         >
           <Animated.View
             pointerEvents="none"
-            style={[styles.board, { width: outer, height: outer, transform: [{ translateX: shake }] }]}
+            style={[styles.board, { width: outer, height: outer, padding: 5, transform: [{ translateX: shake }] }]}
           >
             <BoardTexture radius={25} />
             <BoardSheen />
@@ -732,31 +928,40 @@ export function SnakeGame() {
             </View>
           </Animated.View>
         </View>
-        {status === 'over' ? (
-          <OverlayBanner text={won ? `Level cleared — score ${score}!` : `Game over — score ${score}`} tone={won ? 'gold' : 'red'} />
-        ) : status === 'paused' ? (
-          <OverlayBanner text="Paused" tone="teal" />
-        ) : status === 'ready' ? (
-          <OverlayBanner text={`Swipe to steer · reach ${goal} to clear the level`} tone="teal" />
-        ) : null}
       </View>
-
-      <ArrowPad onDir={steer} />
-      <Row>
-        {status === 'over' && won ? (
-          <>
-            <Btn label="Next Level" gold onPress={nextLevel} />
-            {segCount < S_COLS * S_ROWS ? <Btn label="Keep Playing" small onPress={keepPlaying} /> : null}
-          </>
-        ) : status === 'playing' ? (
-          <Btn label="Pause" small onPress={pause} />
-        ) : status === 'paused' ? (
-          <Btn label="Resume" small gold onPress={resume} />
-        ) : (
-          <Btn label={status === 'over' ? 'Play Again' : 'Start'} small gold onPress={() => reset(true)} />
-        )}
-        <Btn label="New Game" small onPress={() => reset(false)} />
-      </Row>
+      <StatusSlot
+        height={38}
+        text={status === 'over' ? (won ? `Level cleared — score ${score}!` : `Game over — score ${score}`)
+          : status === 'paused' ? 'Paused'
+          : status === 'ready' ? `Steer or swipe · reach ${goal}` : undefined}
+        tone={status === 'over' ? (won ? 'gold' : 'red') : 'teal'}
+      />
+      </View>
+      <SnakeControlToggle value={controls} onChange={setControls} />
+      {/* Chosen controller in the middle, action buttons flanking it —
+          pinned to the bottom, nothing covers the board. */}
+      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, alignSelf: 'stretch', paddingHorizontal: 6 }}>
+        <View style={{ flex: 1, alignItems: 'center', gap: 10 }}>
+          <Btn label="New Game" small onPress={() => reset(false)} />
+        </View>
+        {controls === 'dpad'
+          ? <SnakeDPad size={controlSize} onDir={steer} />
+          : <SnakeJoystick size={controlSize} onDir={steer} />}
+        <View style={{ flex: 1, alignItems: 'center', gap: 10 }}>
+          {status === 'over' && won ? (
+            <>
+              <Btn label="Next Level" gold small onPress={nextLevel} />
+              {segCount < S_COLS * S_ROWS ? <Btn label="Keep Playing" small onPress={keepPlaying} /> : null}
+            </>
+          ) : status === 'playing' ? (
+            <Btn label="Pause" small onPress={pause} />
+          ) : status === 'paused' ? (
+            <Btn label="Resume" small gold onPress={resume} />
+          ) : (
+            <Btn label={status === 'over' ? 'Play Again' : 'Start'} small gold onPress={() => reset(true)} />
+          )}
+        </View>
+      </View>
     </View>
   );
 }
@@ -1004,6 +1209,14 @@ const TileView = React.memo(function TileView({ tile, cell, step, pad, prog }: {
           position: 'absolute', width: cell, height: cell,
           left: pad + tile.fc * step, top: pad + tile.fr * step,
           backgroundColor: col.bg, borderColor: col.edge, borderWidth: 2,
+          // No shadow/elevation on ordinary tiles: up to 16 shadowed views
+          // sliding at once is the main Android jank source. Depth comes
+          // from the gradient + bottom edge; only 2048+ keeps a glow.
+          borderBottomWidth: 4, borderBottomColor: 'rgba(4,40,52,0.35)',
+          ...(tile.v >= 2048 ? {
+            shadowColor: '#FFB800', shadowOpacity: 0.75, shadowRadius: 14,
+            shadowOffset: { width: 0, height: 4 }, elevation: 8,
+          } : null),
           zIndex: tile.gone ? 1 : tile.spawn ? 3 : 2,
           opacity: tile.spawn
             ? scale.interpolate({ inputRange: [0.4, 0.85, 1], outputRange: [0, 1, 1] })
@@ -1014,7 +1227,6 @@ const TileView = React.memo(function TileView({ tile, cell, step, pad, prog }: {
     >
       <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.38)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.16)']}
         locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
-      {tile.v >= 256 ? <GlassShine radius={17} /> : null}
       <Text style={[styles.tile2048Text, { color: col.fg, fontSize: cell * (digits >= 5 ? 0.3 : digits === 4 ? 0.36 : digits === 3 ? 0.44 : 0.52) }]}>
         {tile.v}
       </Text>
@@ -1046,7 +1258,7 @@ export function Game2048() {
   tierRef.current = tier;
   const { noteSolve, splash } = useMotivation();
   const { height } = useWindowDimensions();
-  const avail = useAvail(height < 700 ? 352 : 368); // +LevelBar row
+  const avail = useAvail(height < 700 ? 404 : 420); // +LevelBar row + status slot
   const outer = avail.square;
   const pad = 10;
   const gap = Math.max(6, Math.round(outer * 0.022));
@@ -1068,6 +1280,7 @@ export function Game2048() {
   const [score, setScore] = useState(0);
   const [over, setOver] = useState(false);
   const [showWin, setShowWin] = useState(false);
+  const [won, setWon] = useState(false); // reached 2048 this run (Next Level stays available)
   const [locked, setLocked] = useState(false);
   const [gainFx, setGainFx] = useState<{ n: number; key: number } | null>(null);
   const [best, updateBest] = useBest('2048');
@@ -1079,7 +1292,7 @@ export function Game2048() {
   const tilesRef = useRef(tiles);
   tilesRef.current = tiles;
   const lockRef = useRef(false);
-  const bufferRef = useRef<Dir | null>(null);   // one buffered move while sliding
+  const bufferRef = useRef<Dir[]>([]);          // up to 2 queued moves while sliding (FIFO)
   const genRef = useRef(0);                     // invalidates stale animation callbacks
   const prog = useRef(new Animated.Value(1)).current;
   const shake = useRef(new Animated.Value(0)).current;
@@ -1100,6 +1313,7 @@ export function Game2048() {
           const b = g.board;
           const sc = typeof g.score === 'number' && Number.isFinite(g.score) && g.score >= 0 ? Math.floor(g.score) : 0;
           wonRef.current = g.won === true || b.some((n) => n >= 2048);
+          setWon(wonRef.current);
           xpWatermarkRef.current = sc; // resumed score was already paid for
           winAwardedRef.current = wonRef.current;
           const hist = Array.isArray(g.history)
@@ -1119,7 +1333,12 @@ export function Game2048() {
   }, [tilesFrom]);
   useEffect(() => {
     if (!hydrated) return;
-    AsyncStorage.setItem('ac-2048-game', JSON.stringify({ board, score, won: wonRef.current, history: history.slice(-20) })).catch(() => {});
+    // Debounced: one write per settled position, not two per move
+    // (history changes at slide start, board/score at slide end).
+    const id = setTimeout(() => {
+      AsyncStorage.setItem('ac-2048-game', JSON.stringify({ board, score, won: wonRef.current, history: history.slice(-20) })).catch(() => {});
+    }, 350);
+    return () => clearTimeout(id);
   }, [board, score, history, hydrated]);
 
   const advanceGenRef = useRef(0);
@@ -1130,9 +1349,10 @@ export function Game2048() {
     prog.stopAnimation();
     prog.setValue(1);
     lockRef.current = false;
-    bufferRef.current = null;
+    bufferRef.current = [];
     setLocked(false);
     wonRef.current = false;
+    setWon(false);
     xpWatermarkRef.current = 0;
     winAwardedRef.current = false;
     const b = fresh2048(tierOverride ?? tierRef.current);
@@ -1151,7 +1371,7 @@ export function Game2048() {
   const doMove = useCallback((dir: Dir) => {
     const cur = stateRef.current;
     if (cur.over) return;
-    if (lockRef.current) { bufferRef.current = dir; return; } // buffer, don't drop or double-apply
+    if (lockRef.current) { if (bufferRef.current.length < 2) bufferRef.current.push(dir); return; } // queue, don't drop or double-apply
     const res = move2048(cur.board, dir);
     if (!res.moved) {
       playGameSound('2048', 'error');
@@ -1230,7 +1450,7 @@ export function Game2048() {
     const gen = ++genRef.current;
     prog.setValue(0); // before the moving tiles commit: no one-frame flash at destination
     setTiles(moving);
-    Animated.timing(prog, { toValue: 1, duration: 170, easing: Easing.out(Easing.cubic), useNativeDriver: true })
+    Animated.timing(prog, { toValue: 1, duration: 115, easing: Easing.out(Easing.cubic), useNativeDriver: true })
       .start(({ finished }) => {
         if (!finished || genRef.current !== gen) return;
         lockRef.current = false;
@@ -1243,15 +1463,16 @@ export function Game2048() {
         updateBest(newScore);
         if (!wonRef.current && nextBoard.some((v) => v >= 2048)) {
           wonRef.current = true;
+          setWon(true);
           setShowWin(true);
           celebrate({ count: 30 }); // the 2048 tile itself, on top of the win sound's central confetti
           playGameSound('2048', 'win');
           if (!winAwardedRef.current) { winAwardedRef.current = true; award(40); }
         }
         if (isOver) { setOver(true); playGameSound('2048', 'error'); }
-        const buffered = bufferRef.current;
-        bufferRef.current = null;
+        const buffered = bufferRef.current.shift();
         if (buffered && !isOver) doMoveRef.current(buffered);
+        else if (isOver) bufferRef.current = [];
       });
   }, [prog, shake, updateBest, award, noteSolve]);
   doMoveRef.current = doMove;
@@ -1259,10 +1480,11 @@ export function Game2048() {
   const undo = () => {
     if (lockRef.current || history.length === 0) return;
     dirtyRef.current = true;
-    bufferRef.current = null;
+    bufferRef.current = [];
     const h = history[history.length - 1];
     setHistory(history.slice(0, -1));
     wonRef.current = h.won;               // undoing past 2048 re-arms the win banner
+    setWon(h.won);
     stateRef.current = { board: h.board, score: h.score, over: !canMove2048(h.board) };
     prog.setValue(1);
     setTiles(tilesFrom(h.board, true));
@@ -1281,8 +1503,14 @@ export function Game2048() {
     const gen = advanceGenRef.current;
     try { const lvl = await advance(); if (advanceGenRef.current === gen) reset(tierForLevel(lvl)); } finally { advancingRef.current = false; }
   };
-  const pan = useSwipe(doMove);
+  const pan = useSwipe(doMove, undefined, 44); // 44pt per fire: one drag = one move, repeat swipes queue
   const top = Math.max(...board);
+  const boardChrome = useMemo(() => (
+    <>
+      <BoardTexture radius={25} />
+      <BoardSheen />
+    </>
+  ), []);
 
   return (
     <View style={styles.wrap}>
@@ -1293,35 +1521,35 @@ export function Game2048() {
         <AnimatedPill label="TOP TILE" value={top} />
       </Row>
 
+      <View style={{ flex: 1 }} />
       <View style={{ width: boardPx, height: boardPx }}>
         <Animated.View
           style={[styles.board, { width: boardPx, height: boardPx, transform: [{ translateX: shake }] }]}
           {...pan}
         >
-          <BoardTexture radius={25} />
-          <BoardSheen />
+          {boardChrome}
           <Cells2048 cell={cell} step={step} pad={pad} />
           {tiles.map((t) => (
             <TileView key={t.id} tile={t} cell={cell} step={step} pad={pad} prog={prog} />
           ))}
           {gainFx ? <GainFx key={gainFx.key} n={gainFx.n} /> : null}
         </Animated.View>
-        {over ? (
-          <OverlayBanner text={`No moves left — score ${score}`} tone="red" />
-        ) : showWin ? (
-          <OverlayBanner text="You made 2048! Keep going" />
-        ) : hint ? (
-          <OverlayBanner text={`Hint: swipe ${DIR_WORD[hint]}`} tone="teal" />
-        ) : null}
       </View>
-
+      <StatusSlot
+        text={over ? `No moves left — score ${score}`
+          : showWin ? 'You made 2048! Keep going'
+          : hint ? `Hint: swipe ${DIR_WORD[hint]}` : undefined}
+        tone={over ? 'red' : hint && !showWin ? 'teal' : 'gold'}
+        hint="Swipe to slide · merge matching tiles"
+      />
+      <View style={{ flex: 1 }} />
       <ArrowPad onDir={doMove} />
       <Row>
-        {showWin ? <Btn label="Next Level" gold onPress={nextLevel} /> : null}
+        {won ? <Btn label="Next Level" gold onPress={nextLevel} /> : null}
         {showWin && !over ? <Btn label="Continue" small onPress={() => setShowWin(false)} /> : null}
         <Btn label="Hint" small disabled={over || locked} onPress={() => setHint(hint2048(stateRef.current.board))} />
         <Btn label="Undo" small disabled={!history.length || locked} onPress={undo} />
-        <Btn label="New Game" small gold={!showWin} onPress={() => reset()} />
+        <Btn label="New Game" small gold={!won} onPress={() => reset()} />
       </Row>
       {splash}
     </View>
@@ -1444,13 +1672,21 @@ const MemoryCardView = React.memo(function MemoryCardView({ card, size, peek, in
         {/* back face */}
         <Animated.View
           style={[styles.memCard, faceBase, {
-            backgroundColor: V.purple, borderColor: '#C4B0FF', borderWidth: 2,
+            // Calm identical backs: deep teal + one small gold diamond +
+            // thin gold inner ring. Every back is the same, so nothing
+            // about a card can be read from its back.
+            backgroundColor: '#0A4A57', borderColor: V.boardEdge, borderWidth: 2,
+            borderBottomWidth: 4, borderBottomColor: 'rgba(2,26,38,0.75)',
             transform: [{ perspective: 800 }, { rotateY: flipA.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '180deg'] }) }],
           }]}
         >
-          <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.34)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.14)']}
+          <LinearGradient pointerEvents="none" colors={['rgba(120,225,255,0.18)', 'rgba(255,255,255,0)', 'rgba(0,0,0,0.22)']}
             locations={[0, 0.45, 1]} start={{ x: 0.15, y: 0 }} end={{ x: 0.85, y: 1 }} style={styles.fill} />
-          <Mark kind="sparkle" size={size * 0.42} color={V.gold} />
+          <View pointerEvents="none" style={{
+            position: 'absolute', left: 5, right: 5, top: 5, bottom: 5, borderRadius: 14,
+            borderWidth: 1.5, borderColor: 'rgba(255,201,60,0.55)',
+          }} />
+          <Mark kind="diamond" size={size * 0.34} color={V.gold} />
         </Animated.View>
         {/* front face */}
         <Animated.View
@@ -1458,6 +1694,7 @@ const MemoryCardView = React.memo(function MemoryCardView({ card, size, peek, in
             backgroundColor: faceBg,
             borderColor: card.matched ? ownerColor : MEM_COLORS[card.sym],
             borderWidth: card.matched ? 3 : 2,
+            borderBottomWidth: 4, borderBottomColor: 'rgba(4,40,52,0.30)',
             transform: [{ perspective: 800 }, { rotateY: flipA.interpolate({ inputRange: [0, 1], outputRange: ['180deg', '360deg'] }) }],
           }]}
         >
@@ -1475,16 +1712,25 @@ export function MemoryGame() {
   const tierRef = useRef(tier);
   tierRef.current = tier;
   const { noteSolve, splash } = useMotivation();
-  const avail = useAvail(418); // +LevelBar row
+  const avail = useAvail(418); // pre-measure fallback only
+  const slot = useBoardSlot(avail.w, avail.h);
   const [level, setLevel] = useStoredState<MemLevel>('ac-memory-level', 'classic', oneOf('easy', 'classic', 'hard'));
   const [mode, setMode] = useStoredState<Mode>('ac-memory-mode', 'solo', oneOf('solo', 'duo'));
   const [pairCount, setPairCount] = useState(8); // pairs in the current deal
   const cols = pairCount > 8 ? 6 : 4;
   const rows = Math.ceil((pairCount * 2) / cols);
   const gap = 8;
-  const cell = Math.max(38, Math.floor(Math.min(
-    (avail.w - gap * (cols - 1)) / cols,
-    (avail.h - gap * (rows - 1)) / rows,
+  // Frame chrome: padding 10/side + border 2.5/side horizontally (25),
+  // padding 10/side + border 2.5 top / 5 bottom vertically (27.5). The
+  // old maths forgot the border, so the content box was 5pt too narrow
+  // and the last column wrapped to a new row (3-wide grid overflowing
+  // the bottom at 390x844). Cell is now min(width term, measured-slot
+  // height term); no minimum-size floor may override the fit.
+  // Classic at 390x844: slot ~454 tall, cell=min((358-25-24)/4,
+  // (454-27.5-24)/4)=min(77,100)=77; grid 357 x 359.5, centred.
+  const cell = Math.max(1, Math.floor(Math.min(
+    (Math.min(avail.w, slot.w) - 25 - gap * (cols - 1)) / cols,
+    (slot.h - 27.5 - gap * (rows - 1)) / rows,
   )));
 
   const [cards, setCards] = useState<MemCard[]>(() => freshMemory(8));
@@ -1723,15 +1969,25 @@ export function MemoryGame() {
         onChange={(l) => { userDealChange.current = true; setLevel(l); }}
       />
 
-      <View style={[styles.memGrid, { width: cell * cols + gap * (cols - 1) }]}>
+      <View style={boardSlotStyle} onLayout={slot.onLayout}>
+      <View style={[styles.memGrid, {
+        // Explicit width AND height, border included, so exactly `cols`
+        // cards fit per row and the frame can never grow past the slot.
+        width: cell * cols + gap * (cols - 1) + 25,
+        height: cell * rows + gap * (rows - 1) + 27.5,
+        padding: 10, alignContent: 'center',
+        backgroundColor: V.board, borderWidth: 2.5, borderColor: V.boardEdge,
+        borderTopColor: 'rgba(170,240,255,0.85)', borderBottomWidth: 5,
+        borderBottomColor: 'rgba(2,26,38,0.75)', borderRadius: 25,
+      }]}>
         {/* No overflow:'hidden' here: matched cards pop to 1.13 scale and
             edge cards would clip. BoardTexture clips itself to its radius. */}
-        <BoardTexture radius={20} />
+        <BoardTexture radius={25} />
         {cards.map((card, i) => (
           <MemoryCardView key={`${gameId}-${card.id}`} card={card} size={cell} peek={peek} index={i} onFlip={flip} />
         ))}
       </View>
-
+      </View>
       <TurnBar color={won ? V.gold : duo ? (turn === 1 ? P1 : P2) : V.teal} text={status} />
       <Row>
         {!duo ? <Btn label={`Peek (${peeksLeft})`} small disabled={peeksLeft <= 0 || peek || won} onPress={doPeek} /> : null}
@@ -1877,8 +2133,20 @@ export function TicTacToeGame() {
   const { tier, award, advance } = useLevel('tictac');
   const tierRef = useRef(tier);
   tierRef.current = tier;
-  const avail = useAvail(426); // +LevelBar row
-  const cell = Math.floor((avail.square - 16) / 3);
+  const avail = useAvail(426); // pre-measure fallback only
+  const slot = useBoardSlot(avail.w, avail.h);
+  // Frame chrome: gaps 16 + padding 8/side + border 2.5/side = 37 wide,
+  // gaps 16 + padding 16 + border 2.5 top / 5 bottom = 39.5 tall. The
+  // old width (3*cell+32) forgot the border, leaving the content box
+  // 5pt too narrow, so cells wrapped 2-per-row and the board ran off
+  // the bottom at 390x844. Cell is min(width term, measured-slot
+  // height term) and used for both dimensions: true squares.
+  // At 390x844: slot ~454 tall, cell=min((358-37)/3,(454-39.5)/3)
+  // =min(107,138)=107; grid 358 x 360.5, centred, controls visible.
+  const cell = Math.max(1, Math.floor(Math.min(
+    (Math.min(avail.w, slot.w) - 37) / 3,
+    (slot.h - 39.5) / 3,
+  )));
 
   const [board, setBoard] = useState<Mark[]>(() => new Array<Mark>(9).fill(''));
   const [mode, setMode] = useStoredState<Mode>('ac-ttt-mode', 'solo', oneOf('solo', 'duo'));
@@ -2095,8 +2363,16 @@ export function TicTacToeGame() {
         />
       ) : null}
 
-      <View style={[styles.tttGrid, { width: cell * 3 + 16, borderRadius: 20, overflow: 'hidden' }]}>
-        <BoardTexture radius={20} />
+      <View style={boardSlotStyle} onLayout={slot.onLayout}>
+      <View style={[styles.tttGrid, {
+        // Explicit width AND height, border included: exactly 3 square
+        // cells per row, frame never taller than the measured slot.
+        width: cell * 3 + 37, height: cell * 3 + 39.5,
+        padding: 8, alignContent: 'center', borderRadius: 25, overflow: 'hidden',
+        backgroundColor: V.board, borderWidth: 2.5, borderColor: V.boardEdge,
+        borderTopColor: 'rgba(170,240,255,0.85)', borderBottomWidth: 5, borderBottomColor: 'rgba(2,26,38,0.75)',
+      }]}>
+        <BoardTexture radius={25} />
         {board.map((mark, i) => (
           <TttCell
             key={i}
@@ -2112,7 +2388,7 @@ export function TicTacToeGame() {
           />
         ))}
       </View>
-
+      </View>
       <TurnBar color={turnColor} text={status} />
       <Row>
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHint(tttHintMove(board))} /> : null}
@@ -2650,6 +2926,7 @@ export function Connect4Game() {
         />
       ) : null}
 
+      <View style={{ flex: 1 }} />
       <View style={[styles.board, styles.c4Board]}>
         <BoardTexture radius={25} />
         <BoardSheen />
@@ -2692,7 +2969,7 @@ export function Connect4Game() {
           );
         })}
       </View>
-
+      <View style={{ flex: 1 }} />
       <TurnBar color={turnColor} text={status} />
       <Row>
         {!duo ? <Btn label="Hint" small disabled={aiTurn || roundOver} onPress={() => setHintCol(c4HintMove(board))} /> : null}
@@ -2720,14 +2997,13 @@ export function Connect4Game() {
 /* ------------------------------------------------------------------ */
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 9, paddingVertical: 4 },
+  wrap: { flex: 1, alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 9, paddingVertical: 4 },
   fill: { position: 'absolute', left: 0, right: 0, top: 0, bottom: 0 },
   board: {
     backgroundColor: V.board, borderWidth: 2.5, borderColor: V.boardEdge,
     borderTopColor: 'rgba(170,240,255,0.85)', borderBottomWidth: 5, borderBottomColor: 'rgba(2,26,38,0.75)',
     borderRadius: 25, padding: 8, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow,
   },
-  overlay: { position: 'absolute', left: 0, right: 0, bottom: 12, alignItems: 'center', zIndex: 6 },
 
   turnBar: {
     flexDirection: 'row', alignItems: 'center', gap: 9,
@@ -2754,11 +3030,11 @@ const styles = StyleSheet.create({
   snakeEyes: { flexDirection: 'row', gap: 5 },
   snakeEyesCol: { flexDirection: 'column', gap: 5 },
 
-  tile2048: { borderRadius: 17, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },
+  tile2048: { borderRadius: 17, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
   tile2048Text: { fontFamily: FONT2 },
 
   memGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
-  memCard: { borderRadius: 19, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },
+  memCard: { borderRadius: 19, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' }, // no per-card shadow: 24 flipping shadowed views jank; bottom edge gives depth
 
   tttGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
   tttCell: { borderRadius: 21, alignItems: 'center', justifyContent: 'center', overflow: 'hidden', ...shadow },

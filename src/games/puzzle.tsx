@@ -28,27 +28,34 @@ const V = {
 };
 
 /** Full-width action button, always >=48px tall (shared Btn small is ~37px). */
-function ActionBtn({ label, onPress, tone = 'cyan', disabled, wide }: {
+function ActionBtn({ label, onPress, tone = 'cyan', disabled, wide, flex, fontSize }: {
   label: string; onPress: () => void; tone?: 'cyan' | 'gold' | 'red' | 'purple'; disabled?: boolean; wide?: boolean;
+  /** Share of the row width (default 1; `wide` = 1.7). Long labels get a
+      bigger share + smaller font so they fit instead of truncating. */
+  flex?: number; fontSize?: number;
 }) {
   const bg = tone === 'gold' ? V.gold : tone === 'red' ? V.red : tone === 'purple' ? V.purple : V.keyBg2;
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
       onPress={() => { buzz(); onPress(); }} hitSlop={{ top: 4, bottom: 4 }}
-      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg }, wide && { flex: 1.7 }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
-      <Text style={[styles.actionBtnText, tone === 'gold' && { color: C.ink }]} numberOfLines={1}>{label}</Text>
+      style={({ pressed }) => [styles.actionBtn, { backgroundColor: bg, flex: flex ?? (wide ? 1.7 : 1) }, disabled && { opacity: 0.4 }, pressed && { transform: [{ scale: 0.96 }], opacity: 0.85 }]}>
+      <Text style={[styles.actionBtnText, tone === 'gold' && { color: C.ink }, fontSize ? { fontSize } : null]}
+        numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>{label}</Text>
     </Pressable>
   );
 }
 
 /** Selectable chip, always >=44px tall, shares the row width evenly. */
-function Chip({ label, on, onPress }: { label: string; on?: boolean; onPress: () => void }) {
+function Chip({ label, on, onPress, disabled, a11y }: {
+  label: string; on?: boolean; onPress: () => void; disabled?: boolean; a11y?: string;
+}) {
   return (
     <Pressable
-      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: !!on }}
+      accessibilityRole="button" accessibilityLabel={a11y || label}
+      accessibilityState={{ selected: !!on, disabled: !!disabled }} disabled={disabled}
       onPress={onPress} hitSlop={{ top: 4, bottom: 4 }}
-      style={({ pressed }) => [styles.chip, on && styles.chipOn, pressed && { opacity: 0.8 }]}>
+      style={({ pressed }) => [styles.chip, on && styles.chipOn, disabled && { opacity: 0.4 }, pressed && { opacity: 0.8 }]}>
       <Text style={[styles.chipText, on && { color: C.ink }]} numberOfLines={1}>{label}</Text>
     </Pressable>
   );
@@ -583,10 +590,15 @@ export function SudokuGame() {
   const dirtyRef = useRef(false);     // player acted before the save loaded
   const restoredRef = useRef(false);  // resumed puzzle: tier re-deal must not wipe it
   const hintBusyRef = useRef(false);
+  const placeGuardRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const wonRef = useRef(false);
   const pushHistory = () => setHistory((h) => [...h.slice(-99), { board, notes }]);
   const undo = () => {
     if (hintBusyRef.current) return; // token spend in flight
+    // Double-tap guard: a stale second tap would pop two history entries
+    // but restore the same board, silently skipping a state.
+    if (placeGuardRef.current.key === 'undo' && Date.now() - placeGuardRef.current.at < 350) return;
+    placeGuardRef.current = { key: 'undo', at: Date.now() };
     dirtyRef.current = true;
     const last = history[history.length - 1];
     if (!last) return;
@@ -753,12 +765,24 @@ export function SudokuGame() {
     if (hintBusyRef.current) return; // token spend in flight
     dirtyRef.current = true;
     if (sel < 0 || game.given[sel] || over) return;
+    // Double-tap guard (digit entry only; note toggling stays instant):
+    // a stale second tap of the same digit would count a second mistake
+    // and push a duplicate history entry for one placement.
+    if (!notesMode || d === 0) {
+      const key = `${sel}:${d}`;
+      if (placeGuardRef.current.key === key && Date.now() - placeGuardRef.current.at < 350) return;
+      placeGuardRef.current = { key, at: Date.now() };
+    }
     setHintMsg('');
     // A digit already placed 9 times is complete; placing it again can only
-    // create a conflict (and farm mistakes), so refuse it.
-    if (d !== 0 && board[sel] !== d && board.filter((v) => v === d).length >= 9) { buzz('error'); playGameSound('sudoku', 'error'); return; }
+    // create a conflict (and farm mistakes), so refuse it — and say why.
+    if (d !== 0 && board[sel] !== d && board.filter((v) => v === d).length >= 9) {
+      buzz('error'); playGameSound('sudoku', 'error');
+      setHintMsg(`All 9 ${d}s are placed — erase one first.`);
+      return;
+    }
     if (notesMode && d !== 0) {
-      if (board[sel] !== 0) return;
+      if (board[sel] !== 0) { setHintMsg('That cell already has a number — erase it first.'); return; }
       pushHistory();
       setNotes((prev) =>
         prev.map((ns, j) => (j !== sel ? ns : ns.includes(d) ? ns.filter((n) => n !== d) : [...ns, d].sort((a, b) => a - b))),
@@ -799,44 +823,51 @@ export function SudokuGame() {
 
   const useHint = async () => {
     dirtyRef.current = true;
+    // Busy for the WHOLE hint, free ones included: a double-tap on a free
+    // hint read stale state and burned two hints revealing one cell.
     if (over || hintBusyRef.current) return;
-    // Reveal the selected cell if it is empty/wrong, else the first empty/wrong cell.
-    let i = sel >= 0 && !game.given[sel] && board[sel] !== game.solution[sel] ? sel : -1;
-    if (i < 0) i = board.findIndex((v, j) => !game.given[j] && v !== game.solution[j]);
-    if (i < 0) return;
-    if (hints >= SUDOKU_FREE_HINTS) {
-      // Free hints exhausted: spend 1 coin hint token (fresh read, so a
-      // hub-shop purchase is honoured), else point at the shop.
-      hintBusyRef.current = true;
-      const tokens = await loadHintTokens();
-      setHintTokens(tokens);
-      if (tokens <= 0) {
-        hintBusyRef.current = false;
-        buzz('error'); playGameSound('sudoku', 'error');
-        setHintMsg('No free hints left — buy hint tokens in the hub shop.');
-        return;
+    hintBusyRef.current = true;
+    try {
+      // Reveal the selected cell if it is empty/wrong, else the first empty/wrong cell.
+      let i = sel >= 0 && !game.given[sel] && board[sel] !== game.solution[sel] ? sel : -1;
+      if (i < 0) i = board.findIndex((v, j) => !game.given[j] && v !== game.solution[j]);
+      if (i < 0) return;
+      let spentToken = false;
+      if (hints >= SUDOKU_FREE_HINTS) {
+        // Free hints exhausted: spend 1 coin hint token (fresh read, so a
+        // hub-shop purchase is honoured), else point at the shop.
+        const tokens = await loadHintTokens();
+        setHintTokens(tokens);
+        if (tokens <= 0) {
+          buzz('error'); playGameSound('sudoku', 'error');
+          setHintMsg('No free hints left — buy hint tokens in the hub shop.');
+          return;
+        }
+        await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
+        setHintTokens(tokens - 1);
+        spentToken = true;
       }
-      await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
-      setHintTokens(tokens - 1);
+      setHintMsg(spentToken ? 'Used 1 hint token — cell revealed.' : '');
+      pushHistory();
+      const d = game.solution[i];
+      const next = [...board];
+      next[i] = d;
+      setBoard(next);
+      setNotes((prev) => clearPeerNotes(i, d, prev.map((ns, j) => (j === i ? [] : ns))));
+      setSel(i);
+      setLastPlace({ i, stamp: Date.now(), wrong: false });
+      setHints((h) => h + 1);
+      rewardedRef.current.add(i);
+      buzz('success');
+      unitBurst(next, i);
+      playGameSound('sudoku', 'move');
+    } finally {
       hintBusyRef.current = false;
     }
-    setHintMsg('');
-    pushHistory();
-    const d = game.solution[i];
-    const next = [...board];
-    next[i] = d;
-    setBoard(next);
-    setNotes((prev) => clearPeerNotes(i, d, prev.map((ns, j) => (j === i ? [] : ns))));
-    setSel(i);
-    setLastPlace({ i, stamp: Date.now(), wrong: false });
-    setHints((h) => h + 1);
-    rewardedRef.current.add(i);
-    buzz('success');
-    unitBurst(next, i);
-    playGameSound('sudoku', 'move');
   };
 
-  const cell = Math.max(26, Math.min(46, Math.floor(Math.min(bw, avail - (compact ? 318 : 336)) / 9))); // +42 reserves LevelBar
+  // -6: the board adds its 3px border each side, so cell*9+6 must fit bw/avail.
+  const cell = Math.max(26, Math.min(46, Math.floor((Math.min(bw, avail - (compact ? 318 : 336)) - 6) / 9))); // +42 reserves LevelBar
   const selVal = sel >= 0 ? board[sel] : 0;
   const clock = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 
@@ -850,11 +881,13 @@ export function SudokuGame() {
       </Row>
       <View style={styles.chipRow}>
         {(['Easy', 'Medium', 'Hard'] as SudokuDiff[]).map((d) => (
-          <Chip key={d} label={d === 'Medium' ? 'Med' : d} on={diff === d} onPress={() => newGame(d)} />
+          <Chip key={d} label={d === 'Medium' ? 'Med' : d} a11y={`${d} difficulty`} on={diff === d} onPress={() => newGame(d)} />
         ))}
-        <Chip label="Note" on={notesMode} onPress={() => setNotesMode((n) => !n)} />
-        <Chip label={hints < SUDOKU_FREE_HINTS ? `Hint·${SUDOKU_FREE_HINTS - hints}` : `Hint·${hintTokens}`} onPress={useHint} />
-        <Chip label="Undo" onPress={undo} />
+        <Chip label="Notes" a11y="Notes mode" on={notesMode} disabled={over} onPress={() => setNotesMode((n) => !n)} />
+        <Chip label={hints < SUDOKU_FREE_HINTS ? `Hint·${SUDOKU_FREE_HINTS - hints}` : `Hint·${hintTokens}`}
+          a11y={hints < SUDOKU_FREE_HINTS ? `Hint, ${SUDOKU_FREE_HINTS - hints} free left` : `Hint, costs 1 token, ${hintTokens} tokens`}
+          disabled={over} onPress={useHint} />
+        <Chip label="Undo" disabled={over || !history.length} onPress={undo} />
       </View>
       <View style={{ position: 'relative' }}>
       <View style={[styles.sudokuBoard, { width: cell * 9 + 6, height: cell * 9 + 6 }]}>
@@ -951,8 +984,9 @@ export function SudokuGame() {
           return (
             <Pressable
               key={d} accessibilityRole="button" accessibilityLabel={`Place ${d}, ${Math.max(0, 9 - count)} left`}
+              disabled={over}
               onPress={() => place(d)} hitSlop={{ top: 4, bottom: 4 }}
-              style={({ pressed }) => [styles.padKey, selVal === d && { backgroundColor: V.gold }, done && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
+              style={({ pressed }) => [styles.padKey, selVal === d && { backgroundColor: V.gold }, (done || over) && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
               <Text style={[styles.padKeyText, selVal === d && { color: C.ink }]}>{d}</Text>
               {done
                 ? <CheckMark size={11} color={selVal === d ? C.ink : '#A5F3FC'} />
@@ -961,11 +995,11 @@ export function SudokuGame() {
           );
         })}
         <Pressable
-          accessibilityRole="button" accessibilityLabel="Erase cell"
+          accessibilityRole="button" accessibilityLabel="Erase cell" disabled={over}
           onPress={() => place(0)} hitSlop={{ top: 4, bottom: 4 }}
-          style={({ pressed }) => [styles.padKey, { backgroundColor: V.red }, pressed && { transform: [{ scale: 0.93 }] }]}>
-          <Text style={[styles.padKeyText, { color: '#fff', fontSize: 15 }]}>DEL</Text>
-          <Text style={[styles.padKeySub, { color: '#fff' }]}>erase</Text>
+          style={({ pressed }) => [styles.padKey, { backgroundColor: V.red }, over && { opacity: 0.35 }, pressed && { transform: [{ scale: 0.93 }] }]}>
+          <Text style={[styles.padKeyText, { color: '#fff', fontSize: 12 }]} numberOfLines={1}>DEL</Text>
+          <Text style={[styles.padKeySub, { color: '#fff', fontSize: 8 }]} numberOfLines={1}>erase</Text>
         </Pressable>
       </View>
       <View style={styles.actionRow}>
@@ -1055,7 +1089,12 @@ export function MinesweeperGame() {
   const [hints, setHints] = useState(0);
   const [boomIdx, setBoomIdx] = useState(-1);
   const [revealFrom, setRevealFrom] = useState(-1); // cascade origin (animation only)
-  const longPressRef = useRef<{ i: number; t: number }>({ i: -1, t: 0 });
+  // Tile whose long-press just fired: its release onPress must be swallowed
+  // however long the finger stayed down (the old 400ms window let a long
+  // hold that LIFTED a flag dig the tile on release). Cleared on the next
+  // press-in, so a release that never fires onPress cannot eat a real tap.
+  const suppressPressRef = useRef(-1);
+  const mineTapGuardRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
 
   useEffect(() => {
     if (!started || over) return;
@@ -1166,6 +1205,11 @@ export function MinesweeperGame() {
 
   const tap = (i: number) => {
     if (over) return;
+    // Double-tap guard: a stale second tap before the first dig rendered
+    // re-ran first-tap mine placement and silently re-dealt the field.
+    const key = `${i}:${flagMode ? 1 : 0}`;
+    if (mineTapGuardRef.current.key === key && Date.now() - mineTapGuardRef.current.at < 350) return;
+    mineTapGuardRef.current = { key, at: Date.now() };
     setHintIdx(-1);
     setRevealFrom(i);
     // Chord: tapping a satisfied number digs all its unflagged neighbours at once.
@@ -1203,6 +1247,8 @@ export function MinesweeperGame() {
   };
 
   const useHint = () => {
+    if (mineTapGuardRef.current.key === 'hint' && Date.now() - mineTapGuardRef.current.at < 350) return;
+    mineTapGuardRef.current = { key: 'hint', at: Date.now() };
     if (over || !started || hints >= MINE_HINTS_MAX) {
       buzz('error');
       playGameSound('mines', 'error');
@@ -1219,6 +1265,9 @@ export function MinesweeperGame() {
     playGameSound('mines', 'success');
   };
 
+  // One size for both axes, capped by width AND by the height left after
+  // pills/chips/hint/actions, so cells are true squares and the controls
+  // below the board always stay on screen.
   const cell = Math.max(22, Math.min(Math.floor((bw - 6) / cfg.cols), Math.floor((avail - (compact ? 255 : 273)) / cfg.rows))); // +42 reserves LevelBar
   return (
     <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
@@ -1230,7 +1279,7 @@ export function MinesweeperGame() {
       </Row>
       <View style={styles.chipRow}>
         {(['Easy', 'Medium', 'Hard'] as MineDiff[]).map((d) => {
-          const c = scaledCfg(d, tierSnap);
+          const c = scaledCfg(d, tierSnap); // label describes the field on screen
           return <Chip key={d} label={`${d === 'Medium' ? 'Med' : d} ${c.cols}×${c.rows}·${c.mines}`} on={diff === d} onPress={() => { playGameSound('mines', 'tap'); newGame(d); }} />;
         })}
       </View>
@@ -1248,18 +1297,19 @@ export function MinesweeperGame() {
             key={i}
             accessibilityRole="button"
             accessibilityLabel={`Tile ${i + 1}${c.flag ? ', flagged' : c.rev ? (c.mine ? ', mine' : `, ${c.n} nearby`) : ''}`}
+            onPressIn={() => { if (suppressPressRef.current === i) suppressPressRef.current = -1; }}
             onPress={() => {
-              // Pressable can still fire onPress on release after a long
-              // press: without this, long-pressing to LIFT a flag then
-              // dug the tile (possibly a mine) on release.
-              if (longPressRef.current.i === i && Date.now() - longPressRef.current.t < 400) return;
+              if (suppressPressRef.current === i) { suppressPressRef.current = -1; return; }
               tap(i);
             }}
-            onLongPress={() => { longPressRef.current = { i, t: Date.now() }; toggleFlag(i); }}
+            onLongPress={() => { suppressPressRef.current = i; toggleFlag(i); }}
             delayLongPress={250}
             style={({ pressed }) => ({
               width: cell,
               height: cell,
+              aspectRatio: 1,
+              flexGrow: 0,
+              flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
               backgroundColor: i === boomIdx ? '#F43F5E' : c.rev ? (c.mine ? 'rgba(244,63,94,0.45)' : 'rgba(2,32,44,0.55)') : (Math.floor(i / cfg.cols) + (i % cfg.cols)) % 2 ? V.tealVivid : V.tealDeep,
@@ -1289,7 +1339,9 @@ export function MinesweeperGame() {
       <Text style={styles.hint} numberOfLines={1}>
         {over
           ? over === 'win' ? 'Field cleared! Tap Next Level to keep going' : 'X marks a wrong flag — tap Retry'
-          : hintIdx >= 0
+          : !started
+            ? 'Tap a tile to start — your first tap is always safe'
+            : hintIdx >= 0
             ? 'The gold-ringed tile is safe to dig'
             : flagMode
               ? 'Flag mode: tap a tile to plant or lift a flag'
@@ -1309,7 +1361,7 @@ export function MinesweeperGame() {
         ) : (
           <>
             <ActionBtn label={flagMode ? 'Flag: ON' : 'Flag: OFF'} tone={flagMode ? 'gold' : 'cyan'} onPress={() => setFlagMode((f) => !f)} />
-            <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={hints >= MINE_HINTS_MAX} onPress={useHint} />
+            <ActionBtn label={`Hint ${hints}/${MINE_HINTS_MAX}`} disabled={!started || hints >= MINE_HINTS_MAX} onPress={useHint} />
             <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('mines', 'tap'); newGame(); }} />
           </>
         )}
@@ -1581,6 +1633,7 @@ export function SolitaireGame() {
   // Snapshots share card objects safely: every move replaces cards instead of mutating them.
   const pushHistory = () => setHistory((h) => [...h.slice(-99), cloneSol(st)]);
   const undo = () => {
+    if (solGuard('undo')) return; // stale double-tap popped two entries, restored one state
     cancelDrag();
     const last = history[history.length - 1];
     if (!last) return;
@@ -1595,6 +1648,13 @@ export function SolitaireGame() {
     playGameSound('solitaire', 'tap');
   };
   const lastTap = useRef<{ id: number; t: number }>({ id: -1, t: 0 });
+  const solGuardRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  /** True when this is a stale double-tap of the same button (<300ms). */
+  const solGuard = (key: string) => {
+    if (solGuardRef.current.key === key && Date.now() - solGuardRef.current.at < 300) return true;
+    solGuardRef.current = { key, at: Date.now() };
+    return false;
+  };
   const wonRef = useRef(false);
 
   const foundCount = st.found.reduce((a, p) => a + p.length, 0);
@@ -1655,6 +1715,7 @@ export function SolitaireGame() {
   };
 
   const drawStock = () => {
+    if (solGuard('draw')) return; // accidental double-tap drew/recycled twice
     cancelDrag();
     if (won) return;
     const next = cloneSol(st);
@@ -1681,6 +1742,7 @@ export function SolitaireGame() {
   };
 
   const auto = () => {
+    if (solGuard('auto')) return; // stale double-tap pushed a duplicate history entry
     cancelDrag();
     let cur = st;
     let moved = true;
@@ -1711,14 +1773,17 @@ export function SolitaireGame() {
       pushHistory();
       setSt(cur);
       setSel(null);
-      setHintMsg('');
+      setHintMsg(cur.found.reduce((a, p) => a + p.length, 0) === 52 ? '' : 'Sent every safe card home.');
       buzz('success');
       // AUTO cascade sparkle over the foundations; a cascade that wins is
       // left to the win sound's celebrate, not duplicated here.
       if (cur.found.reduce((a, p) => a + p.length, 0) < 52)
         burst('sparkle', { x: 0.72, y: 0.24, count: 26, power: 0.9 });
       playGameSound('solitaire', 'success');
-    } else { buzz('error'); playGameSound('solitaire', 'error'); }
+    } else {
+      buzz('error'); playGameSound('solitaire', 'error');
+      setHintMsg('No safe card can go home yet — draw or move a card first.');
+    }
   };
 
   /** Tap on a selectable card. Handles double-tap to foundation. */
@@ -1886,7 +1951,10 @@ export function SolitaireGame() {
   }
   const colHeight = (pile: Card[]) =>
     pile.length === 0 ? cardH : cardH + pile.slice(0, -1).reduce((a, c) => a + (c.up ? offUp : offDown), 0);
-  const tabH = Math.max(cardH, ...st.tab.map(colHeight));
+  // Reserve a real tableau area (not just the tallest pile right now) so the
+  // whole group fills the screen height and centres instead of huddling at
+  // the top, and columns can grow without the hint/actions jumping.
+  const tabH = Math.max(cardH, ...st.tab.map(colHeight), Math.min(tabAvail, cardH + 150));
   geometryRef.current = { offUp, cardW, cardH };
 
   const isSelected = (src: string, col: number, idx: number) =>
@@ -1990,7 +2058,7 @@ export function SolitaireGame() {
       const pile = stRef.current.tab[dest.col];
       const topOff = dest.kind === 'tab' && pile.length ? colHeight(pile) - cardH + offUp : 0;
       // Page rect minus the drag's frozen root origin = root-local landing spot.
-      to = { x: r.x - d.rootPage.x - origin.x, y: r.y - d.rootPage.y + topOff - origin.y };
+      to = { x: r.x - rootPageRef.current.x - origin.x, y: r.y - rootPageRef.current.y + topOff - origin.y };
     } else if (dest) { buzz('error'); playGameSound('solitaire', 'error'); }
     Animated.parallel([
       Animated.spring(dragPos, {
@@ -2081,7 +2149,11 @@ export function SolitaireGame() {
       } else {
         dragPos.setValue({ x: gs.dx, y: gs.dy });
       }
-      const h = hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel);
+      // Recompute the page origin from the LIVE measured root: the grant-time
+      // re-measure lands asynchronously, so the frozen originPage can be
+      // stale by exactly the layout shift it was meant to correct.
+      const originPage = { x: rootPageRef.current.x + d.originLocal.x, y: rootPageRef.current.y + d.originLocal.y };
+      const h = hoverAt(originPage.x + gs.dx + cardW / 2, originPage.y + gs.dy + cardH / 2, d.cards, d.sel);
       const hKey = h ? `${h.kind}${h.col}${h.valid}` : '';
       if (hKey !== d.hoverKey) { d.hoverKey = hKey; setHover(h); }
     },
@@ -2093,7 +2165,8 @@ export function SolitaireGame() {
         if (Math.hypot(gs.dx, gs.dy) < 10) tapFor(d); // tap / double-tap fallback
         return;
       }
-      finishDrag(hoverAt(d.originPage.x + gs.dx + cardW / 2, d.originPage.y + gs.dy + cardH / 2, d.cards, d.sel), d);
+      const originPage = { x: rootPageRef.current.x + d.originLocal.x, y: rootPageRef.current.y + d.originLocal.y };
+      finishDrag(hoverAt(originPage.x + gs.dx + cardW / 2, originPage.y + gs.dy + cardH / 2, d.cards, d.sel), d);
     },
     terminate: (key) => {
       const d = dragRef.current;
@@ -2169,7 +2242,6 @@ export function SolitaireGame() {
 
       {/* Top row: stock, waste, spacer, 4 foundations */}
       <View style={{ flexDirection: 'row', gap, width: bw, justifyContent: 'space-between', position: 'relative' }}>
-        {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
         <Pressable accessibilityRole="button" accessibilityLabel={st.stock.length ? 'Draw from stock' : 'Recycle waste into stock'} onPress={drawStock}>
           {st.stock.length ? (
             // Plain back, no keyed entrance: the next stock card is
@@ -2293,14 +2365,15 @@ export function SolitaireGame() {
           </>
         ) : (
           <>
-            <ActionBtn label="Undo" disabled={!history.length} onPress={undo} />
-            <ActionBtn label="Hint" onPress={useHint} />
-            <ActionBtn label="AUTO" tone="purple" onPress={auto} />
-            <ActionBtn label={`Draw ${drawMode}`} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
-            <ActionBtn label="New" tone="gold" onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
+            <ActionBtn label="Undo" flex={0.95} fontSize={13} disabled={!history.length} onPress={undo} />
+            <ActionBtn label="Hint" flex={0.8} fontSize={13} onPress={useHint} />
+            <ActionBtn label="Auto Home" tone="purple" flex={1.55} fontSize={13} onPress={auto} />
+            <ActionBtn label={`Draw ${drawMode}`} flex={1} fontSize={13} onPress={() => { playGameSound('solitaire', 'flip'); newGame(drawMode === 1 ? 3 : 1); }} />
+            <ActionBtn label="New" tone="gold" flex={0.8} fontSize={13} onPress={() => { playGameSound('solitaire', 'tap'); newGame(); }} />
           </>
         )}
       </View>
+      {won ? <Overlay text="You win! Every card home." tone="gold" /> : null}
       {splash}
       {fly ? (
         <Animated.View pointerEvents="none" style={{
@@ -2463,10 +2536,11 @@ export function WordGame() {
   const [target, setTarget] = useState(() => WORDS[rnd(WORDS.length)]);
   const [guesses, setGuesses] = useState<string[]>([]);
   const [current, setCurrent] = useState('');
-  const [message, setMessage] = useState('Green = right spot, gold = wrong spot. Find the hidden word.');
+  const [message, setMessage] = useState('Green = right spot · gold = wrong spot');
   const [hintText, setHintText] = useState<string | null>(null);
   const shake = useRef(new Animated.Value(0)).current;
   const shakeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const enterGuardRef = useRef<{ guess: string; at: number }>({ guess: '', at: 0 });
 
   useEffect(() => { setTension(guesses.length===maxTries-1 ? 0.9 : 0); return () => setTension(0); }, [guesses.length, maxTries]);
   const won = guesses.length > 0 && guesses[guesses.length - 1] === target;
@@ -2515,7 +2589,7 @@ export function WordGame() {
     setGuesses([]);
     setCurrent('');
     setHintText(null);
-    setMessage('Green = right spot, gold = wrong spot. Find the hidden word.');
+    setMessage('Green = right spot · gold = wrong spot');
   };
 
   const nextLevel = async () => {
@@ -2558,6 +2632,10 @@ export function WordGame() {
         playGameSound('word', 'error');
         return;
       }
+      // Double-tap guard: a stale second ENTER submitted the same guess
+      // twice, burning two tries and paying its XP twice.
+      if (enterGuardRef.current.guess === current && Date.now() - enterGuardRef.current.at < 600) return;
+      enterGuardRef.current = { guess: current, at: Date.now() };
       const next = [...guesses, current];
       setGuesses(next);
       setCurrent('');
@@ -2601,13 +2679,15 @@ export function WordGame() {
   const keyH = compact ? 46 : 52;
   const tile = Math.max(
     25,
-    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 384 : 420)) / maxTries)), // LevelBar reserve, keys trimmed
+    // Reserve enough for pills + hint + 3 key rows + actions + gaps + a
+    // bottom margin, so the action row never sits on the screen edge.
+    Math.min(58, Math.floor((bw - 24) / 5), Math.floor((avail - (compact ? 404 : 448)) / maxTries)),
   );
   const tileBg = (s?: LetterState) => (s === 'hit' ? V.green : s === 'near' ? V.gold : s === 'miss' ? 'rgba(2,32,44,0.65)' : 'transparent');
 
   const nextDiff: WordDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
   return (
-    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10 }]}>
+    <View style={[styles.root, { width: bw, gap: compact ? 7 : 10, paddingBottom: 16 }]}>
       <LevelBar gameId="word" />
       <Row>
         <Pill label="TRY" value={`${Math.min(guesses.length + (over ? 0 : 1), maxTries)}/${maxTries}`} />
@@ -2695,9 +2775,10 @@ export function WordGame() {
           )
         ) : (
           <>
-        <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
+        <ActionBtn label={`Mode ${diff}>${nextDiff}`} flex={1.55} fontSize={13} onPress={() => newGame(nextDiff)} />
         <ActionBtn
-          label="Hint"
+          flex={0.8} fontSize={13}
+          label={tierSnap >= 8 ? 'No Hint' : 'Hint'}
           disabled={!!hintText || over || tierSnap >= 8}
           onPress={() => {
             // Higher tiers get a weaker hint: from tier 4 it only counts
@@ -2762,6 +2843,94 @@ function pickHangman(tier: number, exclude?: string): [string, string] {
   return e;
 }
 
+/** Parts map: the wooden guy has 6 parts (head, body, arms, legs) and is
+    complete exactly on the final miss on every budget — Easy (8) used to
+    complete him a miss early with the plain ceil mapping. */
+function hangmanParts(wrong: number, maxWrong: number, lost: boolean): number {
+  if (wrong <= 0) return 0;
+  if (lost) return 6;
+  return Math.min(5, Math.ceil((wrong / maxWrong) * 6));
+}
+
+/** The old classic wooden guy (no fox), dark teal/gold dress: jointed wood
+    head/arms/legs, teal torso, gold buttons and joints. Parts appear in
+    order 1 head, 2 body, 3 left arm, 4 right arm, 5 left leg, 6 right leg,
+    each popping in at its joint. Drawn with Views in the 200x196 gallows
+    box; limb rotation lives on inner views (EnterAnim owns its transform). */
+function WoodenGuy({ stage, won, lost }: { stage: number; won: boolean; lost: boolean }) {
+  const wood = '#D99A55', woodD = '#8A5A24', outline = '#5E3A12';
+  const limb = { position: 'absolute' as const, width: 50, height: 14, borderRadius: 7,
+    backgroundColor: wood, borderWidth: 2, borderColor: outline };
+  const joint = { position: 'absolute' as const, width: 15, height: 15, borderRadius: 8,
+    backgroundColor: V.gold, borderWidth: 2, borderColor: outline };
+  const hand = { position: 'absolute' as const, width: 17, height: 17, borderRadius: 9,
+    backgroundColor: wood, borderWidth: 2, borderColor: outline };
+  const shoe = { position: 'absolute' as const, width: 23, height: 11, borderRadius: 5,
+    backgroundColor: '#3B2410', borderWidth: 1.5, borderColor: V.gold };
+  return (
+    <>
+      {stage >= 5 ? (
+        <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 94, top: 128, width: 56, height: 50 }}>
+          <View style={{ ...limb, left: 2, top: 16, transform: [{ rotate: '-36deg' }] }} />
+          <View style={{ ...shoe, left: 0, bottom: 2 }} />
+          <View style={{ ...joint, right: 4, top: 2 }} />
+        </EnterAnim>
+      ) : null}
+      {stage >= 6 ? (
+        <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 134, top: 128, width: 56, height: 50 }}>
+          <View style={{ ...limb, left: 4, top: 16, transform: [{ rotate: '36deg' }] }} />
+          <View style={{ ...shoe, right: 0, bottom: 2 }} />
+          <View style={{ ...joint, left: 4, top: 2 }} />
+        </EnterAnim>
+      ) : null}
+      {stage >= 2 ? (
+        <EnterAnim fromY={-14} scaleFrom={0.35} style={{ position: 'absolute', left: 123, top: 68, width: 38, height: 58 }}>
+          <View style={{ flex: 1, borderRadius: 14, backgroundColor: V.keyBg2, borderWidth: 2.5, borderColor: outline }}>
+            <View style={{ position: 'absolute', left: 0, right: 0, top: 10, height: 3, backgroundColor: 'rgba(255,255,255,0.25)' }} />
+            {[20, 32].map((top) => (
+              <View key={top} style={{ position: 'absolute', left: 15, top, width: 7, height: 7, borderRadius: 4, backgroundColor: V.gold }} />
+            ))}
+            <View style={{ position: 'absolute', left: 0, right: 0, bottom: 8, height: 7, backgroundColor: woodD }} />
+            <View style={{ position: 'absolute', left: 14, bottom: 8, width: 9, height: 7, backgroundColor: V.gold }} />
+          </View>
+        </EnterAnim>
+      ) : null}
+      {stage >= 3 ? (
+        <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 94, top: 82, width: 56, height: 44 }}>
+          <View style={{ ...limb, left: 2, top: 12, transform: [{ rotate: '34deg' }] }} />
+          <View style={{ ...hand, left: 0, top: 26 }} />
+          <View style={{ ...joint, right: 2, top: 4 }} />
+        </EnterAnim>
+      ) : null}
+      {stage >= 4 ? (
+        <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 134, top: 82, width: 56, height: 44 }}>
+          <View style={{ ...limb, left: 4, top: 12, transform: [{ rotate: '-34deg' }] }} />
+          <View style={{ ...hand, right: 0, top: 26 }} />
+          <View style={{ ...joint, left: 2, top: 4 }} />
+        </EnterAnim>
+      ) : null}
+      {stage >= 1 ? (
+        <EnterAnim fromY={-8} scaleFrom={0.3} style={{ position: 'absolute', left: 119, top: 27, width: 46, height: 46 }}>
+          <View style={{ position: 'absolute', left: -4, top: 18, width: 10, height: 12, borderRadius: 5, backgroundColor: wood, borderWidth: 2, borderColor: outline }} />
+          <View style={{ position: 'absolute', right: -4, top: 18, width: 10, height: 12, borderRadius: 5, backgroundColor: wood, borderWidth: 2, borderColor: outline }} />
+          <View style={{ flex: 1, borderRadius: 23, backgroundColor: wood, borderWidth: 2.5, borderColor: outline, overflow: 'hidden' }}>
+            <View style={{ position: 'absolute', left: 4, right: 4, top: -8, height: 18, borderRadius: 9, backgroundColor: woodD }} />
+            <View style={{ position: 'absolute', left: 11, top: 19, width: 6, height: 6, borderRadius: 3, backgroundColor: '#2A1A08' }} />
+            <View style={{ position: 'absolute', right: 11, top: 19, width: 6, height: 6, borderRadius: 3, backgroundColor: '#2A1A08' }} />
+            <View style={{ position: 'absolute', left: 20, top: 24, width: 6, height: 8, borderRadius: 3, backgroundColor: woodD }} />
+            <View style={{
+              position: 'absolute', left: 14, top: lost ? 36 : 31, width: 16, height: 9, borderRadius: 8,
+              borderBottomWidth: lost ? 0 : 3, borderTopWidth: lost ? 3 : 0, borderColor: '#2A1A08',
+            }} />
+            {won ? <View style={{ position: 'absolute', left: 6, top: 27, width: 8, height: 6, borderRadius: 3, backgroundColor: 'rgba(244,114,182,0.65)' }} /> : null}
+            {won ? <View style={{ position: 'absolute', right: 6, top: 27, width: 8, height: 6, borderRadius: 3, backgroundColor: 'rgba(244,114,182,0.65)' }} /> : null}
+          </View>
+        </EnterAnim>
+      ) : null}
+    </>
+  );
+}
+
 export function HangmanGame() {
   const { bw, avail, compact } = useLayout();
   const lvl = useLevel('hangman');
@@ -2772,16 +2941,20 @@ export function HangmanGame() {
   const maxWrong = HANG_WRONG[diff];
   const [entry, setEntry] = useState<[string, string]>(() => HANGMAN_WORDS[rnd(HANGMAN_WORDS.length)]);
   const [guessed, setGuessed] = useState<string[]>([]);
+  // Synchronous mirrors: a double-tap reads stale `guessed` and used to add
+  // the same wrong letter twice (two misses for one tap).
+  const guessedRef = useRef<string[]>([]);
+  const hintRef = useRef(false);
+  const overRef = useRef(false);
   const [hintUsed, setHintUsed] = useState(false);
   const scoredRef = useRef(false);
   const streakRef = useRef(0); // consecutive correct letters, for the streak burst
   const word = entry[0];
   const wrong = guessed.filter((g) => !word.includes(g)).length;
   const won = word.split('').every((ch) => guessed.includes(ch));
-  const lost = wrong >= maxWrong;
+  const lost = !won && wrong >= maxWrong; // a solved word can never also lose
   const over = won || lost;
-  // The figure always has 6 parts; map the wrong-guess budget onto them.
-  const stage = wrong === 0 ? 0 : Math.ceil((wrong / maxWrong) * 6);
+  const stage = hangmanParts(wrong, maxWrong, lost);
   useEffect(() => { setTension(wrong===maxWrong-1 ? 0.9 : 0); return () => setTension(0); }, [wrong, maxWrong]);
 
   useEffect(() => {
@@ -2806,6 +2979,9 @@ export function HangmanGame() {
     setTierSnap(tier);
     setDiff(d);
     setEntry(e);
+    guessedRef.current = [];
+    hintRef.current = false;
+    overRef.current = false;
     setGuessed([]);
     setHintUsed(false);
     scoredRef.current = false;
@@ -2822,18 +2998,26 @@ export function HangmanGame() {
   const retry = () => { playGameSound('hangman', 'tap'); newGame(diff, tierSnap); };
 
   const useHint = () => {
-    if (over || hintUsed || tierSnap >= 7) return; // no hint at high tiers
-    const hidden = [...new Set(word.split(''))].filter((ch) => !guessed.includes(ch));
+    if (over || overRef.current || hintUsed || hintRef.current || tierSnap >= 7) return; // no hint at high tiers
+    const hidden = [...new Set(word.split(''))].filter((ch) => !guessedRef.current.includes(ch));
     if (!hidden.length) return;
+    hintRef.current = true;
     setHintUsed(true);
-    setGuessed((g) => [...g, hidden[rnd(hidden.length)]]);
+    const next = [...guessedRef.current, hidden[rnd(hidden.length)]];
+    guessedRef.current = next;
+    if (word.split('').every((ch) => next.includes(ch))) overRef.current = true;
+    setGuessed(next);
     buzz('success');
     playGameSound('hangman', 'success');
   };
 
   const guess = (k: string) => {
-    if (over || guessed.includes(k)) return;
-    setGuessed((g) => [...g, k]);
+    if (over || overRef.current || guessedRef.current.includes(k)) return;
+    const next = [...guessedRef.current, k];
+    guessedRef.current = next;
+    const nextWrong = next.filter((g) => !word.includes(g)).length;
+    if (nextWrong >= maxWrong || word.split('').every((ch) => next.includes(ch))) overRef.current = true;
+    setGuessed(next);
     if (word.includes(k)) {
       buzz('light');
       streakRef.current += 1;
@@ -2853,13 +3037,14 @@ export function HangmanGame() {
     }
   };
 
-  const wood = '#FDE68A';
-  const body = V.gold;
+  const wood = '#B7793B'; // gallows timber (was pale cream, read as plastic)
   const sway = useRef(new Animated.Value(0)).current;
-  const prevStageRef = useRef(0);
+  const prevWrongRef = useRef(0);
   useEffect(() => {
-    if (stage <= prevStageRef.current) { prevStageRef.current = stage; return; }
-    prevStageRef.current = stage;
+    // Sway on every miss, even when the parts map holds the same stage
+    // (Easy holds stage 3 across misses 3-4).
+    if (wrong <= prevWrongRef.current) { prevWrongRef.current = wrong; return; }
+    prevWrongRef.current = wrong;
     sway.setValue(0);
     const anim = Animated.sequence([
       Animated.timing(sway, { toValue: 1, duration: 160, easing: Easing.out(Easing.quad), useNativeDriver: true }),
@@ -2867,11 +3052,13 @@ export function HangmanGame() {
     ]);
     anim.start();
     return () => anim.stop();
-  }, [stage, sway]);
+  }, [wrong, sway]);
   const keyH = compact ? 46 : 52;
   // Gallows is drawn at 200x196 and scaled to whatever height is left after
   // pills + blanks + hint + keyboard + actions, so it never pushes keys off.
-  const gallowsH = Math.max(88, Math.min(196, avail - (compact ? 408 : 438))); // LevelBar reserve, keys trimmed
+  // Cap raised 196 -> 240 so the scene actually fills its area on tall
+  // phones instead of floating small in the middle of it.
+  const gallowsH = Math.max(88, Math.min(240, avail - (compact ? 408 : 438))); // LevelBar reserve, keys trimmed
   const gScale = gallowsH / 196;
   const nextDiff: HangDiff = diff === 'Easy' ? 'Normal' : diff === 'Normal' ? 'Hard' : 'Easy';
 
@@ -2887,7 +3074,7 @@ export function HangmanGame() {
       {/* Gallows + figure, drawn with Views, scaled to fit the screen.
           No overflow clip: the result banner is wider than this container
           and must spill out; BoardTexture self-clips to its radius. */}
-      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative', borderRadius: 16 }}>
+      <View style={{ width: 200 * gScale, height: gallowsH, position: 'relative', borderRadius: 16, alignSelf: 'center' }}>
         <BoardTexture radius={16} />
         {won ? <Overlay text={`You saved him! The word was ${word}`} tone="gold" /> : null}
         {lost ? <Overlay text={`Out of chances. The word was ${word}`} tone="red" /> : null}
@@ -2902,36 +3089,7 @@ export function HangmanGame() {
           transformOrigin: '142px 28px',
           transform: [{ rotate: sway.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '3.2deg'] }) }],
         }}>
-        {stage >= 1 ? (
-          <EnterAnim fromY={-8} scaleFrom={0.3} style={{ position: 'absolute', left: 122, top: 30, width: 40, height: 40 }}>
-            <View style={{ flex: 1, borderRadius: 20, borderWidth: 5, borderColor: body }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 2 ? (
-          <EnterAnim fromY={-14} scaleFrom={0.35} style={{ position: 'absolute', left: 139, top: 70, width: 6, height: 52, transformOrigin: '50% 0%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 3 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 88, width: 40, height: 6, transformOrigin: '100% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '32deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 4 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 88, width: 40, height: 6, transformOrigin: '0% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-32deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 5 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 104, top: 138, width: 42, height: 6, transformOrigin: '100% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '-38deg' }] }} />
-          </EnterAnim>
-        ) : null}
-        {stage >= 6 ? (
-          <EnterAnim fromY={0} scaleFrom={0.2} style={{ position: 'absolute', left: 140, top: 138, width: 42, height: 6, transformOrigin: '0% 50%' }}>
-            <View style={{ flex: 1, borderRadius: 3, backgroundColor: body, transform: [{ rotate: '38deg' }] }} />
-          </EnterAnim>
-        ) : null}
+        <WoodenGuy stage={stage} won={won} lost={lost} />
         </Animated.View>
       </View>
       </View>
@@ -2996,8 +3154,8 @@ export function HangmanGame() {
           </>
         ) : (
           <>
-            <ActionBtn label={`${diff} > ${nextDiff}`} onPress={() => newGame(nextDiff)} />
-            <ActionBtn label="Hint" disabled={hintUsed || tierSnap >= 7} onPress={useHint} />
+            <ActionBtn label={`Mode ${diff}>${nextDiff}`} flex={1.55} fontSize={13} onPress={() => newGame(nextDiff)} />
+            <ActionBtn label={tierSnap >= 7 ? 'No Hint' : 'Hint'} flex={0.8} fontSize={13} disabled={hintUsed || tierSnap >= 7} onPress={useHint} />
             <ActionBtn label="New Game" tone="gold" onPress={() => { playGameSound('hangman', 'tap'); newGame(); }} />
           </>
         )}
@@ -3010,7 +3168,10 @@ export function HangmanGame() {
 /* ---------------- Shared styles ---------------- */
 
 const styles = StyleSheet.create({
-  root: { alignSelf: 'center', alignItems: 'center', gap: 10, paddingVertical: 4, position: 'relative' },
+  root: {
+    flex: 1, alignSelf: 'center', alignItems: 'center', justifyContent: 'center',
+    gap: 10, paddingVertical: 4, position: 'relative',
+  },
   hint: { fontFamily: FONT, color: '#CFFAFE', fontSize: 13, textAlign: 'center', paddingHorizontal: 8 },
   chipRow: { flexDirection: 'row', gap: 6, justifyContent: 'center', width: '100%' },
   chip: {
@@ -3054,9 +3215,14 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     ...shadow,
   },
-  padRow: { flexDirection: 'row', gap: 5, width: '100%', justifyContent: 'center' },
+  // Inset 4px each side so the 10 keys (incl. DEL) sit inside the board's
+  // width with a clear margin instead of touching the screen edges.
+  padRow: { flexDirection: 'row', gap: 4, width: '100%', justifyContent: 'center', paddingHorizontal: 4 },
   padKey: {
     flex: 1,
+    flexShrink: 1,
+    minWidth: 0,
+    paddingHorizontal: 1,
     height: 56,
     backgroundColor: '#0E7490',
     borderWidth: 1.5,
@@ -3071,6 +3237,11 @@ const styles = StyleSheet.create({
   mineBoard: {
     flexDirection: 'row',
     flexWrap: 'wrap',
+    // Never stretch rows/cells to fill leftover height: square cells only.
+    alignContent: 'flex-start',
+    alignItems: 'flex-start',
+    justifyContent: 'flex-start',
+    alignSelf: 'center',
     backgroundColor: '#0B3B4A',
     borderWidth: 3,
     borderColor: '#FBBF24',

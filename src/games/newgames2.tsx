@@ -170,31 +170,43 @@ const DIR_NAME = ['up', 'down', 'left', 'right'];
 /* reach a dead board. Every generated puzzle is also run through     */
 /* solveArrowPuzzle() before it is dealt.                             */
 /*                                                                    */
-/* Level scaling (level = prog.level, capped at 57):                  */
-/*   L1  10x14, 22 arrows, avg len ~5.1, ~80% filled                  */
-/*   L10 10x15, 23 arrows, avg len ~5.3                               */
-/*   L20 11x16, 25 arrows, avg len ~5.6                               */
-/*   L30 12x17, 28 arrows, avg len ~6.0                               */
-/*   L40 13x18, 31 arrows, avg len ~6.2                               */
-/*   L50 14x20, 35 arrows, avg len ~6.6                               */
-/*   L57 14x21, 36 arrows, avg len ~6.8, ~83% filled                  */
+/* Level scaling (level = prog.level, capped at 57): early boards are
+ * small, sparse and simple with breathing room; count, length and
+ * fill rise slowly so late boards are long + complicated (Jad):
+ *   L1  8x11,  ~11 arrows, avg len ~4.2, ~54% filled
+ *   L10 9x13,  ~14 arrows, avg len ~5.0, ~59% filled
+ *   L20 10x14, ~15 arrows, avg len ~5.8, ~64% filled
+ *   L40 12x18, ~21 arrows, avg len ~7.3, ~71% filled
+ *   L57 14x21, ~26 arrows, avg len ~8.2, ~73% filled
+ * Placement is sector-balanced (3x4 sectors): arrows spread evenly
+ * over the board instead of clustering with a void band, and a board
+ * whose row/column bands are lopsided is re-dealt. */
 /* ================================================================== */
 
 type ArrowPath = { id: number; cells: number[]; dir: Dir; color: string };
 type ArrowPuzzle = { cols: number; rows: number; arrows: ArrowPath[]; level: number };
-const ARROW_COLORS = [V.cyan, V.orange, V.pink, V.green, V.gold, V.purple, V.blue, V.teal];
+// Limited harmonious palette: 8 clearly separated hues (index order
+// is hue order). Near-duplicate hues (lime/green, periwinkle/violet)
+// were dropped — touching arrows in neighbouring hues merged into
+// one messy blob. Colouring below guarantees touching (even
+// diagonally) arrows never share a colour.
+const ARROW_COLORS = [V.red, V.orange, V.gold, V.green, V.teal, V.blue, V.purple, V.pink];
 const ARROW_FREE_HINTS = 2;
 
 function arrowConfig(level: number) {
   const L = Math.max(1, Math.min(57, level));
   const t = (L - 1) / 56;
-  const cols = 10 + Math.min(4, Math.floor((L - 1) / 11));
-  const rows = 14 + Math.min(7, Math.floor((L - 1) / 8));
-  const fill = 0.8 + 0.06 * t;
-  const avgLen = 5 + 2 * t;
+  const cols = 8 + Math.round(6 * t); // 8 -> 14, bigger cells early
+  const rows = 11 + Math.round(10 * t); // 11 -> 21
+  const fill = 0.54 + 0.28 * t; // breathing room early, dense late
+  const avgLen = 4.2 + 4.8 * t; // Jad: long complicated paths as levels progress
   const targetCells = Math.round(cols * rows * fill);
-  const count = Math.round(targetCells / avgLen);
-  return { level: L, cols, rows, targetCells, count, lenMin: 4, lenMax: Math.round(8 + 3 * t) };
+  const count = Math.max(8, Math.round(targetCells / avgLen));
+  return {
+    level: L, cols, rows, targetCells, count,
+    lenMin: Math.round(3 + 3 * t), lenMax: Math.round(6 + 10 * t),
+    turnWeight: 1.1 + 1.4 * t, // straighter/simple early, winding late
+  };
 }
 
 /** Cells in the straight ray from a head cell to the board edge. */
@@ -260,12 +272,13 @@ function solveArrowPuzzle(puzzle: ArrowPuzzle): number[] | null {
  * One winding self-avoiding walk for an arrow body, grown backwards
  * from the head. The first step back is opposite the head direction
  * (so the arrowhead continues the path), the walk never crosses its
- * own head ray, and it prefers turns and hugging walls/other arrows
- * so the board packs densely. Returns cells tail..head, or null.
+ * own head ray, and it prefers under-filled sectors and clear space
+ * around itself. Returns cells tail..head, or null.
  */
 function genArrowWalk(
   cols: number, rows: number, occ: Map<number, number>,
   hx: number, hy: number, dir: Dir, wantLen: number, raySet: Set<number>,
+  cellBonus?: (cell: number) => number, turnWeight = 2.2,
 ): number[] | null {
   const path = [hy * cols + hx];
   const inPath = new Set(path);
@@ -294,7 +307,16 @@ function genArrowWalk(
         else if (inPath.has(ay * cols + ax) && ay * cols + ax !== cur) selfAdj++;
       }
       const turn = nd !== prevDir ? 1 : 0;
-      scored.push({ ni, score: turn * 2.2 + adj * 1.1 - selfAdj * 0.7 + Math.random() * 2.4 });
+          // Spacing over hugging: steps next to other arrows (or the
+          // board edge) and steps touching this arrow's own body are
+          // penalised, so each slim arrow reads as its own piece with
+          // dark board between neighbours; cellBonus pulls the walk into
+          // under-filled sectors so the board fills evenly.
+      scored.push({
+            ni,
+            score: turn * turnWeight - adj * 0.55 - selfAdj * 1.4
+              + (cellBonus ? cellBonus(ni) : 0) + Math.random() * 1.8,
+          });
     }
     scored.sort((a, b) => b.score - a.score);
     for (const s of scored) {
@@ -316,7 +338,43 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
   const { cols, rows, count, targetCells } = cfg;
   const started = Date.now();
   let best: { cells: number[]; dir: Dir }[] = [];
-  for (let attempt = 0; attempt < 24 && best.length < count; attempt++) {
+  let bestDev = Infinity;
+  // Sector balance: 3x4 sectors, each should end up holding roughly
+  // its share of arrow cells. Placement scoring pulls arrows into
+  // under-filled sectors; a finished board whose row/column bands
+  // are lopsided (packed top/bottom, void band in the middle) is
+  // re-dealt, keeping the most even board seen.
+  const sectorOf = (c: number) => {
+    const sx = Math.min(2, Math.floor(((c % cols) / cols) * 3));
+    const sy = Math.min(3, Math.floor((Math.floor(c / cols) / rows) * 4));
+    return sy * 3 + sx;
+  };
+  const bandShares = (arrows: { cells: number[] }[]) => {
+    const rowBands = [0, 0, 0, 0];
+    const colBands = [0, 0, 0];
+    let total = 0;
+    arrows.forEach((a) => a.cells.forEach((c) => {
+      total++;
+      rowBands[Math.min(3, Math.floor((Math.floor(c / cols) / rows) * 4))]++;
+      colBands[Math.min(2, Math.floor(((c % cols) / cols) * 3))]++;
+    }));
+    return {
+      row: rowBands.map((v) => v / Math.max(1, total)),
+      col: colBands.map((v) => v / Math.max(1, total)),
+    };
+  };
+  const spreadDev = (arrows: { cells: number[] }[]) => {
+    const { row, col } = bandShares(arrows);
+    return row.reduce((sum, v) => sum + Math.abs(v - 0.25), 0)
+      + col.reduce((sum, v) => sum + Math.abs(v - 1 / 3), 0);
+  };
+  const spreadOk = (arrows: { cells: number[] }[]) => {
+    if (arrows.length < count - 2) return false;
+    const { row, col } = bandShares(arrows);
+    return Math.min(...row) >= 0.16 && Math.max(...row) <= 0.34
+      && Math.min(...col) >= 0.23 && Math.max(...col) <= 0.44;
+  };
+  for (let attempt = 0; attempt < 6; attempt++) {
     const occ = new Map<number, number>();
     const placedRays = new Set<number>();
     const arrows: { cells: number[]; dir: Dir }[] = [];
@@ -330,7 +388,6 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
       });
     };
     let backtracks = 0;
-    let ok = true;
     for (let i = 0; i < count; i++) {
       const remaining = count - i;
       const avgRem = (targetCells - occ.size) / remaining;
@@ -338,6 +395,11 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
       want = Math.max(cfg.lenMin, Math.min(cfg.lenMax, want));
       if (i === count - 1) want = Math.max(4, Math.min(cfg.lenMax + 2, targetCells - occ.size));
       const progress = i / count;
+      const sectorCounts = new Array<number>(12).fill(0);
+      occ.forEach((_id, c) => { sectorCounts[sectorOf(c)]++; });
+      const sectorTarget = Math.max(1, targetCells / 12);
+      const cellBonus = (c: number) =>
+        Math.max(-1.2, Math.min(1.6, (sectorTarget - sectorCounts[sectorOf(c)]) / sectorTarget)) * 1.1;
       // Head candidates whose ray to the edge avoids arrows already
       // placed (the reverse-construction solvability condition).
       const heads: { x: number; y: number; dir: Dir; raySet: Set<number>; score: number }[] = [];
@@ -357,7 +419,7 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
               // already at the edge pointing out is a free move, and too
               // many of those make the opening board trivial. Late in
               // placement short rays are how the last arrows fit at all.
-              score: Math.random() * 3
+              score: Math.random() * 3 + cellBonus(y * cols + x) * 2
                 + (progress < 0.5 ? edgeDist * 0.35 : -ray.length * 0.8)
                 + Math.min(ray.length, 6) * 0.3 * (1 - progress)
                 - (ray.length === 0 ? 7 : ray.length === 1 ? 3.5 : 0) * (1 - progress),
@@ -370,7 +432,7 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
         heads.sort((a, b) => b.score - a.score);
         const candHeads = shuffle(heads.slice(0, Math.min(heads.length, 120))).slice(0, 40);
         for (const h of candHeads) {
-          const cells = genArrowWalk(cols, rows, occ, h.x, h.y, h.dir, want, h.raySet);
+          const cells = genArrowWalk(cols, rows, occ, h.x, h.y, h.dir, want, h.raySet, cellBonus, cfg.turnWeight);
           if (!cells) continue;
           const turns = arrowTurns(cells, cols);
           // Body cells sitting in placed arrows' rays block them:
@@ -389,7 +451,9 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
                 && occ.has(ay * cols + ax) && !cellSet.has(ay * cols + ax)) adj++;
             }
           });
-          const score = turns * 3 + blocks * 4 + adj * 0.35 + Math.random() * 3
+          const spread = cells.reduce((sum, c) => sum + cellBonus(c), 0);
+          const score = turns * (1.6 + cfg.turnWeight) + blocks * 4 - adj * 0.22
+            + spread * 2.4 + Math.random() * 2.5
             - (cells.length >= 5 && turns < 2 ? 8 : 0);
           if (!bestCand || score > bestCand.score) bestCand = { cells, dir: h.dir, score };
           if (turns >= 2 && blocks >= 2 && Math.random() < 0.35) break;
@@ -397,7 +461,7 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
         if (!bestCand) {
           // Shorter arrow, wider head pool, before giving up on this slot.
           for (const h of shuffle(heads).slice(0, 90)) {
-            const cells = genArrowWalk(cols, rows, occ, h.x, h.y, h.dir, 4, h.raySet);
+            const cells = genArrowWalk(cols, rows, occ, h.x, h.y, h.dir, 4, h.raySet, cellBonus, cfg.turnWeight);
             if (cells) { bestCand = { cells, dir: h.dir, score: 0 }; break; }
           }
         }
@@ -410,7 +474,6 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
           i = arrows.length - 1;
           continue;
         }
-        ok = false;
         break;
       }
       const id = arrows.length;
@@ -419,24 +482,96 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
         .forEach((c) => placedRays.add(c));
       arrows.push({ cells: bestCand.cells, dir: bestCand.dir });
     }
-    if (arrows.length > best.length) best = arrows;
-    if (ok && arrows.length === count) break;
-    // Time-box generation on slower phones: a board 1-2 arrows short
-    // of target is still dense and fully solvable.
-    if (Date.now() - started > 450 && best.length >= count - 2) break;
+    const dev = spreadDev(arrows);
+    if (arrows.length > best.length || (arrows.length === best.length && dev < bestDev)) {
+      best = arrows;
+      bestDev = dev;
+    }
+    if (spreadOk(arrows)) break; // even + near-full, even if last slot failed
+    // Time-box generation on slower phones: keep the most even board
+    // seen rather than dealing late. A board 1-2 arrows short of
+    // target is still fully solvable.
+    if (Date.now() - started > 350 && best.length >= count - 2) break;
   }
-  // Colour greedily so touching arrows rarely share a colour.
+  // Colour greedily: each arrow takes the colour whose hue sits
+  // farthest from every already-coloured arrow it touches (palette
+  // index is hue order, so index distance is hue distance), with a
+  // usage penalty so the whole rainbow gets used. Touching arrows
+  // therefore never share a colour and rarely sit in neighbouring
+  // hues (teal-on-green, orange-on-yellow) that merge visually.
   const occAll = new Map<number, number>();
   best.forEach((a, id) => a.cells.forEach((c) => occAll.set(c, id)));
-  const usage = new Map<string, number>();
-  const arrows: ArrowPath[] = best.map((a, id) => {
-    const ranked = shuffle(ARROW_COLORS).sort(
-      (p, q) => (usage.get(p) || 0) - (usage.get(q) || 0),
-    );
-    const color = ranked[0];
-    usage.set(color, (usage.get(color) || 0) + 1);
-    return { id, cells: a.cells, dir: a.dir, color };
+  const neighbours: Set<number>[] = best.map(() => new Set<number>());
+  best.forEach((a, id) => {
+    a.cells.forEach((c) => {
+      const cx = c % cols;
+      const cy = Math.floor(c / cols);
+      // 8-neighbourhood: diagonal touching counts too — two same-
+      // colour arrowheads meeting at a corner still read as one blob.
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const ax = cx + dx;
+          const ay = cy + dy;
+          if (ax < 0 || ax >= cols || ay < 0 || ay >= rows) continue;
+          const nid = occAll.get(ay * cols + ax);
+          if (nid !== undefined && nid !== id) neighbours[id].add(nid);
+        }
+      }
+    });
   });
+  const usage = new Array<number>(ARROW_COLORS.length).fill(0);
+  const colorIdx = new Array<number>(best.length).fill(-1);
+  // Backtracking graph colouring, most-connected arrows first, colour
+  // choices ranked by hue distance from touching arrows then usage.
+  // Touching arrows therefore NEVER share a colour (greedy alone
+  // could paint itself into a corner); the node budget only guards
+  // against a pathological board, where the greedy result stands.
+  const colourOrder = best.map((_, id) => id)
+    .sort((p, q) => neighbours[q].size - neighbours[p].size);
+  let colourBudget = 20000;
+  const colourDfs = (pos: number): boolean => {
+    if (pos >= colourOrder.length) return true;
+    if (--colourBudget < 0) return false;
+    const id = colourOrder[pos];
+    const taken = [...neighbours[id]]
+      .map((nid) => colorIdx[nid]).filter((ci) => ci >= 0);
+    const choices = ARROW_COLORS.map((_, ci) => ci)
+      .filter((ci) => !taken.includes(ci))
+      .map((ci) => {
+        const hueDist = taken.length
+          ? Math.min(...taken.map((t) => {
+            const d = Math.abs(t - ci);
+            return Math.min(d, ARROW_COLORS.length - d);
+          }))
+          : ARROW_COLORS.length / 2;
+        return { ci, score: hueDist * 10 - usage[ci] * 2.5 + Math.random() * 3 };
+      })
+      .sort((p, q) => q.score - p.score);
+    for (const { ci } of choices) {
+      colorIdx[id] = ci;
+      usage[ci]++;
+      if (colourDfs(pos + 1)) return true;
+      usage[ci]--;
+      colorIdx[id] = -1;
+      if (colourBudget < 0) return false;
+    }
+    return false;
+  };
+  if (!colourDfs(0)) {
+    // Budget exhausted (should not happen with 8 colours): greedy
+    // fill for any uncoloured arrow, still avoiding touching colours
+    // where a spare exists.
+    colourOrder.forEach((id) => {
+      if (colorIdx[id] >= 0) return;
+      const taken = new Set([...neighbours[id]].map((nid) => colorIdx[nid]));
+      const spare = ARROW_COLORS.findIndex((_, ci) => !taken.has(ci));
+      colorIdx[id] = spare >= 0 ? spare : 0;
+    });
+  }
+  const arrows: ArrowPath[] = best.map((a, id) => ({
+    id, cells: a.cells, dir: a.dir, color: ARROW_COLORS[colorIdx[id]],
+  }));
   // Second pass: recolour any arrow that ended up matching a touching
   // neighbour, if a spare colour exists.
   const byIdColor = new Map(arrows.map((a) => [a.id, a]));
@@ -445,14 +580,16 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
     a.cells.forEach((c) => {
       const cx = c % cols;
       const cy = Math.floor(c / cols);
-      for (let k = 0; k < 4; k++) {
-        const ax = cx + DELTA[k].x;
-        const ay = cy + DELTA[k].y;
-        if (ax < 0 || ax >= cols || ay < 0 || ay >= rows) continue;
-        const nid = occAll.get(ay * cols + ax);
-        if (nid !== undefined && nid !== a.id) {
-          const n = byIdColor.get(nid);
-          if (n) touching.add(n.color);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const ax = cx + dx;
+          const ay = cy + dy;
+          if (ax < 0 || ax >= cols || ay < 0 || ay >= rows) continue;
+          const nid = occAll.get(ay * cols + ax);
+          if (nid !== undefined && nid !== a.id) {
+            const n = byIdColor.get(nid);
+            if (n) touching.add(n.color);
+          }
         }
       }
     });
@@ -463,15 +600,34 @@ function genArrows(level: number, depth = 0): ArrowPuzzle {
   });
   const puzzle: ArrowPuzzle = { cols, rows, arrows, level: cfg.level };
   // Verify with the solver; reverse construction guarantees this
-  // passes, but never deal a board the solver cannot clear.
-  // Bounded: unbounded recursion here would freeze/crash the game if
-  // generation ever produced an unsolvable board repeatedly.
-  if (!solveArrowPuzzle(puzzle) && depth < 3) return genArrows(level, depth + 1);
+  // passes, but never deal a board the solver cannot clear, and
+  // never deal a near-empty board (win only fires on the last slide,
+  // so an empty board would be unwinnable). Retry a bounded number
+  // of times, then fall back to a simple board that is solvable by
+  // construction: straight arrows on alternate rows, heads at the
+  // right edge pointing out, so every head ray is already clear.
+  const solved = arrows.length >= 8 && solveArrowPuzzle(puzzle) !== null;
+  if ((!solved || arrows.length < count - 4) && depth < 6) {
+    return genArrows(level, depth + 1);
+  }
+  if (!solved) {
+    const fb: ArrowPath[] = [];
+    for (let y = 0; y < rows; y += 2) {
+      const cells = [cols - 4, cols - 3, cols - 2, cols - 1].map((x) => y * cols + x);
+      fb.push({ id: fb.length, cells, dir: 3, color: ARROW_COLORS[fb.length % ARROW_COLORS.length] });
+    }
+    return { cols, rows, arrows: fb, level: cfg.level };
+  }
   return puzzle;
 }
 
-/** One winding candy arrow: slim rounded body with white candy dots,
- *  gloss highlight and a small round-cornered head with a cute face.
+/** One winding arrow: slim solid tube with a clear head. The body is drawn as straight runs joined by
+ *  round joints (not per-cell capsules), so bends are one continuous
+ *  tube with no scalloped seams. Layers, back to front: dark cast
+ *  shadow, deep outline, saturated body, light crest band, dark
+ *  lower band, white gloss streak, then the arrowhead (shadow,
+ *  outline, face, lighter core, tip gloss). Light always comes from
+ *  the top-left of the screen, whichever way a run travels.
  *  exitT (0..1) slides it out head-first, body following its path. */
 const ArrowShape = React.memo(function ArrowShape({ arrow, cols, rows, cell, tone, exitT, ghost = false }: {
   arrow: ArrowPath; cols: number; rows: number; cell: number;
@@ -510,194 +666,150 @@ const ArrowShape = React.memo(function ArrowShape({ arrow, cols, rows, cell, ton
   }
   const px = pts.map((p) => ({ x: p.x * cell, y: p.y * cell }));
   const color = tone === 'hint' ? V.gold : tone === 'blocked' ? V.red : arrow.color;
-  // Slim candy body (was 0.52 of a cell): breathing room between the
-  // dense winding arrows so each path reads on its own.
-  const thick = cell * (tone === 'hint' ? 0.42 : 0.34);
-  const segs = [];
-  for (let i = 0; i < px.length - 1; i++) {
-    const p = px[i];
-    const q = px[i + 1];
+  // Slim solid tube: a clear dark
+  // channel stays between neighbouring arrows so each one reads as
+  // its own arrow instead of merging into its neighbours.
+  const thick = cell * (tone === 'hint' ? 0.46 : 0.38); // slim, solid, organized
+  // Compress collinear cell points into straight runs; joints remain
+  // only at the tail, the bends and the head.
+  const joints = [px[0]];
+  for (let i = 1; i < px.length - 1; i++) {
+    const ax = px[i].x - px[i - 1].x;
+    const ay = px[i].y - px[i - 1].y;
+    const bx = px[i + 1].x - px[i].x;
+    const by = px[i + 1].y - px[i].y;
+    if (Math.abs(ax * by - ay * bx) > 0.01 || ax * bx + ay * by <= 0) joints.push(px[i]);
+  }
+  joints.push(px[px.length - 1]);
+  const runs: { key: number; mx: number; my: number; len: number; ang: number; perpX: number; perpY: number }[] = [];
+  for (let i = 0; i < joints.length - 1; i++) {
+    const p = joints[i];
+    const q = joints[i + 1];
     const len = Math.hypot(q.x - p.x, q.y - p.y);
     if (len < 0.5) continue;
-    segs.push({
-      key: i,
-      mx: (p.x + q.x) / 2,
-      my: (p.y + q.y) / 2,
-      len,
-      ang: (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI,
-      perpX: -(q.y - p.y) / len,
-      perpY: (q.x - p.x) / len,
+    const ux = (q.x - p.x) / len;
+    const uy = (q.y - p.y) / len;
+    // Perpendicular pointing to the shaded side (screen down/right);
+    // the gloss side is its opposite (screen up/left) for every run.
+    let perpX = -uy;
+    let perpY = ux;
+    if (perpY < -0.001 || (Math.abs(perpY) <= 0.001 && perpX < 0)) {
+      perpX = -perpX;
+      perpY = -perpY;
+    }
+    runs.push({
+      key: i, mx: (p.x + q.x) / 2, my: (p.y + q.y) / 2, len,
+      ang: (Math.atan2(q.y - p.y, q.x - p.x) * 180) / Math.PI, perpX, perpY,
     });
   }
   const headPt = px[px.length - 1];
-  const headCx = headPt.x + DELTA[arrow.dir].x * cell * 0.14;
-  const headCy = headPt.y + DELTA[arrow.dir].y * cell * 0.14;
-  const headSize = cell * 0.66;
-  // Gentle squash-and-stretch while escaping: stretches along travel
-  // mid-slide, settles back as it leaves. Static arrows stay still.
+  const headCx = headPt.x + DELTA[arrow.dir].x * cell * 0.3;
+  const headCy = headPt.y + DELTA[arrow.dir].y * cell * 0.3;
+  // Head ~1.8x the tube width, so direction reads at a
+  // glance even on the densest high-level boards.
+  const headW = cell * 0.68;
+  const headLen = headW * 0.82;
   const stretch = exitT !== null ? 1 + Math.sin(Math.min(1, exitT) * Math.PI) * 0.14 : 1;
   const headRot = [0, 180, 270, 90][arrow.dir];
   const triangle = (size: number, fill: string) => (
     <View style={{
       width: 0, height: 0,
       borderLeftWidth: size / 2, borderRightWidth: size / 2,
-      borderBottomWidth: size * 0.84,
+      borderBottomWidth: size * 0.82,
       borderLeftColor: 'transparent', borderRightColor: 'transparent',
       borderBottomColor: fill,
       transform: [{ rotate: `${headRot}deg` }],
     }} />
   );
+  // One tube layer at a given width/offset: run rectangles plus a
+  // round joint at every bend/tail/head, all one solid colour so the
+  // overlaps are invisible and the tube reads as a single shape.
+  const tube = (w: number, fill: string, dx: number, dy: number, prefix: string) => [
+    ...runs.map((r) => (
+      <View key={prefix + 'r' + r.key} style={{
+        position: 'absolute', left: r.mx - (r.len + 1) / 2 + dx, top: r.my - w / 2 + dy,
+        width: r.len + 1, height: w, borderRadius: Math.min(w / 2, cell * 0.12),
+        backgroundColor: fill,
+        transform: [{ rotate: `${r.ang}deg` }],
+      }} />
+    )),
+    ...joints.map((p, i) => (
+      <View key={prefix + 'j' + i} style={{
+        position: 'absolute', left: p.x - w / 2 + dx, top: p.y - w / 2 + dy,
+        width: w, height: w, borderRadius: w / 2, backgroundColor: fill,
+      }} />
+    )),
+  ];
+  // A shading band along one side of every run, inset from the bends
+  // so it fades into the joint instead of ending in a hard seam.
+  const band = (side: number, off: number, h: number, inset: number, fill: string, prefix: string) =>
+    runs.filter((r) => r.len > thick * 0.8).map((r) => {
+      const len2 = Math.max(thick * 0.4, r.len - inset);
+      return (
+        <View key={prefix + r.key} style={{
+          position: 'absolute',
+          left: r.mx + r.perpX * side * off - len2 / 2,
+          top: r.my + r.perpY * side * off - h / 2,
+          width: len2, height: h, borderRadius: h / 2, backgroundColor: fill,
+          transform: [{ rotate: `${r.ang}deg` }],
+        }} />
+      );
+    });
+  const headView = (withDetail: boolean) => (
+    <View style={{
+      position: 'absolute', left: headCx - headW / 2, top: headCy - headW / 2,
+      width: headW, height: headW, alignItems: 'center', justifyContent: 'center',
+      transform: [{ scaleX: DELTA[arrow.dir].x !== 0 ? stretch : 2 - stretch },
+        { scaleY: DELTA[arrow.dir].y !== 0 ? stretch : 2 - stretch }],
+    }}>
+      {withDetail ? (
+        <View style={{ position: 'absolute', top: cell * 0.1 }}>{triangle(headW * 1.1, 'rgba(2,18,28,0.4)')}</View>
+      ) : null}
+      {withDetail ? (
+        <View style={{ position: 'absolute' }}>{triangle(headW * 1.12, shade(color, -0.26))}</View>
+      ) : null}
+      {triangle(headW, color)}
+      {withDetail ? (
+        <View style={{
+          position: 'absolute',
+          left: headW / 2 - headW * 0.31 + DELTA[arrow.dir].x * headLen * 0.1,
+          top: headW / 2 - headW * 0.31 + DELTA[arrow.dir].y * headLen * 0.1,
+          width: headW * 0.62, height: headW * 0.62,
+          alignItems: 'center', justifyContent: 'center', opacity: 0.9,
+        }}>
+          {triangle(headW * 0.62, shade(color, 0.26))}
+        </View>
+      ) : null}
+      {withDetail ? (
+        <View style={{
+          position: 'absolute',
+          left: headW / 2 + DELTA[arrow.dir].x * headLen * 0.2 - cell * 0.16,
+          top: headW / 2 + DELTA[arrow.dir].y * headLen * 0.2 - cell * 0.15,
+          width: headW * 0.3, height: headW * 0.16, borderRadius: headW * 0.08,
+          backgroundColor: 'rgba(255,255,255,0.55)', transform: [{ rotate: '-18deg' }],
+        }} />
+      ) : null}
+    </View>
+  );
   if (ghost) {
     return (
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        {segs.map((s) => (
-          <View key={'g' + s.key} style={{
-            position: 'absolute', left: s.mx - s.len / 2, top: s.my - thick / 2,
-            width: s.len, height: thick, borderRadius: thick / 2,
-            backgroundColor: color,
-            transform: [{ rotate: `${s.ang}deg` }],
-          }} />
-        ))}
-        <View style={{
-          position: 'absolute', left: headCx - headSize / 2, top: headCy - headSize / 2,
-          width: headSize, height: headSize,
-          alignItems: 'center', justifyContent: 'center',
-        }}>
-          {triangle(headSize, color)}
-        </View>
+        {tube(thick, color, 0, 0, 'g')}
+        {headView(false)}
       </View>
     );
   }
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-      {tone === 'hint' ? segs.map((s) => (
-        <View key={'glow' + s.key} style={{
-          position: 'absolute', left: s.mx - s.len / 2, top: s.my - (thick + 10) / 2,
-          width: s.len, height: thick + 10, borderRadius: (thick + 10) / 2,
-          backgroundColor: alpha(V.gold, 0.38),
-          transform: [{ rotate: `${s.ang}deg` }],
-        }} />
-      )) : null}
-      {segs.map((s) => (
-        <View key={'out' + s.key} style={{
-          position: 'absolute', left: s.mx - s.len / 2, top: s.my - (thick + 2.4) / 2,
-          width: s.len, height: thick + 2.4, borderRadius: (thick + 2.4) / 2,
-          backgroundColor: shade(color, -0.4),
-          transform: [{ rotate: `${s.ang}deg` }],
-        }} />
-      ))}
-      {segs.map((s) => (
-        <View key={'body' + s.key} style={{
-          position: 'absolute', left: s.mx - s.len / 2, top: s.my - thick / 2,
-          width: s.len, height: thick, borderRadius: thick / 2,
-          backgroundColor: color,
-          transform: [{ rotate: `${s.ang}deg` }],
-        }} />
-      ))}
-      {/* soft under-shade so the slim body still feels round */}
-      {segs.map((s) => (
-        <View key={'sh' + s.key} style={{
-          position: 'absolute',
-          left: s.mx - s.perpX * thick * 0.24 - s.len / 2,
-          top: s.my - s.perpY * thick * 0.24 - thick * 0.13,
-          width: s.len, height: thick * 0.26, borderRadius: thick * 0.13,
-          backgroundColor: 'rgba(0,0,0,0.18)',
-          transform: [{ rotate: `${s.ang}deg` }],
-        }} />
-      ))}
-      {segs.map((s) => (
-        <View key={'hi' + s.key} style={{
-          position: 'absolute',
-          left: s.mx + s.perpX * thick * 0.2 - s.len / 2,
-          top: s.my + s.perpY * thick * 0.2 - thick * 0.11,
-          width: s.len, height: thick * 0.22, borderRadius: thick * 0.11,
-          backgroundColor: 'rgba(255,255,255,0.55)',
-          transform: [{ rotate: `${s.ang}deg` }],
-        }} />
-      ))}
-      {px.slice(0, -1).map((p, i) => (
-        <View key={'joint' + i} style={{
-          position: 'absolute', left: p.x - thick / 2, top: p.y - thick / 2,
-          width: thick, height: thick, borderRadius: thick / 2,
-          backgroundColor: color,
-        }} />
-      ))}
-      {/* candy dots sprinkled along the body (skip the head cell) */}
-      {px.slice(0, -1).map((p, i) => (
-        <View key={'dot' + i} style={{
-          position: 'absolute',
-          left: p.x - thick * 0.13 + (i % 2 ? thick * 0.1 : -thick * 0.1),
-          top: p.y - thick * 0.13 + (i % 2 ? -thick * 0.08 : thick * 0.08),
-          width: thick * 0.26, height: thick * 0.26, borderRadius: thick * 0.13,
-          backgroundColor: 'rgba(255,255,255,0.75)',
-        }} />
-      ))}
-      {/* tail cap dot */}
-      <View style={{
-        position: 'absolute', left: px[0].x - thick * 0.16, top: px[0].y - thick * 0.16,
-        width: thick * 0.32, height: thick * 0.32, borderRadius: thick * 0.16,
-        backgroundColor: 'rgba(255,255,255,0.85)',
-      }} />
-      {/* arrowhead: soft outline triangle, glossy top, cute face.
-          The face lives in a layer rotated with the head, so the eyes
-          always look toward the direction of escape. */}
-      <View style={{
-        position: 'absolute', left: headCx - headSize / 2, top: headCy - headSize / 2,
-        width: headSize, height: headSize,
-        alignItems: 'center', justifyContent: 'center',
-        shadowColor: tone === 'hint' ? V.gold : shade(color, -0.25),
-        shadowOpacity: tone === 'hint' ? 0.95 : 0.45,
-        shadowRadius: tone === 'hint' ? 12 : 4,
-        shadowOffset: { width: 0, height: 2 }, elevation: 5,
-        transform: [{ scaleX: DELTA[arrow.dir].x !== 0 ? stretch : 2 - stretch },
-          { scaleY: DELTA[arrow.dir].y !== 0 ? stretch : 2 - stretch }],
-      }}>
-        <View style={{ position: 'absolute' }}>{triangle(headSize * 1.14, shade(color, -0.4))}</View>
-        {triangle(headSize, color)}
-        <View style={{
-          position: 'absolute', width: headSize, height: headSize,
-          transform: [{ rotate: `${headRot}deg` }],
-        }}>
-          {/* gloss near the tip */}
-          <View style={{
-            position: 'absolute', left: headSize * 0.38, top: headSize * 0.16,
-            width: headSize * 0.24, height: headSize * 0.13, borderRadius: headSize * 0.07,
-            backgroundColor: 'rgba(255,255,255,0.65)', transform: [{ rotate: '-18deg' }],
-          }} />
-          {/* eyes looking toward the tip */}
-          {[-1, 1].map((side) => (
-            <View key={side} style={{
-              position: 'absolute', top: headSize * 0.44,
-              left: headSize * (side < 0 ? 0.3 : 0.58),
-              width: headSize * 0.13, height: headSize * 0.17,
-              borderRadius: headSize * 0.07, backgroundColor: '#12303E',
-              overflow: 'hidden',
-            }}>
-              <View style={{
-                position: 'absolute', left: '18%', top: '10%',
-                width: '42%', height: '34%', borderRadius: 999, backgroundColor: '#FFFFFF',
-              }} />
-            </View>
-          ))}
-          {/* blush */}
-          {[-1, 1].map((side) => (
-            <View key={'b' + side} style={{
-              position: 'absolute', top: headSize * 0.62,
-              left: headSize * (side < 0 ? 0.2 : 0.68),
-              width: headSize * 0.14, height: headSize * 0.08, borderRadius: headSize * 0.04,
-              backgroundColor: 'rgba(255,120,160,0.55)',
-            }} />
-          ))}
-          {/* smile */}
-          <View style={{
-            position: 'absolute', left: headSize * 0.42, top: headSize * 0.56,
-            width: headSize * 0.16, height: headSize * 0.16, borderRadius: headSize * 0.08,
-            borderWidth: Math.max(1.2, headSize * 0.045), borderColor: '#12303E',
-            borderTopColor: 'transparent', borderLeftColor: 'transparent',
-            borderRightColor: 'transparent',
-          }} />
-        </View>
-      </View>
+      {tone === 'hint' ? tube(thick + cell * 0.3, alpha(V.gold, 0.45), 0, 0, 'glow') : null}
+      {/* cast shadow: solid dark, so run/joint overlaps never
+          double-darken into seams */}
+      {tube(thick + cell * 0.05, 'rgba(2,18,28,0.55)', cell * 0.03, cell * 0.1, 'cast')}
+      {/* deep outline */}
+      {tube(thick + cell * 0.09, shade(color, -0.27), 0, 0, 'out')}
+      {/* saturated body */}
+      {tube(thick, color, 0, 0, 'body')}
+      {headView(true)}
     </View>
   );
 });
@@ -902,6 +1014,9 @@ export function ArrowEscapeGame() {
     if (lockRef.current || won || over || hearts <= 0 || !aliveSet.has(a.id)) return;
     setHintId(null);
     if (!pathClear(a)) {
+      // Lock input for the shake: without this, rapid taps on a
+      // blocked arrow each cost a heart, draining all 3 in <250ms.
+      lockRef.current = true;
       const nextHearts = hearts - 1;
       setHearts(nextHearts);
       setBlockedId(a.id);
@@ -917,7 +1032,8 @@ export function ArrowEscapeGame() {
         Animated.timing(shake, { toValue: 1, duration: 70, useNativeDriver: true }),
         Animated.timing(shake, { toValue: 0, duration: 50, useNativeDriver: true }),
       ]).start(() => {
-        if (boardGenRef.current !== gen) return; // restarted/new board meanwhile
+        if (boardGenRef.current !== gen) return; // new board meanwhile (it reset the lock)
+        lockRef.current = false;
         setBlockedId((b) => (b === a.id ? null : b));
         if (nextHearts <= 0) setOver(true);
       });
@@ -1065,10 +1181,16 @@ export function ArrowEscapeGame() {
   };
 
   const { cols, rows } = puzzle;
-  const availH = Math.max(300, height - (compact ? 300 : 306));
-  const cell = Math.min(bw / cols, availH / rows);
-  const boardW = cell * cols;
-  const boardH = cell * rows;
+  // Inner padding: edge heads sit inside the tray rim. availH leaves
+  // room for the pills, message and button row, all in flow below
+  // the board — nothing overlays the arrows; Next shows only on a win.
+  const pad = 10;
+  const availH = Math.max(280, height - (compact ? 300 : 306));
+  const cell = Math.min((bw - pad * 2) / cols, (availH - pad * 2) / rows);
+  const innerW = cell * cols;
+  const innerH = cell * rows;
+  const boardW = innerW + pad * 2;
+  const boardH = innerH + pad * 2;
   const hintLabel = freeHints > 0 ? `Hint (${freeHints})`
     : hasNoAdsEntitlement() ? 'Hint' : 'Hint · Ad';
   return (
@@ -1087,15 +1209,16 @@ export function ArrowEscapeGame() {
             inside both, so tap targets above are untouched. */}
         <BoardTexture tint="rgba(140,225,255,0.07)" radius={27} />
         <GlassShine radius={27} />
+        <View style={{ position: 'absolute', left: pad, top: pad, width: innerW, height: innerH }}>
         {Array.from({ length: cols - 1 }, (_, i) => (
           <View key={'gv' + i} pointerEvents="none" style={{
-            position: 'absolute', left: (i + 1) * cell, top: 0, width: 1, height: boardH,
+            position: 'absolute', left: (i + 1) * cell, top: 0, width: 1, height: innerH,
             backgroundColor: 'rgba(160,225,255,0.07)',
           }} />
         ))}
         {Array.from({ length: rows - 1 }, (_, i) => (
           <View key={'gh' + i} pointerEvents="none" style={{
-            position: 'absolute', left: 0, top: (i + 1) * cell, width: boardW, height: 1,
+            position: 'absolute', left: 0, top: (i + 1) * cell, width: innerW, height: 1,
             backgroundColor: 'rgba(160,225,255,0.07)',
           }} />
         ))}
@@ -1103,7 +1226,7 @@ export function ArrowEscapeGame() {
           const tone = blockedId === a.id ? 'blocked' : hintId === a.id ? 'hint' : 'normal';
           return (
             <Animated.View key={a.id} pointerEvents="none" style={{
-              position: 'absolute', left: 0, top: 0, width: boardW, height: boardH,
+              position: 'absolute', left: 0, top: 0, width: innerW, height: innerH,
               zIndex: tone !== 'normal' ? 5 : 2,
               transform: blockedId === a.id
                 ? [{ translateX: shake.interpolate({ inputRange: [-1, 1], outputRange: [-5, 5] }) }]
@@ -1116,7 +1239,7 @@ export function ArrowEscapeGame() {
         })}
         {slide && byId.get(slide.id) ? (
           <ArrowSlideLayer key={slide.seq} arrow={byId.get(slide.id) as ArrowPath}
-            cols={cols} rows={rows} cell={cell} boardW={boardW} boardH={boardH}
+            cols={cols} rows={rows} cell={cell} boardW={innerW} boardH={innerH}
             duration={slide.duration} reverse={slide.reverse} onDone={finishSlide} />
         ) : null}
         {puzzle.arrows.filter((a) => aliveSet.has(a.id) && slide?.id !== a.id).flatMap((a) =>
@@ -1132,6 +1255,7 @@ export function ArrowEscapeGame() {
               }} />
           )),
         )}
+        </View>
         {won ? <Overlay text="All arrows escaped!" tone="gold" /> : null}
         {over ? <Overlay text="Out of hearts!" tone="red" /> : null}
         {splash}
@@ -1163,35 +1287,45 @@ export function ArrowEscapeGame() {
 
 /* ================================================================== */
 /* Maze Roller — swipe to roll the paint ball until it hits a wall,    */
-/* painting every cell it crosses. Win by painting all reachable      */
-/* floor. "Reachable" is computed exactly: a BFS over every stopping  */
-/* position the ball can ever reach, unioning every slide path, so    */
-/* the win target is always achievable and never includes a cell the  */
-/* ball physically cannot paint.                                       */
+/* painting every pale path cell it crosses. Paint them ALL to win. */
+/*                                                                     */
+/* Shown maze = paintable maze (logic fix): slide-until-wall cannot   */
+/* enter some corridor cells of a raw maze, so generation prunes      */
+/* every floor cell no slide can ever cross back into wall, iterating */
+/* to a fixpoint. What is drawn as path is exactly the win target —   */
+/* 100% never fires with pale corridor left. Many loop knock-outs     */
+/* (0.30 -> 0.20) make junctions/reversible routes, so the ball is    */
+/* rarely one-way trapped; Home is a free, painting escape anyway.    */
+/* Candidates are accepted only when a greedy solver's roll count is  */
+/* in the level band and >=88% of stopping spots can slide back to    */
+/* the dock, so difficulty is the level's, not luck of the deal.      */
 /* ================================================================== */
 
 type Maze = {
   cols: number; rows: number; walls: boolean[]; target: Set<number>;
-  floorCount: number; level: number;
+  floorCount: number; level: number; estRolls: number;
 };
 
 /**
- * Level scaling (level = prog.level): the maze grows in bands and
- * loops get rarer, so coverage needs more planning.
- *   L1-7 9x11 · L8-14 9x13 · L15-21 11x13 · L22-28 11x15
- *   L29-35 13x15 · L36-42 13x17 · L43-49 15x17 · L50-57+ 15x19
- *   loop knock-out chance 0.28 (L1) -> 0.16 (L57)
+ * Level scaling (level = prog.level, capped 57): small and quick at
+ * first, growing gradually to the full portrait board.
+ *   L1  9x13, ~45 path cells, greedy ~15 rolls
+ *   L15 11x17 · L30 13x19 · L45 13x23 · L57 15x25, ~150 cells,
+ *   greedy ~57 rolls. Loop chance 0.30 (L1) -> 0.20 (L57): always
+ *   plenty of junctions, slightly fewer as planning takes over.
  */
-function mazeConfig(level: number): { cols: number; rows: number; loopChance: number } {
+function mazeConfig(level: number): {
+  cols: number; rows: number; loopChance: number; targetRolls: number; level: number;
+} {
   const L = Math.max(1, Math.min(57, level));
-  const bands: [number, number, number][] = [
-    [1, 9, 11], [8, 9, 13], [15, 11, 13], [22, 11, 15],
-    [29, 13, 15], [36, 13, 17], [43, 15, 17], [50, 15, 19],
-  ];
-  let cols = 9;
-  let rows = 11;
-  bands.forEach(([from, c, r]) => { if (L >= from) { cols = c; rows = r; } });
-  return { cols, rows, loopChance: 0.28 - 0.12 * ((L - 1) / 56) };
+  const t = (L - 1) / 56;
+  return {
+    cols: 9 + 2 * Math.round(3 * t),
+    rows: 13 + 2 * Math.round(6 * t),
+    loopChance: 0.30 - 0.10 * t,
+    targetRolls: Math.round(15 + 42 * t),
+    level: L,
+  };
 }
 
 function slidePath(
@@ -1209,8 +1343,111 @@ function slidePath(
   return path;
 }
 
+/** Exact paintable set: BFS over stopping positions, union slide paths. */
+function paintableSet(walls: boolean[], cols: number, rows: number): {
+  target: Set<number>; stops: Set<number>;
+} {
+  const target = new Set<number>([cols + 1]);
+  const stops = new Set<number>([cols + 1]);
+  const queue = [{ x: 1, y: 1 }];
+  while (queue.length) {
+    const cur = queue.shift() as { x: number; y: number };
+    for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
+      const path = slidePath(walls, cols, rows, cur.x, cur.y, d);
+      path.forEach((p) => target.add(p.y * cols + p.x));
+      const end = path[path.length - 1];
+      if (end && !stops.has(end.y * cols + end.x)) {
+        stops.add(end.y * cols + end.x);
+        queue.push(end);
+      }
+    }
+  }
+  return { target, stops };
+}
+
+/** Fraction of stopping spots that can slide back to the dock. */
+function returnableFraction(walls: boolean[], cols: number, rows: number, stops: Set<number>): number {
+  const radj = new Map<number, number[]>();
+  stops.forEach((n) => radj.set(n, []));
+  stops.forEach((n) => {
+    const x = n % cols, y = Math.floor(n / cols);
+    for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
+      const path = slidePath(walls, cols, rows, x, y, d);
+      const end = path[path.length - 1];
+      if (!end) continue;
+      const ei = end.y * cols + end.x;
+      if (radj.has(ei)) (radj.get(ei) as number[]).push(n);
+    }
+  });
+  const seen = new Set<number>([cols + 1]);
+  const queue = [cols + 1];
+  while (queue.length) {
+    const cur = queue.pop() as number;
+    (radj.get(cur) ?? []).forEach((n) => {
+      if (!seen.has(n)) { seen.add(n); queue.push(n); }
+    });
+  }
+  return stops.size ? seen.size / stops.size : 0;
+}
+
+/** Greedy solver estimate: always take the slide painting the most new
+ *  floor, else the shortest slide-route to one that does; Home only
+ *  when truly trapped. Used to accept mazes in the level's roll band. */
+function estimateMazeRolls(m: Maze): { rolls: number; homes: number; won: boolean } {
+  const { cols, rows, walls } = m;
+  let pos = { x: 1, y: 1 };
+  const painted = new Set<number>([cols + 1]);
+  let rolls = 0;
+  let homes = 0;
+  let guard = 0;
+  while (painted.size < m.target.size && guard++ < 5000) {
+    let bestDir = -1;
+    let bestNew = 0;
+    for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
+      const nw = slidePath(walls, cols, rows, pos.x, pos.y, d)
+        .filter((p) => !painted.has(p.y * cols + p.x)).length;
+      if (nw > bestNew) { bestNew = nw; bestDir = d; }
+    }
+    if (bestDir < 0) {
+      // No slide from here paints: BFS slide-routes to one that does.
+      const seen = new Set<number>([pos.y * cols + pos.x]);
+      const queue: { x: number; y: number; first: number; depth: number }[] = [
+        { ...pos, first: -1, depth: 0 },
+      ];
+      while (queue.length && bestDir < 0) {
+        const cur = queue.shift() as { x: number; y: number; first: number; depth: number };
+        for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
+          const path = slidePath(walls, cols, rows, cur.x, cur.y, d);
+          if (!path.length) continue;
+          if (path.some((p) => !painted.has(p.y * cols + p.x))) {
+            bestDir = cur.depth === 0 ? d : cur.first;
+            break;
+          }
+          const end = path[path.length - 1];
+          const ei = end.y * cols + end.x;
+          if (!seen.has(ei)) {
+            seen.add(ei);
+            queue.push({ ...end, first: cur.depth === 0 ? d : cur.first, depth: cur.depth + 1 });
+          }
+        }
+      }
+    }
+    if (bestDir < 0) {
+      if (pos.x === 1 && pos.y === 1) break;
+      pos = { x: 1, y: 1 };
+      homes++;
+      continue;
+    }
+    const path = slidePath(walls, cols, rows, pos.x, pos.y, bestDir as Dir);
+    path.forEach((p) => painted.add(p.y * cols + p.x));
+    pos = path[path.length - 1];
+    rolls++;
+  }
+  return { rolls, homes, won: painted.size >= m.target.size };
+}
+
 function genMazeOnce(level: number): Maze {
-  const { cols, rows, loopChance } = mazeConfig(level);
+  const { cols, rows, loopChance, level: L } = mazeConfig(level);
   const walls = new Array<boolean>(cols * rows).fill(true);
   // Recursive-backtracker perfect maze over the odd-coordinate cells.
   const stack = [{ x: 1, y: 1 }];
@@ -1229,9 +1466,8 @@ function genMazeOnce(level: number): Maze {
     walls[o.y * cols + o.x] = false;
     stack.push({ x: o.x, y: o.y });
   }
-  // Knock out some internal walls to make loops: rolling games need
-  // junctions to stop at, and loops make full coverage satisfying.
-  // Higher levels knock out fewer, so routes need more planning.
+  // Knock out many internal walls to make loops/junctions: rolling
+  // needs stopping points and reversible routes, not one-way traps.
   for (let y = 1; y < rows - 1; y++) {
     for (let x = 1; x < cols - 1; x++) {
       if (!walls[y * cols + x]) continue;
@@ -1242,40 +1478,52 @@ function genMazeOnce(level: number): Maze {
       if ((horiz || vert) && Math.random() < loopChance) walls[y * cols + x] = false;
     }
   }
-  // Exact reachable-paintable set via BFS over stopping positions.
-  const target = new Set<number>([1 * cols + 1]);
-  const seen = new Set<number>([1 * cols + 1]);
-  const queue = [{ x: 1, y: 1 }];
-  while (queue.length) {
-    const cur = queue.shift() as { x: number; y: number };
-    for (let d = 0 as Dir; d < 4; d = (d + 1) as Dir) {
-      const path = slidePath(walls, cols, rows, cur.x, cur.y, d);
-      path.forEach((p) => target.add(p.y * cols + p.x));
-      const end = path[path.length - 1];
-      if (end && !seen.has(end.y * cols + end.x)) {
-        seen.add(end.y * cols + end.x);
-        queue.push(end);
-      }
+  // Dock always opens both ways: first roll is a choice, not forced.
+  walls[1 * cols + 2] = false;
+  walls[2 * cols + 1] = false;
+  // Prune to shown = paintable: any floor no slide can cross becomes
+  // wall (thickening the bars), repeated because a new wall can strand
+  // floor beyond it. Fixpoint: every remaining path cell is paintable.
+  for (;;) {
+    const { target } = paintableSet(walls, cols, rows);
+    let changed = false;
+    for (let i = 0; i < walls.length; i++) {
+      if (!walls[i] && !target.has(i)) { walls[i] = true; changed = true; }
     }
+    if (!changed) break;
   }
+  const { target } = paintableSet(walls, cols, rows);
   const floorCount = walls.filter((w) => !w).length;
-  return { cols, rows, walls, target, floorCount, level: Math.max(1, Math.min(57, level)) };
+  return { cols, rows, walls, target, floorCount, level: L, estRolls: 0 };
 }
 
 /**
- * Deal a maze whose paintable target covers most of the floor. A
- * single random maze can occasionally strand most corridors behind
- * slides that never stop there (tiny target, trivial win), so retry
- * a few times and keep the best coverage.
+ * Deal a maze in the level's difficulty band: greedy roll count near
+ * the level target, almost every stop able to slide home, and enough
+ * path cells that pruning did not gut the board. Falls back to the
+ * closest-scoring candidate after a generous retry budget (in
+ * simulation the band is normally hit within a few attempts).
  */
 function genMaze(level: number): Maze {
-  let best = genMazeOnce(level);
-  for (let attempt = 0; attempt < 14; attempt++) {
-    if (best.target.size >= best.floorCount * 0.75) break;
-    const next = genMazeOnce(level);
-    if (next.target.size > best.target.size) best = next;
+  const cfg = mazeConfig(level);
+  const lo = cfg.targetRolls * 0.78;
+  const hi = cfg.targetRolls * 1.28;
+  let best: Maze | null = null;
+  let bestScore = Infinity;
+  for (let attempt = 0; attempt < 90; attempt++) {
+    const m = genMazeOnce(level);
+    const est = estimateMazeRolls(m);
+    m.estRolls = est.rolls;
+    const { stops } = paintableSet(m.walls, m.cols, m.rows);
+    const ret = returnableFraction(m.walls, m.cols, m.rows, stops);
+    const floorOk = m.floorCount >= m.cols * m.rows * 0.30;
+    if (est.won && est.rolls >= lo && est.rolls <= hi && ret >= 0.88 && floorOk) return m;
+    const score = Math.abs(Math.log(Math.max(1, est.rolls) / cfg.targetRolls)) * 2
+      + Math.max(0, 0.92 - ret) * 3 + est.homes * 0.25 + (floorOk ? 0 : 1)
+      + (est.won ? 0 : 10);
+    if (score < bestScore) { bestScore = score; best = m; }
   }
-  return best;
+  return best as Maze;
 }
 
 /** One maze cell. Walls are SEPARATED rounded blocks: a clear gap of
@@ -1391,43 +1639,10 @@ const MazeCell = React.memo(function MazeCell({ i, cell, isWall, isPainted, isTa
       </Animated.View>
     );
   }
-  if (isTarget) {
-    return (
-      <View style={{ flex: 1, padding: Math.max(1, cell * 0.045) }}>
-        <LinearGradient colors={['#FFF6DE', '#F7E7BE', '#EBD29E']}
-          start={{ x: 0, y: 0 }} end={{ x: 0.7, y: 1 }}
-          style={{
-            flex: 1, borderRadius: cell * 0.3, overflow: 'hidden',
-            borderWidth: 1, borderColor: 'rgba(170,128,55,0.45)',
-            borderBottomColor: 'rgba(140,100,40,0.55)',
-            alignItems: 'center', justifyContent: 'center',
-            shadowColor: '#000', shadowOpacity: 0.22, shadowRadius: 2,
-            shadowOffset: { width: 0, height: 1.5 }, elevation: 2,
-          }}>
-          <View pointerEvents="none" style={{
-            position: 'absolute', top: 1.5, left: cell * 0.14, right: cell * 0.14, height: 2,
-            borderRadius: 1, backgroundColor: 'rgba(255,255,255,0.75)',
-          }} />
-          <View pointerEvents="none" style={{
-            width: cell * 0.17, height: cell * 0.17, borderRadius: cell * 0.09,
-            backgroundColor: 'rgba(214,164,65,0.45)',
-            borderWidth: 1, borderColor: 'rgba(170,128,55,0.35)',
-          }} />
-        </LinearGradient>
-      </View>
-    );
-  }
-  // Floor the ball can never paint: dim stepping stone, clearly not
-  // part of the route.
-  return (
-    <View style={{ flex: 1, padding: Math.max(1, cell * 0.06) }}>
-      <View style={{
-        flex: 1, borderRadius: cell * 0.28,
-        backgroundColor: 'rgba(255,255,255,0.06)',
-        borderWidth: 1, borderColor: 'rgba(255,255,255,0.09)',
-      }} />
-    </View>
-  );
+  // Jad (2026-12-31): no beige tiles — unpainted floor (target or not)
+  // is blank background. Only walls, the ball and the teal painted
+  // trail show, so the route reads at a glance.
+  return null;
 });
 
 /** Glossy paint ball: ground shadow, rolling stripe that rotates with
@@ -1591,7 +1806,8 @@ function MazeBallLayer({ anim, cell, startAngle, onPaint, onDone }: {
       setXy(pointAt(travelled));
       const ang = startAngle + spinSign * travelled * 150;
       setAngle(ang);
-      if (anim.kind === 'roll') {
+      if (anim.kind === 'roll' || anim.kind === 'home') {
+        // Home paints the cells it crosses too — no rule break.
         const crossed = Math.min(dist, Math.floor(travelled + 0.5));
         if (crossed > paintedCount) {
           paintedCount = crossed;
@@ -1600,7 +1816,7 @@ function MazeBallLayer({ anim, cell, startAngle, onPaint, onDone }: {
       }
       if (raw < 1) { raf = requestAnimationFrame(step); return; }
       setXy(end);
-      if (anim.kind === 'roll' && paintedCount < dist) cbRef.current.onPaint(dist);
+      if (paintedCount < dist) cbRef.current.onPaint(dist); // roll or home (bump returned above)
       if (!finished) { finished = true; cbRef.current.onDone(end, ang); }
       settle(now);
     };
@@ -1634,7 +1850,8 @@ export function MazeRollerGame() {
   const [won, setWon] = useState(false);
   const [hintDir, setHintDir] = useState<Dir | null>(null);
   const [bestMoves, setBestMoves] = useState(0);
-  const [msg, setMsg] = useState('Swipe to roll — paint every pale cell!');
+  const [histLen, setHistLen] = useState(0);
+  const [msg, setMsg] = useState('Swipe: the ball rolls until a wall, painting its path. Paint it all!');
   const rollingRef = useRef(false);
   const advancingRef = useRef(false);
   const animSeqRef = useRef(0);
@@ -1646,11 +1863,16 @@ export function MazeRollerGame() {
   } | null>(null);
   const milestonesRef = useRef<Set<number>>(new Set());
   const winAwardedRef = useRef(false);
+  const guardLevelRef = useRef(1);
+  // Undo snapshots (pos + paint + rolls) and one buffered swipe
+  // taken during a roll, run on arrival — input is never eaten.
+  const historyRef = useRef<{ pos: { x: number; y: number }; painted: Set<number>; moves: number }[]>([]);
+  const bufferedDirRef = useRef<Dir | null>(null);
   const mazeGenRef = useRef(0);
   const stateRef = useRef({ maze, pos, painted, won, moves });
   stateRef.current = { maze, pos, painted, won, moves };
 
-  // Best rolls are kept per maze size: a 9x11 best means nothing on 15x19.
+  // Best rolls are kept per maze size: a 9x13 best means nothing on 15x25.
   useEffect(() => {
     let live = true;
     setBestMoves(0);
@@ -1662,19 +1884,27 @@ export function MazeRollerGame() {
     mazeGenRef.current++;
     rollingRef.current = false;
     pendingRef.current = null;
+    bufferedDirRef.current = null;
+    historyRef.current = [];
+    setHistLen(0);
     angleRef.current = 0;
     setAnim(null);
     const mz = fresh ? genMaze(level) : stateRef.current.maze;
     if (fresh) {
       setMaze(mz);
       setLevelSnap(mz.level);
-      milestonesRef.current = new Set();
-      winAwardedRef.current = false;
+      // XP guards reset only when the level changes: New at the same
+      // level (or Restart) cannot farm milestone/win XP again.
+      if (mz.level !== guardLevelRef.current) {
+        guardLevelRef.current = mz.level;
+        milestonesRef.current = new Set();
+        winAwardedRef.current = false;
+      }
     }
     setPos({ x: 1, y: 1 });
     setPainted(new Set([mz.cols + 1]));
     setMoves(0); setWon(false); setHintDir(null);
-    setMsg('Swipe to roll — paint every pale cell!');
+    setMsg('Swipe: the ball rolls until a wall, painting its path. Paint it all!');
     advancingRef.current = false;
     // Restarting the same maze keeps milestone/win guards, so XP cannot be
     // farmed by repainting the same corridors.
@@ -1719,7 +1949,7 @@ export function MazeRollerGame() {
       // roll's central 'success' sparkle fired in this same tick and
       // would otherwise swallow it. Skipped on the winning roll —
       // the win confetti already covers that moment.
-      const cellPx = Math.min(bw / mz.cols, Math.max(280, height - 372) / mz.rows);
+      const cellPx = Math.min(bw / mz.cols, Math.max(248, height - (width < 380 ? (height < 700 ? 384 : 416) : 372)) / mz.rows);
       const fx = end ? (end.x + 0.5) / mz.cols : 0.5;
       const fy = end ? (end.y + 0.5) / mz.rows : 0.5;
       const bx = 0.5 + (fx - 0.5) * ((cellPx * mz.cols) / width);
@@ -1753,7 +1983,8 @@ export function MazeRollerGame() {
 
   const roll = useCallback((dir: Dir) => {
     const st = stateRef.current;
-    if (rollingRef.current || st.won) return;
+    if (st.won) return;
+    if (rollingRef.current) { bufferedDirRef.current = dir; return; }
     const path = slidePath(st.maze.walls, st.maze.cols, st.maze.rows, st.pos.x, st.pos.y, dir);
     rollingRef.current = true;
     if (!path.length) {
@@ -1768,6 +1999,9 @@ export function MazeRollerGame() {
       return;
     }
     setHintDir(null);
+    historyRef.current.push({ pos: { ...st.pos }, painted: new Set(st.painted), moves: st.moves });
+    if (historyRef.current.length > 100) historyRef.current.shift();
+    setHistLen(historyRef.current.length);
     const nextMoves = st.moves + 1;
     setMoves(nextMoves);
     playGameSound('mazeroller', 'move');
@@ -1804,22 +2038,49 @@ export function MazeRollerGame() {
     rollingRef.current = false;
     const pending = pendingRef.current;
     pendingRef.current = null;
-    if (!pending) return;
-    setPainted(new Set(pending.nextPainted));
-    if (pending.fresh) playGameSound('mazeroller', 'success');
-    finishRoll(pending.nextPainted, pending.nextMoves, end);
+    const buffered = bufferedDirRef.current;
+    bufferedDirRef.current = null;
+    if (pending) {
+      setPainted(new Set(pending.nextPainted));
+      if (pending.fresh) playGameSound('mazeroller', 'success');
+      // Commit synchronously so a buffered swipe rolls from the real
+      // arrival state, not the pre-roll render.
+      stateRef.current = {
+        ...stateRef.current, pos: end, painted: pending.nextPainted,
+        moves: pending.nextMoves,
+        won: pending.nextPainted.size >= stateRef.current.maze.target.size,
+      };
+      finishRoll(pending.nextPainted, pending.nextMoves, end);
+    } else {
+      stateRef.current = { ...stateRef.current, pos: end };
+    }
+    if (buffered !== null && !stateRef.current.won) rollRef.current(buffered);
   }, [finishRoll]);
 
   const rollRef = useRef(roll);
   rollRef.current = roll;
+  const swipeFiredRef = useRef(false);
   const pan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 8 || Math.abs(g.dy) > 8,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderRelease: (_e, g) => {
+      onPanResponderGrant: () => { swipeFiredRef.current = false; },
+      // Fire as soon as the swipe is clear (not only on release), once
+      // per gesture; a fast flick that skips move events still fires
+      // on release. Swipes during a roll are buffered by roll().
+      onPanResponderMove: (_e, g) => {
+        if (swipeFiredRef.current) return;
         const ax = Math.abs(g.dx), ay = Math.abs(g.dy);
-        if (Math.max(ax, ay) < 24) return;
+        if (Math.max(ax, ay) < 20) return;
+        swipeFiredRef.current = true;
+        rollRef.current(ax > ay ? (g.dx > 0 ? 3 : 2) : g.dy > 0 ? 1 : 0);
+      },
+      onPanResponderRelease: (_e, g) => {
+        if (swipeFiredRef.current) return;
+        const ax = Math.abs(g.dx), ay = Math.abs(g.dy);
+        if (Math.max(ax, ay) < 20) return;
+        swipeFiredRef.current = true;
         rollRef.current(ax > ay ? (g.dx > 0 ? 3 : 2) : g.dy > 0 ? 1 : 0);
       },
     }),
@@ -1830,8 +2091,8 @@ export function MazeRollerGame() {
     if (rollingRef.current || st.won) return;
     if (st.pos.x === 1 && st.pos.y === 1) { setMsg('Already at the dock!'); return; }
     // Glide back along a real floor route (BFS) instead of
-    // teleporting. Paint is untouched, exactly as before: the trip
-    // home paints nothing.
+    // teleporting, painting every cell crossed. Home is free: it
+    // does not count as a roll, so it is always a safe escape.
     const { cols, rows, walls } = st.maze;
     const prev = new Map<number, number>();
     const seen = new Set<number>([st.pos.y * cols + st.pos.x]);
@@ -1858,18 +2119,41 @@ export function MazeRollerGame() {
         curIdx = prev.get(curIdx) as number;
       }
     }
-    setMoves((mv) => mv + 1);
+    historyRef.current.push({ pos: { ...st.pos }, painted: new Set(st.painted), moves: st.moves });
+    if (historyRef.current.length > 100) historyRef.current.shift();
+    setHistLen(historyRef.current.length);
     setHintDir(null);
-    setMsg('Back at the dock — paint kept. Roll on!');
+    setMsg('Home to the dock — free, and painting as you go!');
     playGameSound('mazeroller', 'flip');
     if (!route.length) { setPos({ x: 1, y: 1 }); setAnim(null); return; }
     rollingRef.current = true;
-    pendingRef.current = null;
+    pendingRef.current = {
+      path: route,
+      nextPainted: new Set(st.painted),
+      nextMoves: st.moves, // Home is not a roll
+      fresh: route.some((pt) => !st.painted.has(pt.y * cols + pt.x)),
+    };
     setAnim({
       seq: ++animSeqRef.current, kind: 'home',
       from: { ...st.pos }, path: route, dir: 3,
       duration: Math.max(320, Math.min(950, route.length * 55)),
     });
+  };
+
+  /** Undo really undoes: ball, paint and roll count all return to
+   *  exactly what they were before the last roll (or Home trip). */
+  const undo = () => {
+    if (rollingRef.current || stateRef.current.won) return;
+    const prev = historyRef.current.pop();
+    if (!prev) { setMsg('Nothing to undo yet.'); return; }
+    setHistLen(historyRef.current.length);
+    setPos(prev.pos);
+    setPainted(new Set(prev.painted));
+    setMoves(prev.moves);
+    stateRef.current = { ...stateRef.current, pos: prev.pos, painted: new Set(prev.painted), moves: prev.moves };
+    setHintDir(null);
+    setMsg('Undone — roll again!');
+    playGameSound('mazeroller', 'flip');
   };
 
   const hint = () => {
@@ -1909,11 +2193,15 @@ export function MazeRollerGame() {
         }
       }
     }
-    setMsg('No route from here — tap Home, paint stays!');
+    setMsg('No route from here — tap Home, it paints the way back!');
     playGameSound('mazeroller', 'error');
   };
 
-  const cell = Math.min(bw / maze.cols, Math.max(280, height - 372) / maze.rows);
+  // Reserve covers level bar, pills, message, direction pad and the
+  // button row (which wraps on narrow phones) — controls in flow
+  // below the board, never over it; Next shows only on a win.
+  const reserve = width < 380 ? (compact ? 384 : 416) : 372;
+  const cell = Math.min(bw / maze.cols, Math.max(248, height - reserve) / maze.rows);
   const boardW = cell * maze.cols;
   const boardH = cell * maze.rows;
   const padSize = compact ? 46 : 52;
@@ -1926,13 +2214,8 @@ export function MazeRollerGame() {
         <Pill label="BEST" value={bestMoves ? `${bestMoves} rolls` : '—'} />
       </Row>
       <View style={[styles.board, { width: boardW, height: boardH }]} {...pan.panHandlers}>
-        <Backdrop colors={['#1B1140', '#0D2748', '#051A30']} w={boardW} h={boardH} />
-        {/* Textured surface + glass sheen over the backdrop (visible in
-            the gaps between wall blocks), under the cells and ball.
-            Board clips (overflow hidden, radius 27); pointerEvents none
-            inside both, so the pan handler is untouched. */}
-        <BoardTexture tint="rgba(180,160,255,0.07)" radius={27} />
-        <GlassShine radius={27} />
+        {/* Blank one-colour background (styles.board V.board) — Jad:
+            no tiles, no texture; walls/ball/painted trail only. */}
         {maze.walls.map((isWall, i) => {
           const x = i % maze.cols, y = Math.floor(i / maze.cols);
           return (
@@ -1969,6 +2252,7 @@ export function MazeRollerGame() {
       <Row>
         <Btn label="Hint" small disabled={won} onPress={hint} />
         <Btn label="Home" small disabled={won} onPress={goHome} />
+        <Btn label="Undo" small disabled={won || histLen === 0} onPress={undo} />
         {won ? (
           <>
             <Btn label="New" small
@@ -2020,7 +2304,7 @@ function helixConfig(level: number) {
   };
 }
 
-function genHelixFloor(index: number, level: number): HelixFloor {
+function genHelixFloor(index: number, level: number, prevGap?: number[]): HelixFloor {
   const cfg = helixConfig(level);
   const gapStart = rnd(SEG);
   // Gap is 2 segments; from L34 some rings narrow to a single segment,
@@ -2029,7 +2313,13 @@ function genHelixFloor(index: number, level: number): HelixFloor {
     || (cfg.level >= 34 && index % 3 === 2);
   const gap = narrow ? [gapStart] : [gapStart, (gapStart + 1) % SEG];
   const redCount = Math.min(6, cfg.redBase + Math.floor(index / 18));
-  const free = shuffle(Array.from({ length: SEG }, (_, i) => i).filter((i) => !gap.includes(i)));
+  // Fair continuation: one segment of the previous floor's gap is
+  // never red here, so a straight drop through that gap can always
+  // land safely — the player is never forced onto red by the deal
+  // (before, ~28% of floor pairs forced exactly that).
+  const safeSeg = prevGap && prevGap.length ? prevGap[0] : -1;
+  const free = shuffle(Array.from({ length: SEG }, (_, i) => i)
+    .filter((i) => !gap.includes(i) && i !== safeSeg));
   // Keep the segments beside the gap safe at low levels, so a drop
   // never forces an instant red landing; higher levels remove that mercy.
   const besideGap = [(gapStart + SEG - 1) % SEG, (gapStart + gap.length) % SEG];
@@ -2068,12 +2358,61 @@ const HelixBackdrop = React.memo(function HelixBackdrop({ stageW, stageH }: {
   );
 });
 
+/**
+ * One Helix platform as ONE round disc (Jad 2026-12-31): a fan of 24
+ * triangles (2 per logic segment, so gap/red boundaries stay exact)
+ * tiling a circle seamlessly — no segment pieces, no borders. Gap
+ * triangles are omitted, so the hole is a real hole. Red segments are
+ * red sectors of the same disc with a white hazard stripe. The fan is
+ * static per floor (memoised); spin/squash happen on the wrapper.
+ */
+const HelixDiscFan = React.memo(function HelixDiscFan({ floor, RX, under }: {
+  floor: HelixFloor; RX: number; under?: boolean;
+}) {
+  const step = SEG_DEG / 2; // 15 degrees, 2 slices per segment
+  const L = RX * Math.cos((step / 2) * Math.PI / 180);
+  const chord = 2 * RX * Math.sin((step / 2) * Math.PI / 180) + 4;
+  const slices: React.ReactNode[] = [];
+  for (let k = 0; k < SEG * 2; k++) {
+    const segIdx = Math.floor(k / 2);
+    if (floor.gap.includes(segIdx)) continue; // the hole
+    const isRed = floor.red.includes(segIdx);
+    const base = isRed ? '#FF3B30' : floor.color;
+    const col = under ? shade(base, -0.58) : shade(base, 0.06);
+    const ang = k * step + step / 2;
+    slices.push(
+      <View key={k} pointerEvents="none" style={{
+        position: 'absolute', left: RX, top: RX - chord / 2,
+        width: 0, height: 0, borderStyle: 'solid',
+        borderTopWidth: chord / 2, borderBottomWidth: chord / 2,
+        borderLeftWidth: 0, borderRightWidth: L,
+        borderTopColor: 'transparent', borderBottomColor: 'transparent',
+        borderLeftColor: 'transparent', borderRightColor: col,
+        transformOrigin: 'left center',
+        transform: [{ rotate: `${ang}deg` }],
+      }} />,
+    );
+    if (!under && isRed && k % 2 === 0) {
+      slices.push(
+        <View key={'s' + k} pointerEvents="none" style={{
+          position: 'absolute', left: RX + RX * 0.55, top: RX - 3,
+          width: RX * 0.34, height: 6, borderRadius: 3,
+          backgroundColor: 'rgba(255,255,255,0.65)',
+          transformOrigin: 'left center',
+          transform: [{ rotate: `${ang + step / 2}deg` }],
+        }} />,
+      );
+    }
+  }
+  return <>{slices}</>;
+});
+
 export function HelixBounceGame() {
   const prog = useLevel('helixbounce');
   const { celebrate, splash } = useMotivation();
   const { bw, height, compact } = useBoard(300);
   const stageW = bw;
-  const stageH = Math.max(300, Math.min(452, height - (compact ? 306 : 322)));
+  const stageH = Math.max(288, Math.min(452, height - (compact ? 340 : 322)));
   const [levelSnap, setLevelSnap] = useState(1);
   const [status, setStatus] = useState<'ready' | 'playing' | 'over'>('ready');
   const [cleared, setCleared] = useState(false); // target tower reached: Next Level unlocks
@@ -2106,9 +2445,11 @@ export function HelixBounceGame() {
     const floors: HelixFloor[] = [];
     // Pre-build the whole target tower (plus headroom); the run then
     // continues endless past it, generating rings on demand.
-    for (let i = 0; i < cfg.targetFloors + 12; i++) floors.push(genHelixFloor(i, cfg.level));
     // Floor 0 must be safe under the ball at rot 0 (front segment = 3).
-    floors[0] = { gap: [7, 8], red: cfg.level >= 16 ? [10] : [], color: FLOOR_COLORS[0] };
+    floors.push({ gap: [7, 8], red: cfg.level >= 16 ? [10] : [], color: FLOOR_COLORS[0] });
+    for (let i = 1; i < cfg.targetFloors + 12; i++) {
+      floors.push(genHelixFloor(i, cfg.level, floors[i - 1].gap));
+    }
     sim.current = {
       rot: 0, rotTarget: 0, dragging: false,
       ballY: 0, vy: -420, floorIdx: 0, score: 0, combo: 0,
@@ -2197,12 +2538,18 @@ export function HelixBounceGame() {
         if (s.vy > 0 && s.ballY >= surfaceY) {
           const seg = Math.floor(norm360(90 - s.rot) / SEG_DEG) % SEG;
           const floor = s.floors[s.floorIdx];
-          if (s.status === 'playing' && floor && floor.gap.includes(seg)) {
+          // Combo smash: after 3+ floors in one fall the ball is
+          // moving too fast to dodge, so it smashes through a red
+          // segment instead of dying to a landing it could not avoid.
+          const smashed = !!(floor && !floor.gap.includes(seg)
+            && floor.red.includes(seg) && s.combo >= 3);
+          if (s.status === 'playing' && floor && (floor.gap.includes(seg) || smashed)) {
             s.score += 1;
             s.combo += 1;
             s.floorIdx += 1;
             while (s.floors.length < s.floorIdx + 10) {
-              s.floors.push(genHelixFloor(s.floors.length, s.level));
+              s.floors.push(genHelixFloor(
+                s.floors.length, s.level, s.floors[s.floors.length - 1].gap));
             }
             setScoreUi(s.score);
             // Perfect drop: 3+ floors in one fall. Gold splash in the
@@ -2217,7 +2564,9 @@ export function HelixBounceGame() {
               });
             }
             playGameSound('helixbounce', 'success');
-            if (s.combo >= 3) {
+            if (smashed) {
+              setMsg(`Smashed through red! Combo x${s.combo}!`);
+            } else if (s.combo >= 3) {
               setMsg(`Combo x${s.combo}! Keep dropping!`);
               // Confetti once per combo milestone, not every floor of
               // a long fall (64 particles per floor flooded the loop).
@@ -2323,7 +2672,7 @@ export function HelixBounceGame() {
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_e, g) => Math.abs(g.dx) > 4,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => { sim.current.dragging = true; dragLastDxRef.current = 0; },
+      onPanResponderGrant: () => { sim.current.dragging = true; dragLastDxRef.current = 0; startPlayingRef.current(); },
       onPanResponderMove: (_e, g) => {
         const s = sim.current;
         const dx = g.dx - dragLastDxRef.current;
@@ -2424,82 +2773,48 @@ export function HelixBounceGame() {
             {visibleFloors.map((fi) => {
               const floor = s.floors[fi];
               const cy = fi * s.spacing - s.rCamY + topPad;
-              return Array.from({ length: SEG }, (_, segIdx) => {
-                const ang = ((s.rRot + segIdx * SEG_DEG + SEG_DEG / 2) * Math.PI) / 180;
-                const sin = Math.sin(ang), cos = Math.cos(ang);
-                if ((sin >= 0) !== frontPass) return null;
-                const x = cx + RX * cos;
-                const y = cy + RY * sin;
-                const isGap = floor.gap.includes(segIdx);
-                const isRed = floor.red.includes(segIdx);
-                const w = RX * 0.54;
-                const h = 11 + 6 * ((sin + 1) / 2);
-                const tangent = (Math.atan2(RY * cos, -RX * sin) * 180) / Math.PI;
-                const base = isRed ? '#FF3B30' : floor.color;
-                if (isGap) {
-                  return (
-                    <View key={fi + '-' + segIdx} pointerEvents="none" style={{
-                      position: 'absolute',
-                      left: x - w / 2, top: y - h / 2, width: w, height: h,
-                      borderRadius: h / 2,
-                      backgroundColor: 'rgba(255,255,255,0.05)',
-                      borderWidth: 1.5, borderStyle: 'dashed',
-                      borderColor: 'rgba(255,255,255,0.32)',
-                      opacity: sin < -0.35 ? 0.5 : 0.9,
-                      zIndex: frontPass ? 20 : 5,
-                      transform: [{ rotate: `${tangent}deg` }],
-                    }} />
-                  );
-                }
-                if (!frontPass) {
-                  // Back arc: deep-shaded so the tower reads round.
-                  return (
-                    <View key={fi + '-' + segIdx} pointerEvents="none" style={{
-                      position: 'absolute',
-                      left: x - w / 2, top: y - h / 2, width: w, height: h,
-                      borderRadius: h / 2,
-                      backgroundColor: shade(base, -0.42 + ((sin + 1) / 2) * 0.18),
-                      borderWidth: 1, borderColor: 'rgba(255,255,255,0.22)',
-                      opacity: sin < -0.35 ? 0.72 : 1,
-                      zIndex: 5,
-                      transform: [{ rotate: `${tangent}deg` }],
-                    }} />
-                  );
-                }
-                // Front arc: glossy gradient top over a dark underside wall,
-                // so each segment has real thickness.
-                const depth = h * 0.62;
-                return (
-                  <View key={fi + '-' + segIdx} pointerEvents="none" style={{
-                    position: 'absolute',
-                    left: x - w / 2, top: y - h / 2, width: w, height: h + depth,
-                    zIndex: 20,
-                    transform: [{ rotate: `${tangent}deg` }],
+              // One round disc per platform, split into back/front
+              // halves by clipping so the pole passes behind the front
+              // half and in front of the back half. Disc wrapper:
+              // rotate by the tower spin, then squash to an ellipse.
+              const disc = (dy: number, under?: boolean) => (
+                <View key={under ? 'u' : 't'} pointerEvents="none" style={{
+                  position: 'absolute', left: 0, top: (frontPass ? -RX : RY - RX) + dy,
+                  width: RX * 2, height: RX * 2,
+                  transform: [{ scaleY: RY / RX }, { rotate: `${s.rRot}deg` }],
+                }}>
+                  <HelixDiscFan floor={floor} RX={RX} under={under} />
+                </View>
+              );
+              const parts: React.ReactNode[] = [
+                <View key={fi + '-clip'} pointerEvents="none" style={{
+                  position: 'absolute', left: cx - RX,
+                  top: frontPass ? cy : cy - RY,
+                  width: RX * 2, height: frontPass ? RY + 12 : RY,
+                  overflow: 'hidden', zIndex: frontPass ? 20 : 5,
+                }}>
+                  {disc(9, true)}
+                  {disc(0)}
+                </View>,
+              ];
+              if (frontPass) {
+                // Hub collar: the disc visibly connects to the pole.
+                parts.push(
+                  <View key={fi + '-hub'} pointerEvents="none" style={{
+                    position: 'absolute', left: cx - 24, top: cy - 10,
+                    width: 48, height: 20, borderRadius: 24, zIndex: 22,
+                    backgroundColor: shade(floor.color, -0.18),
+                    borderWidth: 2, borderColor: 'rgba(255,255,255,0.55)',
+                    borderBottomWidth: 4, borderBottomColor: 'rgba(2,26,38,0.6)',
+                    overflow: 'hidden',
                   }}>
-                    <View style={{
-                      position: 'absolute', left: 0, right: 0, top: depth, height: h,
-                      borderRadius: h / 2, backgroundColor: shade(base, -0.52),
-                    }} />
-                    <View
-                      style={{
-                        position: 'absolute', left: 0, right: 0, top: 0, height: h,
-                        borderRadius: h / 2, overflow: 'hidden',
-                        backgroundColor: shade(base, 0.12),
-                        borderWidth: 1.5,
-                        borderColor: isRed ? '#FFE0D8' : 'rgba(255,255,255,0.6)',
-                      }}>
-                      {isRed ? [0.18, 0.48, 0.78].map((fx, k) => (
-                        <View key={k} pointerEvents="none" style={{
-                          position: 'absolute', left: w * fx, top: -h * 0.3,
-                          width: w * 0.11, height: h * 1.7,
-                          backgroundColor: 'rgba(255,255,255,0.55)',
-                          transform: [{ rotate: '28deg' }],
-                        }} />
-                      )) : null}
-                    </View>
-                  </View>
+                    <LinearGradient pointerEvents="none"
+                      colors={['rgba(255,255,255,0.45)', 'rgba(255,255,255,0)']}
+                      style={{ position: 'absolute', left: 4, right: 4, top: 1, height: 7, borderRadius: 999 }} />
+                  </View>,
                 );
-              });
+              }
+              return parts;
             })}
           </React.Fragment>
         ))}
@@ -2572,7 +2887,7 @@ export function HelixBounceGame() {
       </View>
       <Text style={[styles.msg, { width: bw }]} numberOfLines={1}>{msg}</Text>
       <Row>
-        <PadBtn label="Rotate tower left" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(-36)}><RotateMark dir="left" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
+        <PadBtn label="Rotate tower left" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(-SEG_DEG)}><RotateMark dir="left" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
         {cleared ? (
           <>
             <Btn label={status === 'over' ? 'Play Again' : 'Restart'} small
@@ -2586,15 +2901,15 @@ export function HelixBounceGame() {
         ) : (
           <Btn label="Restart" small onPress={() => { playGameSound('helixbounce', 'flip'); reset(prog.level); }} />
         )}
-        <PadBtn label="Rotate tower right" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(36)}><RotateMark dir="right" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
+        <PadBtn label="Rotate tower right" size={cleared ? 44 : compact ? 50 : 56} onPress={() => rotateBy(SEG_DEG)}><RotateMark dir="right" size={(cleared ? 44 : compact ? 50 : 56) * 0.52} color={C.cream} /></PadBtn>
       </Row>
-      {!compact ? <Text style={styles.sub}>Line a gap up under the ball. Red segments end the run!</Text> : null}
+      {!compact ? <Text style={styles.sub}>Line a gap up under the ball. Red ends the run — a fast combo x3 fall smashes through it!</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'center', gap: 8, width: '100%' },
+  wrap: { flex: 1, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', gap: 8, width: '100%' },
   board: {
     borderRadius: 27, overflow: 'hidden', backgroundColor: V.board,
     borderWidth: 3, borderColor: 'rgba(140,225,255,0.75)', borderTopColor: 'rgba(220,250,255,0.95)',

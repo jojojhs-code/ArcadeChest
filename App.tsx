@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, Image, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Animated, BackHandler, Easing, Image, Platform, Pressable, ScrollView, StatusBar as RNStatusBar, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import AdBanner from './src/AdBanner';
 import Paywall from './src/Paywall';
@@ -37,7 +37,7 @@ const GAMES: GameDef[] = [
   { id: 'solitaire', name: 'Solitaire', tag: 'Classic Klondike cards', color: '#2FBF71', cat: 'Cards', Comp: SolitaireGame, art: require('./assets/cards/solitaire.jpg') },
   { id: 'word', name: 'Word Guess', tag: '5 letters, 6 tries', color: '#9B6BFF', cat: 'Words', Comp: WordGame, art: require('./assets/cards/word.jpg') },
   { id: 'blocks', name: 'Wood Blocks', tag: 'Fill lines, clear board', color: '#E8A33D', cat: 'Arcade', Comp: WoodBlocksGame, art: require('./assets/cards/blocks.jpg') },
-  { id: 'hangman', name: 'Hangman', tag: 'Guess before 6 misses', color: '#5B9BFF', cat: 'Words', Comp: HangmanGame, art: require('./assets/cards/hangman.jpg') },
+  { id: 'hangman', name: 'Hangman', tag: 'Guess the word, save the wooden man', color: '#5B9BFF', cat: 'Words', Comp: HangmanGame, art: require('./assets/cards/hangman.jpg') },
   { id: 'checkers', name: 'Checkers', tag: 'Jump and king your pieces', color: '#F05252', cat: '2 Player', Comp: CheckersGame, art: require('./assets/cards/checkers.jpg') },
   { id: 'boltsort', name: 'Bolt Sort', tag: 'Sort nuts by color', color: '#8E9AAF', cat: 'Brain', Comp: BoltSortGame, art: require('./assets/cards/boltsort.jpg') },
   { id: 'petqueens', name: 'Pet Queens', tag: 'A pet in every row & column', color: '#FF8FAB', cat: 'Brain', Comp: PetQueensGame, art: require('./assets/cards/petqueens.jpg') },
@@ -46,7 +46,7 @@ const GAMES: GameDef[] = [
   { id: 'mazeroller', name: 'Maze Roller', tag: 'Paint every path', color: '#26C6DA', cat: 'Brain', Comp: MazeRollerGame, art: require('./assets/cards/mazeroller.jpg') },
   { id: 'helixbounce', name: 'Helix Bounce', tag: 'Bounce down the tower', color: '#AB47BC', cat: 'Arcade', Comp: HelixBounceGame, art: require('./assets/cards/helixbounce.jpg') },
 ];
-const HOW:Record<string,string>={matching:'Tap two numbers equal or adding to 10 — across, down or diagonally, even through cleared numbers. Undo, Hint and Add have counts.',warship:'Tap a square to fire. Hit every enemy ship before your shots run out.',snake:'Swipe to steer. Eat food to grow, avoid walls and yourself.', '2048':'Swipe to slide tiles. Equal tiles merge — reach 2048!',sudoku:'Fill 1-9 in every row, column and 3×3 box.',mines:'Reveal safe squares. Numbers count touching mines — flag the mines.',memory:'Flip two cards. Match all pairs in few moves.',tictac:'Get 3 in a row before the AI.',connect4:'Drop discs, connect 4 in any direction.',solitaire:'Build foundations Ace to King by suit.',word:'Guess the 5-letter word in 6 tries. Colors show closeness.',blocks:'Place pieces to fill full lines and clear them.',hangman:'Guess letters before 6 misses.',checkers:'Move diagonally, jump to capture, king your pieces.',boltsort:'Tap a bolt, then another to move top nuts. Sort each color onto one bolt.',petqueens:'Place one pet in every row, column and color region. Pets cannot touch, even diagonally.',arenasnake:'Steer with swipe or drag. Eat orbs to grow, avoid rival snakes and walls.',arrowescape:'Tap an arrow to slide it out. Blocked arrows cannot move — clear the board.',mazeroller:'Swipe to roll. You paint every cell you cross — paint the whole maze.',helixbounce:'Drag or tap sides to rotate the tower. Fall through gaps, avoid red.'};
+const HOW:Record<string,string>={matching:'Tap two numbers equal or adding to 10 — across, down or diagonally, even through cleared numbers. Undo, Hint and Add have counts.',warship:'Tap a square in Enemy Waters to fire. Sink every enemy ship before they sink yours.',snake:'Swipe, D-pad or joystick to steer — your choice. Eat food to grow, avoid walls and yourself.', '2048':'Swipe to slide tiles. Equal tiles merge — reach 2048!',sudoku:'Fill 1-9 in every row, column and 3×3 box.',mines:'Reveal safe squares. Numbers count touching mines — flag the mines.',memory:'Flip two cards. Match all pairs in few moves.',tictac:'Get 3 in a row before the AI.',connect4:'Drop discs, connect 4 in any direction.',solitaire:'Build foundations Ace to King by suit.',word:'Guess the 5-letter word in 6 tries. Colors show closeness.',blocks:'Place pieces to fill full lines and clear them.',hangman:'Guess the word letter by letter before the wooden man is complete.',checkers:'Move diagonally, jump to capture, king your pieces.',boltsort:'Tap a bolt, then another to move top nuts. Sort each color onto one bolt.',petqueens:'Place one pet in every row, column and color region. Pets cannot touch, even diagonally.',arenasnake:'Steer with swipe or drag. Eat orbs to grow, avoid rival snakes and walls.',arrowescape:'Tap an arrow to slide it out. Blocked arrows cannot move — clear the board.',mazeroller:'Swipe to roll until you hit a wall. You paint every cell you cross — paint the whole maze.',helixbounce:'Drag or tap sides to rotate the tower. Fall through gaps, avoid red.'};
 const CATS = ['All', 'Brain', 'Numbers', '2 Player', 'Arcade', 'Words', 'Cards'];
 
 
@@ -76,7 +76,7 @@ const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g:
     anim.start();
     return () => anim.stop();
   }, []);
-  const { width } = useWindowDimensions(); const cardW = (Math.min(width,480) - 48) / 2;
+  const { width } = useWindowDimensions(); const cardW = (Math.min(width,480) - 44) / 2;
   const handlePress = () => {
     buzz();
     const el: any = cardRef.current;
@@ -94,7 +94,7 @@ const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g:
     });
   };
   return (
-    <Pressable onPress={handlePress}
+    <Pressable accessibilityRole="button" accessibilityLabel={`Play ${g.name}`} onPress={handlePress}
       onPressIn={() => Animated.spring(s, { toValue: 0.96, useNativeDriver: true, speed: 40, bounciness: 6 }).start()}
       onPressOut={() => Animated.spring(s, { toValue: 1, useNativeDriver: true, speed: 28, bounciness: 10 }).start()}>
       <View ref={cardRef} style={{ width: cardW }}>
@@ -108,8 +108,8 @@ const GameCard = React.memo(function GameCard({ g, onPress, index, level }: { g:
           <ShineSweep delay={index * 260} period={5200} />
           <View style={styles.playTag}><Text style={styles.playTagText}>PLAY</Text></View>{level&&level>1?<View style={styles.levelTag}><Text style={styles.playTagText}>LEVEL {level}</Text></View>:null}
         </LinearGradient>
-        <Text style={styles.cardName}>{g.name}</Text>
-        <Text style={styles.cardTag}>{g.tag}</Text>
+        <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82} style={styles.cardName}>{g.name}</Text>
+        <Text numberOfLines={2} style={styles.cardTag}>{g.tag}</Text>
       </Animated.View>
       </View>
     </Pressable>
@@ -129,6 +129,14 @@ export default function App() {
   useEffect(()=>{loadJSON('meta',meta).then((m:any)=>{const todayS=new Date().toDateString(); const y=new Date(Date.now()-864e5).toDateString(); let n={...m}; if(m.lastDay!==todayS){n.streak=m.lastDay===y?(m.streak||0)+1:1;n.lastDay=todayS;saveJSON('meta',n);} setMeta(n);}); loadJSON('theme','teal').then((v:any)=>setThemeId(v)); loadJSON('themes-owned',['teal']).then((v:any)=>setOwned(v)); loadJSON('hint-tokens',0).then((v:any)=>setHintTokens(v|0)); loadJSON('sound',true).then((v:any)=>{setSound(!!v);setSoundOn(!!v)});},[]);
   const { width: winW, height: winH } = useWindowDimensions();
   const compact = winH < 720;
+  // Top inset without react-native-safe-area-context (not in dependencies):
+  // Android reports its status-bar height; iOS Dynamic Island phones are the
+  // 852/874/932/956pt heights (59pt inset), other tall iPhones are notch
+  // models (47pt), short ones have a 20pt status bar, iPad 24pt. A future
+  // taller Dynamic Island model falls back to 47+8=55, still below the pill.
+  const topInset = Platform.OS === 'android' ? (RNStatusBar.currentHeight || 24)
+    : Platform.OS === 'ios' ? (winW >= 500 ? 24 : [852, 874, 932, 956].includes(Math.round(winH)) ? 59 : winH >= 800 ? 47 : 20)
+    : 12;
   useEffect(()=>{ try{ const q=new URLSearchParams((globalThis as any).location?.search||''); const g=q.get('game'); if(g&&GAMES.some(x=>x.id===g)) setOpenId(g); if(q.get('paywall')) setPaywall(true);
       const fx=q.get('fx'); if(fx){ const fire=()=>fx==='confetti'?celebrate():burst(fx as any,{count:40,power:1.15}); setTimeout(fire,700); setTimeout(fire,1900); }
       const juice=q.get('juice'); if(juice){ const fire=()=>{ if(juice==='combo'){ const {noteCombo}=require('./src/juice'); noteCombo('qc'); noteCombo('qc'); noteCombo('qc'); noteCombo('qc'); } else if(juice==='reward') rewardReveal(5); else if(juice==='mascot') mascotReact('cheer','Lets play!'); else if(juice==='tension') setTension(0.85); else if(juice==='surprise'){ rewardReveal(5); mascotReact('cheer','Daily surprise!'); } }; setTimeout(fire,800); }
@@ -160,10 +168,37 @@ export default function App() {
   // tapping another card mid-zoom, and Back during zoom-in (whose late
   // completion used to reopen the game after returning to the hub).
   const navBusy=useRef(false);
+  // Back tapped mid-transition is queued, never silently swallowed (the
+  // zoom overlay also stops blocking touches once the game is mounted, so
+  // that tap reaches the button and lands here). Duplicate Back while
+  // already heading to the hub is dropped, not queued into a hub re-fade.
+  // The watchdog force-clears the lock if an animation/rAF callback is lost
+  // (backgrounding mid-zoom could otherwise kill navigation for good), and
+  // the generation token stops a late animation callback from reopening a
+  // game after the watchdog/queued Back already returned to the hub.
+  const pendingBack=useRef(false);
+  const navTarget=useRef<string|null|undefined>(undefined); // undefined idle, null -> hub, id -> game
+  const navGen=useRef(0);
+  const navWatchdog=useRef<ReturnType<typeof setTimeout>|null>(null);
+  const goRef=useRef<(id: string | null, rect?: CardRect) => void>(()=>{});
+  const openIdRef=useRef<string|null>(null); openIdRef.current=openId;
+  const modalRef=useRef(false); modalRef.current=!!modal||paywall;
+  const clearNav=(gen?:number)=>{ if(gen!==undefined&&gen!==navGen.current) return;
+    navBusy.current=false; navTarget.current=undefined;
+    if(navWatchdog.current){ clearTimeout(navWatchdog.current); navWatchdog.current=null; }
+    if(pendingBack.current){ pendingBack.current=false;
+      // Only honour it if a game actually opened; if entry was aborted we
+      // are already on the hub and Back's intent is satisfied.
+      if(openIdRef.current) setTimeout(()=>goRef.current(null),0); } };
   // Hub scroll position survives opening a game (hub unmounts while playing).
   const hubScrollRef=useRef<ScrollView>(null); const hubScrollY=useRef(0); const hubRestore=useRef(false);
-  useEffect(()=>()=>{ zoomA.stopAnimation(); zoomO.stopAnimation(); fade.stopAnimation(); },[]);
-  const go = (id: string | null, rect?: CardRect) => { if(navBusy.current) return; navBusy.current=true; setShowHow(false);
+  useEffect(()=>()=>{ zoomA.stopAnimation(); zoomO.stopAnimation(); fade.stopAnimation(); if(navWatchdog.current) clearTimeout(navWatchdog.current); },[]);
+  const go = (id: string | null, rect?: CardRect) => {
+    if(navBusy.current){ if(!id&&navTarget.current) pendingBack.current=true; return; }
+    navBusy.current=true; navTarget.current=id; const gen=++navGen.current; setShowHow(false);
+    if(navWatchdog.current) clearTimeout(navWatchdog.current);
+    navWatchdog.current=setTimeout(()=>{ navWatchdog.current=null;
+      if(navBusy.current&&gen===navGen.current){ navGen.current++; setZoom(null); fade.setValue(1); clearNav(); } },1600);
     // Exactly one interstitial placement per transition, never both:
     // leaving to hub = betweenGames; entering a different game than the
     // last one played = swapGame; first entry / re-entering same = enterGame.
@@ -187,7 +222,8 @@ export default function App() {
       fade.stopAnimation(); fade.setValue(1);
       setZoom({g:target,rect,level:levels[target.id]}); zoomA.setValue(0); zoomO.setValue(1);
       Animated.timing(zoomA,{toValue:1,duration:330,easing:Easing.bezier(0.22,1,0.36,1),useNativeDriver:true}).start(({finished})=>{
-        if(!finished){ setZoom(null); navBusy.current=false; return; }
+        if(gen!==navGen.current) return;
+        if(!finished){ setZoom(null); clearNav(gen); return; }
         // Swap hub -> game underneath the now screen-covering opaque clone.
         // fade stays 1: the clone fade below is the reveal, so there is no
         // fade-from-transparent flash of backdrop between hub and game.
@@ -195,8 +231,10 @@ export default function App() {
         // Wait two frames so the game has mounted/laid out under the clone
         // before revealing it; mount cost is hidden, not shown as a flash.
         requestAnimationFrame(()=>requestAnimationFrame(()=>{
+          if(gen!==navGen.current) return;
           Animated.timing(zoomO,{toValue:0,duration:240,easing:Easing.out(Easing.quad),useNativeDriver:true}).start(()=>{
-            setZoom(null); navBusy.current=false;
+            if(gen!==navGen.current) return;
+            setZoom(null); clearNav(gen);
           });
         }));
       });
@@ -204,15 +242,23 @@ export default function App() {
     }
     if(id) hubRestore.current=true;
     Animated.timing(fade, { toValue: 0, duration: 110, easing:Easing.out(Easing.quad), useNativeDriver: true }).start(({finished}) => {
-      if(!finished){ fade.setValue(1); navBusy.current=false; return; }
+      if(gen!==navGen.current) return;
+      if(!finished){ fade.setValue(1); clearNav(gen); return; }
       setOpenId(id);
-      Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 6 }).start(()=>{ navBusy.current=false; });
+      Animated.spring(fade, { toValue: 1, useNativeDriver: true, speed: 22, bounciness: 6 }).start(()=>{ clearNav(gen); });
     });
   };
   // Stable card press handler so memoized GameCards don't re-render on
   // every App render (juice progress, meta, levels…).
-  const goRef=useRef(go); goRef.current=go;
+  goRef.current=go;
   const openFromCard=useCallback((g:GameDef,rect?:CardRect)=>goRef.current(g.id,rect),[]);
+  useEffect(()=>{ if(Platform.OS!=='android') return;
+    const sub=BackHandler.addEventListener('hardwareBackPress',()=>{
+      if(modalRef.current) return false; // paywall/modal closes itself
+      if(openIdRef.current||navTarget.current){ goRef.current(null); return true; }
+      return false; // hub: default behaviour (exit)
+    });
+    return ()=>sub.remove(); },[]);
   // Memoized so juice/meta re-renders of App don't re-render the open game.
   const gameEl=useMemo(()=>open?<open.Comp />:null,[openId]); // eslint-disable-line react-hooks/exhaustive-deps
   const claimSurprise=async()=>{ if(!surprise||surprise.claimed) return; const v={day:new Date().toDateString(),claimed:true}; setSurprise(v); saveJSON('surprise',v); const hints=hintTokens+3; setHintTokens(hints); saveJSON('hint-tokens',hints); await setXpBoost(surpriseGame.id); setBoostId(surpriseGame.id); rewardReveal(5); mascotReact('cheer',`2x XP in ${surpriseGame.name} today!`); celebrate(); };
@@ -243,23 +289,31 @@ export default function App() {
           { scale: punch.interpolate({ inputRange: [0, 1], outputRange: [1, 1.025] }) },
           { translateX: punch.interpolate({ inputRange: [0, 0.35, 0.65, 1], outputRange: [0, -5, 5, 0] }) }] }}>
         {open ? (
-          <View style={[styles.screen,{paddingTop:compact?40:52}]}>
+          <View style={[styles.screen,{paddingTop:topInset+(compact?4:8)}]}>
             <View style={styles.gameHeader}>
-              <Pressable onPress={() => go(null)} style={styles.backBtn}><View style={{flexDirection:'row',alignItems:'center',gap:2}}><Icon name="back" size={15} color={C.gold2} /><Text style={styles.backText}>Games</Text></View></Pressable>
-              <View style={{ flex: 1, alignItems: 'center' }}>
-                <View style={{flexDirection:'row',alignItems:'center',gap:8}}><ChestMark size={34} /><Text style={styles.gameTitle}>{open.name}</Text></View>
-                <Text style={styles.gameTag}>{open.tag} · offline</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="Back to games" hitSlop={{top:8,bottom:8,left:8,right:4}}
+                onPress={() => { buzz(); go(null); }}
+                style={({pressed})=>[styles.backBtn,{opacity:pressed?0.75:1,transform:[{scale:pressed?0.94:1}]}]}>
+                <View style={{flexDirection:'row',alignItems:'center',gap:2}}><Icon name="back" size={15} color={C.gold2} /><Text style={styles.backText}>Games</Text></View>
+              </Pressable>
+              <View pointerEvents="none" style={{ flex: 1, alignItems: 'center', paddingHorizontal: 6 }}>
+                <View style={{flexDirection:'row',alignItems:'center',gap:8,maxWidth:'100%'}}><ChestMark size={34} /><Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75} style={styles.gameTitle}>{open.name}</Text></View>
+                <Text numberOfLines={1} style={styles.gameTag}>{open.tag} · offline</Text>
               </View>
-              <Pressable onPress={()=>setShowHow(!showHow)} style={styles.backBtn}><Text style={styles.backText}>? How</Text></Pressable>
+              <Pressable accessibilityRole="button" accessibilityLabel="How to play" hitSlop={{top:8,bottom:8,left:4,right:8}}
+                onPress={()=>{ buzz(); setShowHow(!showHow); }}
+                style={({pressed})=>[styles.backBtn,{opacity:pressed?0.75:1,transform:[{scale:pressed?0.94:1}]}]}>
+                <Text style={styles.backText}>? How</Text>
+              </Pressable>
             </View>
             <View style={styles.gameBody}>
               <BoardTexture radius={28} />
               {showHow&&<View style={styles.how}><Text style={styles.howText}>{HOW[open.id]}</Text></View>}
-              {gameEl}
+              <View style={styles.gameSlot}>{gameEl}</View>
             </View>
           </View>
         ) : (
-          <ScrollView ref={hubScrollRef} contentContainerStyle={styles.hub} showsVerticalScrollIndicator={false}
+          <ScrollView ref={hubScrollRef} contentContainerStyle={[styles.hub,{paddingTop:topInset+10}]} showsVerticalScrollIndicator={false}
             scrollEventThrottle={64}
             onScroll={(e)=>{ hubScrollY.current=e.nativeEvent.contentOffset.y; }}
             onContentSizeChange={()=>{ if(hubRestore.current){ hubRestore.current=false; if(hubScrollY.current>0) hubScrollRef.current?.scrollTo({y:hubScrollY.current,animated:false}); } }}>
@@ -269,7 +323,7 @@ export default function App() {
                 <Text style={styles.logo}>{'Arcade '}<Text style={{ color: C.gold }}>Chest</Text></Text>
                 <Text style={styles.subtitle}>Offline Games · No WiFi Mini Games</Text>
               </View>
-              <View style={styles.countBadge}><Text style={styles.countText}>20{'\n'}games</Text></View>
+              <View style={styles.countBadge}><Text style={styles.countText}>{GAMES.length}{'\n'}games</Text></View>
             </View>
 
             <Pressable onPress={() => go(today.id)}>
@@ -289,14 +343,14 @@ export default function App() {
                 state arriving doesn't shove the whole grid down. */}
             <Pressable onPress={()=>{ if(daily) go(daily.gameId); }} style={[styles.daily,{opacity:daily?1:0}]} pointerEvents={daily?'auto':'none'}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name="calendar" size={20} /><Text numberOfLines={1} style={styles.dailyTitle}>Daily Challenge{daily?(daily.done?' · Done':` · ${Math.min(daily.xp,DAILY_GOAL_XP)}/${DAILY_GOAL_XP} XP`):''}</Text>{daily?.done&&<Icon name="check" size={17} color="#2FE6A8" />}</View><Text numberOfLines={2} style={styles.dailySub}>Earn {DAILY_GOAL_XP} XP in {daily?GAMES.find(g=>g.id===daily.gameId)?.name:'…'} today · {daily?.streak??0} day streak</Text></Pressable>
             <View style={styles.hubBtns}><Pressable onPress={async()=>{setStats(await computeStats(GAMES.map(g=>g.id),meta.plays||0,meta.streak||0,noAds));setModal('badges');}} style={styles.hubBtn}><View style={{flexDirection:'row',alignItems:'center',gap:7}}><Icon name="trophy" size={19} /><Text style={styles.hubBtnText}>Badges</Text></View></Pressable><Pressable onPress={()=>setModal('shop')} style={styles.hubBtn}><View style={{flexDirection:'row',alignItems:'center',gap:7}}><Icon name="palette" size={19} /><Text style={styles.hubBtnText}>Themes</Text><Icon name="hint" size={17} /><Text style={styles.hubBtnText}>{hintTokens}</Text></View></Pressable></View>
-            <View style={styles.stats}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="star" size={17} /><Text style={styles.stat}>{totalLevels} levels</Text></View><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="flame" size={17} /><Text style={styles.stat}>{meta.streak} day streak</Text></View><Pressable onPress={()=>{const v=!sound;setSound(v);setSoundOn(v);saveJSON('sound',v);}}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name={sound?'sound':'mute'} size={17} /><Text style={styles.stat}>{sound?'Sound on':'Muted'}</Text></View></Pressable></View>
+            <View style={styles.stats}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="star" size={17} /><Text style={styles.stat}>{totalLevels} levels</Text></View><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name="flame" size={17} /><Text style={styles.stat}>{meta.streak} day streak</Text></View><Pressable accessibilityRole="button" accessibilityLabel={sound?'Mute sound':'Unmute sound'} hitSlop={10} onPress={()=>{const v=!sound;setSound(v);setSoundOn(v);saveJSON('sound',v);}}><View style={{flexDirection:'row',alignItems:'center',gap:6}}><Icon name={sound?'sound':'mute'} size={17} /><Text style={styles.stat}>{sound?'Sound on':'Muted'}</Text></View></Pressable></View>
             {/* Always rendered (invisible until known): meta loading, or the
                 first-ever play being recorded in go(), used to insert this
                 line and shift the grid — including under a zooming clone. */}
             <Text numberOfLines={1} style={[styles.last,{opacity:meta.lastPlayed?1:0}]}>Continue: {meta.lastPlayed?GAMES.find(g=>g.id===meta.lastPlayed)?.name:'—'} · {meta.plays||0} plays</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
               {CATS.map((c) => (
-                <Pressable key={c} onPress={() => { buzz(); setCat(c); }} style={[styles.chip, cat === c && styles.chipOn]}>
+                <Pressable key={c} accessibilityRole="button" accessibilityState={{selected:cat===c}} hitSlop={{top:6,bottom:6}} onPress={() => { buzz(); setCat(c); }} style={[styles.chip, cat === c && styles.chipOn]}>
                   <Text style={[styles.chipText, cat === c && { color: C.ink }]}>{c}</Text>
                 </Pressable>
               ))}
@@ -310,7 +364,7 @@ export default function App() {
             <Pressable onPress={claimHints} style={styles.rewardBtn}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name={noAds?'hint':'play'} size={18} color={C.ink} /><Text style={styles.rewardText}>{noAds?'Claim 3 free hints':'Watch ad · +3 hints / undo'}</Text></View></Pressable>
             <Pressable onPress={()=>setPaywall(true)} style={styles.noAdsBtn}><View style={{flexDirection:'row',alignItems:'center',gap:8}}><Icon name={noAds?'check':'crown'} size={19} color={noAds?'#2FE6A8':undefined} /><Text style={styles.noAdsText}>{noAds?'Ads removed':'Remove Ads'}</Text></View></Pressable>
             <AdBanner placement="bannerHub" />
-            <Text style={styles.footer}>All 20 games work fully offline · No account needed</Text>
+            <Text style={styles.footer}>All {GAMES.length} games work fully offline · No account needed</Text>
           </ScrollView>
         )}
       </Animated.View>
@@ -325,12 +379,12 @@ export default function App() {
         const dx=winW/2-(rect.x+rect.w/2), dy=winH/2-(rect.y+rect.h/2);
         const chromeO=zoomA.interpolate({inputRange:[0,0.4],outputRange:[1,0],extrapolate:'clamp'});
         return (
-        <Animated.View pointerEvents="auto" style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:zoomO}]}>
+        <Animated.View pointerEvents={openId?'none':'auto'} style={[StyleSheet.absoluteFill,{zIndex:80,overflow:'hidden',opacity:zoomO}]}>
           <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill,{backgroundColor:'#04222B',opacity:zoomA.interpolate({inputRange:[0,1],outputRange:[0,0.62]})}]} />
           <Animated.View pointerEvents="none" style={{position:'absolute',left:rect.x,top:rect.y,width:rect.w,height:rect.h,transform:[
             {translateX:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dx]})},
             {translateY:zoomA.interpolate({inputRange:[0,1],outputRange:[0,dy]})},
-            {scale:zoomA.interpolate({inputRange:[0,1],outputRange:[1,cover]})}]}}>
+            {scale:zoomA.interpolate({inputRange:[0,1],outputRange:[0.96,cover]})}]}}>
             <View style={[styles.card,{width:rect.w,height:rect.h}]}>
               <LinearGradient pointerEvents="none" colors={GRAD.panel} start={{x:0.15,y:0}} end={{x:0.85,y:1}} style={styles.fill} />
               <LinearGradient colors={[g.color,'#0E7C86']} style={[styles.cardArt,g.art&&{height:118}]}>
@@ -343,8 +397,8 @@ export default function App() {
                 </Animated.View>
               </LinearGradient>
               <Animated.View pointerEvents="none" style={{opacity:chromeO}}>
-                <Text style={styles.cardName}>{g.name}</Text>
-                <Text style={styles.cardTag}>{g.tag}</Text>
+                <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82} style={styles.cardName}>{g.name}</Text>
+                <Text numberOfLines={2} style={styles.cardTag}>{g.tag}</Text>
               </Animated.View>
             </View>
           </Animated.View>
@@ -361,6 +415,7 @@ const styles = StyleSheet.create({
   glowB: { position: 'absolute', width: 300, height: 300, borderRadius: 150, left: -140, bottom: -90, backgroundColor: 'rgba(255,201,60,0.12)' },
   glowC: { position: 'absolute', width: 190, height: 190, borderRadius: 95, right: -70, bottom: 130, backgroundColor: 'rgba(183,156,255,0.12)' },
   screen: { flex: 1, paddingTop: 52 },
+  // paddingTop overridden inline with topInset+10
   hub: { paddingTop: 56, paddingHorizontal: 16, paddingBottom: 36, alignSelf: 'center', width: '100%', maxWidth: 480 },
   hero: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 16 },
   logo: { fontFamily: FONT2, color: C.cream, fontSize: 34, lineHeight: 38, textShadowColor: 'rgba(3,38,46,0.55)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
@@ -373,7 +428,7 @@ const styles = StyleSheet.create({
   todayTag: { fontFamily: FONT, color: '#5E4305', fontSize: 14 },
   todayArt: { width: 104, height: 72, borderRadius: 19, borderWidth: 2, borderColor: 'rgba(255,243,196,0.95)', borderBottomWidth: 4, borderBottomColor: 'rgba(122,82,0,0.55)' },
   chips: { gap: 8, paddingVertical: 16, paddingRight: 8 },
-  chip: { backgroundColor: 'rgba(4,40,48,0.4)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.42)', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 16, ...shadow },
+  chip: { minHeight: 40, justifyContent: 'center', backgroundColor: 'rgba(4,40,48,0.4)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.42)', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 16, ...shadow },
   chipOn: { backgroundColor: C.gold, borderColor: '#FFF3C4', borderBottomColor: '#9A6A06' },
   chipText: { fontFamily: FONT, color: C.cream, fontSize: 14 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
@@ -383,7 +438,7 @@ const styles = StyleSheet.create({
   levelTag: { position: 'absolute', top: 9, left: 9, backgroundColor: '#2FE6A8', borderRadius: 999, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.85)', borderBottomWidth: 3, borderBottomColor: 'rgba(6,80,55,0.55)', paddingVertical: 2, paddingHorizontal: 9, ...shadow }, playTag: { position: 'absolute', top: 9, right: 9, backgroundColor: C.gold, borderRadius: 999, borderWidth: 1.5, borderColor: '#FFF3C4', borderBottomWidth: 3, borderBottomColor: '#9A6A06', paddingVertical: 2, paddingHorizontal: 9, ...shadow },
   playTagText: { fontFamily: FONT, color: C.ink, fontSize: 10, letterSpacing: 1 },
   cardName: { fontFamily: FONT, color: C.cream, fontSize: 17, paddingHorizontal: 12, paddingTop: 10 },
-  cardTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, paddingHorizontal: 12, paddingBottom: 12, paddingTop: 2 },
+  cardTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, lineHeight: 16, minHeight: 46, paddingHorizontal: 12, paddingBottom: 12, paddingTop: 2 },
   surprise:{marginTop:12,flexDirection:'row',alignItems:'center',gap:12,backgroundColor:'rgba(90,40,120,0.45)',borderWidth:2,borderColor:'#FFC93C',borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(60,30,0,0.6)',borderRadius:22,padding:14,...shadow}, boostTag:{backgroundColor:C.gold,borderRadius:999,paddingVertical:3,paddingHorizontal:9,borderWidth:1.5,borderColor:'#FFF3C4'},
   daily:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:2,borderColor:'#2FE6A8',borderTopColor:'rgba(190,255,230,0.85)',borderBottomWidth:4,borderBottomColor:'rgba(6,80,55,0.6)',borderRadius:22,padding:14,...shadow}, dailyTitle:{fontFamily:FONT,color:C.cream,fontSize:17}, dailySub:{fontFamily:FONT,color:C.muted,fontSize:13.5,lineHeight:17,minHeight:34,marginTop:2}, hubBtns:{flexDirection:'row',gap:10,marginTop:12}, hubBtn:{flex:1,backgroundColor:'rgba(4,40,48,0.42)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.5)',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',borderRadius:19,paddingVertical:12,alignItems:'center',...shadow}, hubBtnText:{fontFamily:FONT,color:C.gold2,fontSize:15}, stats:{flexDirection:'row',justifyContent:'space-between',marginTop:14,backgroundColor:'rgba(4,40,48,0.4)',borderWidth:1.5,borderColor:C.line,borderTopColor:'rgba(255,255,255,0.45)',borderBottomWidth:3,borderBottomColor:'rgba(0,0,0,0.42)',borderRadius:19,padding:12,...shadow},
   stat:{fontFamily:FONT,color:C.gold2,fontSize:14}, last:{fontFamily:FONT,color:C.muted,textAlign:'center',marginTop:8,fontSize:13},
@@ -391,11 +446,15 @@ const styles = StyleSheet.create({
   howText:{fontFamily:FONT,color:C.cream,fontSize:16,textAlign:'center',lineHeight:22},
   footer: { fontFamily: FONT, color: C.muted, textAlign: 'center', marginTop: 22, fontSize: 13 },
   gameHeader: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingBottom: 10 },
-  backBtn: { width: 76, backgroundColor: 'rgba(4,40,48,0.42)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', borderRadius: 17, paddingVertical: 9, alignItems: 'center', ...shadow },
+  backBtn: { width: 76, minHeight: 48, justifyContent: 'center', backgroundColor: 'rgba(4,40,48,0.42)', borderWidth: 1.5, borderColor: C.line, borderTopColor: 'rgba(255,255,255,0.5)', borderBottomWidth: 3, borderBottomColor: 'rgba(0,0,0,0.45)', borderRadius: 17, paddingVertical: 9, alignItems: 'center', ...shadow },
   backText: { fontFamily: FONT, color: C.gold2, fontSize: 15 },
   gameTitle: { fontFamily: FONT2, color: C.cream, fontSize: 25, lineHeight: 29, textShadowColor: 'rgba(3,38,46,0.55)', textShadowOffset: { width: 0, height: 2 }, textShadowRadius: 3 },
   gameTag: { fontFamily: FONT, color: C.muted, fontSize: 12.5, textAlign: 'center' },
   gameBody: { paddingHorizontal: 12, paddingBottom: 16, flex: 1, justifyContent: 'flex-start', alignItems: 'center', alignSelf: 'center', width: '100%', maxWidth: 520, overflow: 'hidden', gap: 10 },
+  // Full-height slot: a flex:1 game root fills it (its equal spacers then
+  // centre the board, controls/banner pinned by the game itself, in-flow);
+  // a content-height root is centred here instead of pinned to the top.
+  gameSlot: { flex: 1, alignSelf: 'stretch', width: '100%', alignItems: 'center', justifyContent: 'center' },
   rewardBtn:{marginTop:18,backgroundColor:C.gold,borderRadius:20,paddingVertical:13,alignItems:'center',borderWidth:2,borderColor:'#FFF3C4',borderBottomWidth:5,borderBottomColor:'#9A6A06',...shadow},
   rewardText:{fontFamily:FONT,color:C.ink,fontSize:16}, noAdsBtn:{marginTop:12,backgroundColor:'rgba(4,40,48,0.42)',borderRadius:20,paddingVertical:13,alignItems:'center',borderWidth:2,borderColor:C.gold,borderTopColor:'#FFF3C4',borderBottomWidth:4,borderBottomColor:'rgba(0,0,0,0.45)',...shadow}, noAdsText:{fontFamily:FONT,color:C.gold2,fontSize:16},
 });

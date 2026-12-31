@@ -40,8 +40,6 @@ function shuffled<T>(arr: T[]): T[] {
 }
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
-/** Gradient that can take Animated opacity/transform (native driver). */
-const AnimatedLinearGradient = Animated.createAnimatedComponent(LinearGradient);
 /** 0->1 with a gentle overshoot, for pop-in scaling. */
 const easeOutBack = (t: number) => { const u = clamp(t, 0, 1) - 1; return 1 + 2.2 * u * u * u + 1.2 * u * u; };
 const easeInOutCubic = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -91,6 +89,11 @@ function Screw({ size = 7, style }: { size?: number; style?: object }) {
 }
 
 const wrap = { alignItems: 'center', alignSelf: 'stretch', position: 'relative', gap: 8, paddingVertical: 4 } as const;
+/** Bolt/Pet Queens claim the full game-body height; equal spacers
+ *  centre the board between the top pills and the bottom controls
+ *  (in flow, pinned) instead of pinning it to the top. */
+const wrapCenter = { ...wrap, flex: 1 } as const;
+const flexSpacer = { flex: 1 } as const;
 const hintText = { fontFamily: FONT, color: C.muted, fontSize: 13, textAlign: 'center', paddingHorizontal: 6 } as const;
 const msgSlot = { height: 38, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' } as const;
 const msgText = { fontFamily: FONT, color: C.cream, fontSize: 15, textAlign: 'center' } as const;
@@ -117,12 +120,14 @@ const NUT_COLORS: { deep: string; dark: string; body: string; light: string; edg
 ];
 
 /**
- * Level scaling (tier 0..9, +1 tier every 3 levels): 5 colours / 7 bolts
- * at tier 0-1, then 6, 7, 8, 8, 9, 10, 11, up to 12 colours / 14 bolts
- * at tier 9. Bolts are always colours + 2 spares, laid out in two rows
- * (max 7 per row), with nut width derived from the row so 14 bolts fit.
+ * Level scaling (tier 0..9, +1 tier every 3 levels): 4 colours / 6 bolts
+ * at tier 0-1, then 5, 6, 7, 8, 9, 10, 11, up to 12 colours / 14 bolts
+ * at tier 9 — one colour slower than the old 5-colour start, so the
+ * first levels teach the move before the board gets dense. Bolts are
+ * always colours + 2 spares, laid out in two rows (max 7 per row),
+ * with nut width derived from the row so 14 bolts fit.
  */
-const boltColorsForTier = (tier: number) => Math.min(12, 5 + Math.floor((tier * 7) / 9));
+const boltColorsForTier = (tier: number) => Math.min(12, 4 + Math.floor((tier * 8) / 9));
 
 const topGroup = (peg: number[]): { color: number; count: number } => {
   if (!peg.length) return { color: -1, count: 0 };
@@ -135,12 +140,17 @@ const isCompletePeg = (peg: number[]) => peg.length === NUT_CAP && peg.every((c)
 const isSolved = (pegs: number[][]) => pegs.every((p) => p.length === 0 || isCompletePeg(p));
 
 /**
- * Generate by reverse moves from the solved state. Each scramble move
- * takes k top nuts of one colour onto a bolt whose top is a different
- * colour (or empty) — so the exact inverse is always a legal forward
- * move (see below) and the
- * puzzle is guaranteed solvable. Scramble until nearly every bolt is
- * mixed and none is already complete.
+ * Generate by reverse moves from the solved state. A scramble move is
+ * only allowed when its exact inverse is a legal forward move: k top
+ * nuts onto a bolt whose top is a different colour (or empty), AND
+ * either k is part of the top group (so the source still shows that
+ * colour on top for the return trip) or the source is a pure stack
+ * that empties completely. The old generator also moved a whole top
+ * group off a mixed bolt, leaving a different colour on the source —
+ * the inverse was then illegal and ~1-3% of 7-9 colour puzzles were
+ * provably unsolvable (BFS solver, audit 2026-12-31). With the
+ * restriction, undoing the scramble in reverse always solves it.
+ * Scramble until nearly every bolt is mixed and none is complete.
  */
 function genBoltPuzzle(colors: number): number[][] {
   let best: number[][] | null = null;
@@ -161,11 +171,12 @@ function genBoltPuzzle(colors: number): number[][] {
           const destTop = pegs[to][pegs[to].length - 1];
           if (destTop === g.color) continue; // group must stay distinct for the inverse move
           const maxK = Math.min(g.count, NUT_CAP - pegs[to].length);
-          // Any k works: the moved nuts form the destination's whole top
-          // group (colour below differs), and the source afterwards has
-          // space + k room with a same-colour or different top, so moving
-          // exactly those k nuts back is always a legal forward move.
-          for (let k = 1; k <= maxK; k++) options.push({ from, to, k });
+          // Only reversible k: part of the group (source top stays this
+          // colour) or the whole pure stack (source empties). Moving a
+          // whole group off a mixed bolt strands the inverse move.
+          for (let k = 1; k <= maxK; k++) {
+            if (k < g.count || pegs[from].length === k) options.push({ from, to, k });
+          }
         }
       }
       if (!options.length) break;
@@ -258,7 +269,7 @@ type BoltFlight = {
 export function BoltSortGame() {
   const { tier, award, advance } = useLevel('boltsort');
   const { noteSolve, celebrate, splash } = useMotivation();
-  const avail = useAvail(366);
+  const avail = useAvail(252); // shell header only; panel budget below claims the rest
 
   const [puzzleTier, setPuzzleTier] = useState(tier);
   const colors = boltColorsForTier(puzzleTier);
@@ -289,7 +300,7 @@ export function BoltSortGame() {
   const dragPos = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
   const dragTilt = useRef(new Animated.Value(0)).current;
   const dragScale = useRef(new Animated.Value(1)).current;
-  const dragSpread = useRef(new Animated.Value(0.82)).current; // stack spacing, ->1 on glide-back
+  const dragSpread = useRef(new Animated.Value(0.86)).current; // stack spacing, ->1 on glide-back
   // Smoothed drag mirror (what is on screen) + raw finger target; a rAF
   // low-pass filter eases mirror -> target, killing touch-sample jitter.
   const dragMirror = useRef({ x: 0, y: 0, tilt: 0 });
@@ -375,27 +386,60 @@ export function BoltSortGame() {
   };
 
   /* ---- geometry (shared by rendering, flight and drag) ---- */
+  // Calm plain panel (release teal/gold): one flat panel covers the
+  // play area — no board texture/glass shine/per-bolt boxes competing
+  // with the nuts. Restart + Moves/Sorted + message sit in flow at
+  // the panel top, bolts get real side padding and even spacing, and
+  // leftover height is spread into row spacing + panel padding (then
+  // equal flex spacers centre the panel) so dense boards balance
+  // top-to-bottom instead of huddling over an empty bottom half.
   const perRow = Math.ceil(pegs.length / 2);
   const rows = [pegs.slice(0, perRow), pegs.slice(perRow)];
-  const rowGap = perRow >= 6 ? 6 : 9;
-  const nutW = clamp(Math.floor((avail.w - 16 - (perRow - 1) * rowGap) / perRow) - 8, 24, perRow <= 3 ? 72 : 58);
-  const nutH = clamp(Math.min(Math.floor((avail.h - 118) / (2 * NUT_CAP)), Math.floor(nutW * 0.6)), 20, 33);
-  const bayW = nutW + 8;
-  const bayH = nutH * NUT_CAP + 30; // headroom for the lift-off
-  const rowH = bayH + 4 + 18;
+  const panelW = Math.min(avail.width - 24, 496); // shell pads 12 each side
+  const sidePad = perRow <= 4 ? 16 : perRow === 5 ? 12 : perRow === 6 ? 10 : 8;
+  const rowGap = perRow <= 4 ? 14 : perRow === 5 ? 10 : perRow === 6 ? 7 : 5;
+  const innerW = panelW - sidePad * 2;
+  const bayW = Math.floor((innerW - (perRow - 1) * rowGap) / perRow);
+  const headroom = 20; // lift-off room above a full stack
+  const baseZone = 25; // count-label pill under the stack
+  const msgH = avail.h < 430 ? 30 : 40; // short screens give the nuts the height
+  const chromeH = 10 + 42 + 4 + msgH; // panel top pad + Restart/Moves row + message slot
+  const shelfMin = 24;
+  const bottomPadMin = 14;
+  // Panel budget: screen minus shell header (avail.h) minus LevelBar,
+  // bottom controls, hint and wrap gaps, with a little spacer slack.
+  const panelBudget = avail.h - 24;
+  const nutHFit = clamp(
+    Math.floor((panelBudget - chromeH - shelfMin - bottomPadMin - 2 * (headroom + baseZone)) / (2 * NUT_CAP)),
+    17, 40,
+  );
+  const nutWCap = Math.min(bayW - 6, 60);
+  const nutH = clamp(Math.min(Math.floor(nutWCap * 0.62), nutHFit), 17, 36);
+  const nutW = clamp(Math.min(nutWCap, Math.ceil(nutH / 0.54)), 24, 60);
+  const bayH = headroom + nutH * NUT_CAP + baseZone;
+  // Spread some leftover height inside the panel, capped so rows
+  // never drift far apart; the rest goes to the centring spacers.
+  const extraRaw = panelBudget - (chromeH + bayH * 2 + shelfMin + bottomPadMin);
+  const extra = clamp(extraRaw, 0, 96);
+  const shelfExtra = Math.min(28, Math.round(extra * 0.4));
+  const shelfGap = shelfMin + shelfExtra; // simple shelf line + air between rows
+  const topExtra = Math.min(28, Math.round((extra - shelfExtra) * 0.5));
+  const bottomPad = bottomPadMin + Math.min(16, Math.max(0, extra - shelfExtra - topExtra));
+  const boardH = topExtra + bayH * 2 + shelfGap;
   const pegCenter = useCallback((idx: number, posFromBottom: number) => {
     const row = Math.floor(idx / perRow);
     const col = idx % perRow;
     const rowCount = row === 0 ? perRow : pegsRef.current.length - perRow;
     const rowW = rowCount * bayW + (rowCount - 1) * rowGap;
     // Coordinates are relative to the inner board view (inside the
-    // gradient's 8px padding), where the flight/drag overlays live.
-    const startX = (avail.w - 16 - rowW) / 2;
+    // panel's side padding, below the chrome rows), where the
+    // flight/drag overlays live.
+    const startX = (innerW - rowW) / 2;
     return {
       x: startX + col * (bayW + rowGap) + bayW / 2,
-      y: row * (rowH + 8) + bayH - 8 - nutH * (posFromBottom + 0.5),
+      y: topExtra + row * (bayH + shelfGap) + bayH - baseZone - nutH * (posFromBottom + 0.5),
     };
-  }, [perRow, bayW, rowGap, avail.w, rowH, bayH, nutH]);
+  }, [perRow, bayW, rowGap, innerW, topExtra, shelfGap, bayH, nutH]);
 
   const commitMove = useCallback((f: BoltFlight) => {
     const cur = pegsRef.current;
@@ -426,7 +470,7 @@ export function BoltSortGame() {
       const def = NUT_COLORS[f.color];
       const c = pegCenter(f.to, NUT_CAP - 1);
       const bp = boardPageRef.current;
-      const bx = bp.x ? bp.x + c.x : (avail.width - avail.w) / 2 + 8 + c.x;
+      const bx = bp.x ? bp.x + c.x : (avail.width - panelW) / 2 + sidePad + c.x;
       const by = bp.y ? bp.y + c.y : avail.height * 0.42;
       burst('sparkle', {
         x: clamp(bx / avail.width, 0.05, 0.95), y: clamp(by / avail.height, 0.05, 0.95),
@@ -440,7 +484,7 @@ export function BoltSortGame() {
       playGameSound('boltsort', 'drop');
       setMsg(hasUsefulMove(next) ? '' : 'No useful moves left — Undo or Restart!');
     }
-  }, [award, celebrate, colors, noteSolve, pegCenter, avail.width, avail.height, avail.w]);
+  }, [award, celebrate, colors, noteSolve, pegCenter, avail.width, avail.height, panelW, sidePad]);
 
   /** Validate, then fly the top group along one continuous eased arc
    *  to the destination (native-driver progress; the board state only
@@ -479,7 +523,7 @@ export function BoltSortGame() {
     const a = pegCenter(from, src.length - 1);
     const b = pegCenter(to, dst.length);
     const dist = Math.hypot(b.x - a.x, b.y - a.y);
-    const duration = clamp(500 + dist * 0.45, 520, 740);
+    const duration = clamp(430 + dist * 0.35, 440, 620);
     flightAnim.setValue(0);
     const anim = Animated.timing(flightAnim, {
       toValue: 1, duration, easing: Easing.linear, useNativeDriver: true,
@@ -498,11 +542,11 @@ export function BoltSortGame() {
     const c = pegCenter(idx, Math.max(0, peg.length - g.count));
     const anim = Animated.parallel([
       Animated.timing(dragPos, {
-        toValue: { x: c.x, y: c.y - 15 }, duration: 270,
+        toValue: { x: c.x, y: c.y - 12 }, duration: 270,
         easing: Easing.out(Easing.cubic), useNativeDriver: true,
       }),
       Animated.timing(dragTilt, { toValue: 0, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
-      Animated.timing(dragScale, { toValue: 1.07, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
+      Animated.timing(dragScale, { toValue: 1.04, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
       Animated.timing(dragSpread, { toValue: 1, duration: 270, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
     ]);
     dragReturnRef.current = anim;
@@ -545,7 +589,7 @@ export function BoltSortGame() {
       m.x += (t.x - m.x) * k;
       m.y += (t.y - m.y) * k;
       t.vx *= Math.exp(-dt / 90);
-      const tiltTarget = clamp(t.vx * 0.016, -16, 16);
+      const tiltTarget = clamp(t.vx * 0.012, -11, 11);
       m.tilt += (tiltTarget - m.tilt) * (1 - Math.exp(-dt / 70));
       dragPos.setValue({ x: m.x, y: m.y });
       dragTilt.setValue(m.tilt);
@@ -569,7 +613,7 @@ export function BoltSortGame() {
       const anchor = pegCenter(idx, Math.max(0, peg0.length - topGroup(peg0).count));
       grantRef.current = {
         idx, x0: e.nativeEvent.pageX, y0: e.nativeEvent.pageY,
-        ax: anchor.x, ay: anchor.y - 15, moved: false,
+        ax: anchor.x, ay: anchor.y - 12, moved: false,
       };
       boardRef.current?.measure((_x, _y, _w, _h, px, py) => { boardPageRef.current = { x: px, y: py }; });
     },
@@ -593,9 +637,9 @@ export function BoltSortGame() {
         dragTarget.current = { x, y, vx: 0, lastX: x, lastT: now };
         dragPos.setValue({ x, y });
         dragTilt.setValue(0);
-        dragSpread.setValue(0.82);
+        dragSpread.setValue(0.86);
         dragScale.setValue(1.02);
-        Animated.spring(dragScale, { toValue: 1.09, speed: 22, bounciness: 5, useNativeDriver: true }).start();
+        Animated.spring(dragScale, { toValue: 1.05, speed: 22, bounciness: 5, useNativeDriver: true }).start();
         setDragFrom(idx);
         startDragLoop();
         return;
@@ -614,7 +658,7 @@ export function BoltSortGame() {
       // mirror, the rest stack above it), in board coords.
       const groupCount = topGroup(pegsRef.current[idx]).count;
       const dropX = dragMirror.current.x;
-      const dropY = dragMirror.current.y - ((groupCount - 1) * nutH * 0.82) / 2;
+      const dropY = dragMirror.current.y - ((groupCount - 1) * nutH * 0.86) / 2;
       let best = -1; let bestDist = Infinity;
       pegsRef.current.forEach((_, j) => {
         const c = pegCenter(j, 1.5);
@@ -649,66 +693,58 @@ export function BoltSortGame() {
     const liftAnim = liftAnims[idx] ?? liftAnims[0];
     const hiddenTop = Math.max(flyingFrom, draggingFrom);
     const slots = Array.from({ length: NUT_CAP }, (_, s) => peg[NUT_CAP - 1 - s]);
-    const rodH = nutH * NUT_CAP + 16;
+    const rodH = nutH * NUT_CAP + 12; // tip ~half a nut proud of a full stack
     return (
       <View
         key={idx}
         accessibilityRole="button"
         accessibilityLabel={`Bolt ${idx + 1}, ${peg.length} of ${NUT_CAP} nuts`}
-        style={{ width: bayW, alignItems: 'center' }}
+        style={{ width: bayW, height: bayH, alignItems: 'center' }}
         {...pegResponder(idx)}
       >
-        <View style={{
-          width: bayW, height: bayH, alignItems: 'center', justifyContent: 'flex-end',
-          borderRadius: 19, paddingBottom: 8,
-          backgroundColor: complete
-            ? 'rgba(255,201,60,0.13)'
-            : selected ? 'rgba(255,224,130,0.14)' : 'rgba(255,255,255,0.035)',
-          borderWidth: 1.5,
-          borderColor: complete ? 'rgba(255,201,60,0.8)' : selected ? '#FFE082' : 'rgba(255,255,255,0.09)',
-          shadowColor: selected || complete ? C.gold : '#000',
-          shadowOpacity: selected ? 0.55 : complete ? 0.4 : 0,
-          shadowRadius: selected ? 10 : 6,
-          shadowOffset: { width: 0, height: 0 }, elevation: selected ? 6 : 0,
-        }}>
-          <AnimatedLinearGradient
-            pointerEvents="none"
-            colors={['rgba(255,224,130,0.4)', 'rgba(255,201,60,0.05)']}
-            style={{
-              position: 'absolute', left: bayW * 0.2, right: bayW * 0.2,
-              top: 0, bottom: 0, borderRadius: 16, opacity: liftAnim,
-            }}
-          />
-          {/* slim threaded rod */}
+        {/* calm bay: no box at rest, soft gold wash only when this
+            bolt is selected or finished */}
+        {(selected || complete) && (
           <View pointerEvents="none" style={{
-            position: 'absolute', bottom: 6, left: (bayW - 6) / 2, width: 6, height: rodH, zIndex: 1,
-          }}>
-            <LinearGradient
-              colors={['#47626B', '#C9DEE4', '#F4FBFC', '#8FB3BC', '#3D565F']}
-              locations={[0, 0.32, 0.5, 0.74, 1]}
-              start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
-              style={{ position: 'absolute', left: 0, right: 0, top: 3, bottom: 0, borderRadius: 3 }}
-            />
-            {Array.from({ length: Math.floor(rodH / 8) }, (_, t) => (
-              <View key={t} style={{
-                position: 'absolute', left: -1, top: 6 + t * 8, width: 8, height: 1.6, borderRadius: 1,
-                backgroundColor: 'rgba(38,66,74,0.5)', transform: [{ rotate: '-18deg' }],
-              }} />
-            ))}
-            <View style={{
-              position: 'absolute', top: 0, left: 0.5, width: 5, height: 5, borderRadius: 999,
-              backgroundColor: '#EAF4F6', borderWidth: 1, borderColor: '#7FA3AD',
-            }} />
-          </View>
+            position: 'absolute', left: Math.max(0, (bayW - 76) / 2), right: Math.max(0, (bayW - 76) / 2), top: 2, bottom: baseZone - 4,
+            borderRadius: 18,
+            backgroundColor: complete ? 'rgba(255,201,60,0.12)' : 'rgba(255,224,130,0.13)',
+            borderWidth: 1.4,
+            borderColor: complete ? 'rgba(255,201,60,0.65)' : 'rgba(255,224,130,0.8)',
+          }} />
+        )}
+        {/* slim threaded rod */}
+        <View pointerEvents="none" style={{
+          position: 'absolute', bottom: baseZone + 2, left: (bayW - 5) / 2, width: 5, height: rodH, zIndex: 1,
+        }}>
           <LinearGradient
-            pointerEvents="none"
-            colors={['#E8F4F6', '#8FB3BC', '#4E6A72']}
-            start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }}
-            style={{
-              position: 'absolute', bottom: 3, left: bayW / 2 - nutW * 0.27, width: nutW * 0.54, height: 7,
-              borderRadius: 999, borderWidth: 1, borderColor: 'rgba(6,50,58,0.45)', zIndex: 1,
-            }}
+            colors={['#47626B', '#C9DEE4', '#F4FBFC', '#8FB3BC', '#3D565F']}
+            locations={[0, 0.32, 0.5, 0.74, 1]}
+            start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}
+            style={{ position: 'absolute', left: 0, right: 0, top: 3, bottom: 0, borderRadius: 3 }}
           />
+          {Array.from({ length: Math.floor(rodH / 11) }, (_, t) => (
+            <View key={t} style={{
+              position: 'absolute', left: -1, top: 6 + t * 11, width: 7, height: 1.4, borderRadius: 1,
+              backgroundColor: 'rgba(38,66,74,0.45)', transform: [{ rotate: '-18deg' }],
+            }} />
+          ))}
+          <View style={{
+            position: 'absolute', top: 0, left: 0, width: 5, height: 5, borderRadius: 999,
+            backgroundColor: '#EAF4F6', borderWidth: 1, borderColor: '#7FA3AD',
+          }} />
+        </View>
+        <LinearGradient
+          pointerEvents="none"
+          colors={['#E8F4F6', '#8FB3BC', '#4E6A72']}
+          start={{ x: 0, y: 0 }} end={{ x: 0, y: 1 }}
+          style={{
+            position: 'absolute', bottom: baseZone - 1, left: bayW / 2 - nutW * 0.27,
+            width: nutW * 0.54, height: 6,
+            borderRadius: 999, borderWidth: 1, borderColor: 'rgba(6,50,58,0.45)', zIndex: 1,
+          }}
+        />
+        <View style={{ position: 'absolute', left: 0, right: 0, top: headroom, alignItems: 'center' }}>
           {slots.map((color, s) => {
             const posFromBottom = NUT_CAP - 1 - s;
             if (color === undefined || posFromBottom >= peg.length - hiddenTop) {
@@ -717,10 +753,9 @@ export function BoltSortGame() {
                 <View key={s} style={{ height: nutH, width: nutW, alignItems: 'center', justifyContent: 'center', zIndex: 2 }}>
                   {isNext && (
                     <View style={{
-                      width: nutW * 0.8, height: nutH - 8, borderRadius: 999,
-                      borderWidth: 1.4, borderStyle: 'dashed',
-                      borderColor: 'rgba(255,255,255,0.32)',
-                      backgroundColor: 'rgba(255,255,255,0.04)',
+                      width: nutW * 0.72, height: Math.max(9, nutH - 10), borderRadius: 999,
+                      borderWidth: 1.3, borderStyle: 'dashed',
+                      borderColor: 'rgba(255,255,255,0.28)',
                     }} />
                   )}
                 </View>
@@ -735,43 +770,39 @@ export function BoltSortGame() {
                 height: nutH, width: nutW, alignItems: 'center', justifyContent: 'center',
                 zIndex: inTopGroup && selected ? 4 : 2,
                 transform: inTopGroup ? [
-                  { translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [0, -(15 + liftIndex * 2)] }) },
-                  { scale: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.07] }) },
+                  { translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [0, -(12 + liftIndex * 1.5)] }) },
+                  { scale: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [1, 1.04] }) },
                 ] : [{ translateY: 0 }, { scale: 1 }],
                 shadowColor: inTopGroup && selected ? C.gold : '#000',
-                shadowOpacity: inTopGroup && selected ? 0.65 : 0.35,
-                shadowRadius: inTopGroup && selected ? 10 : 3,
-                shadowOffset: { width: 0, height: inTopGroup && selected ? 7 : 2 },
-                elevation: inTopGroup && selected ? 8 : 3,
+                shadowOpacity: inTopGroup && selected ? 0.5 : 0.22,
+                shadowRadius: inTopGroup && selected ? 7 : 2,
+                shadowOffset: { width: 0, height: inTopGroup && selected ? 5 : 1 },
+                elevation: inTopGroup && selected ? 5 : 1,
               }}>
                 <NutPiece color={color} w={nutW} h={nutH} />
-                {complete && s === 0 && <Sparkle size={14} style={{ position: 'absolute', right: -3, top: -7 }} />}
-                {inTopGroup && liftIndex === g.count - 1 && (
-                  <Animated.View pointerEvents="none" style={{ position: 'absolute', right: -2, top: -6, opacity: liftAnim }}>
-                    <Sparkle size={12} />
-                  </Animated.View>
-                )}
+                {complete && s === 0 && <Sparkle size={13} style={{ position: 'absolute', right: -2, top: -6 }} />}
               </Animated.View>
             );
           })}
-          <Animated.View pointerEvents="none" style={{
-            position: 'absolute', top: 2, zIndex: 5,
-            opacity: dragFrom === idx ? 0 : liftAnim,
-            transform: [{ translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [-5, 0] }) }],
-          }}>
-            <TriMark dir="down" size={13} color={C.gold} />
-          </Animated.View>
         </View>
-        {/* slim base label */}
-        <View style={{
-          marginTop: 4, width: nutW + 2, height: 18, borderRadius: 999,
-          alignItems: 'center', justifyContent: 'center',
-          backgroundColor: complete ? C.gold : 'rgba(255,255,255,0.08)',
-          borderWidth: 1, borderColor: complete ? '#FFF3B0' : 'rgba(255,255,255,0.14)',
+        <Animated.View pointerEvents="none" style={{
+          position: 'absolute', top: 0, zIndex: 5,
+          opacity: dragFrom === idx ? 0 : liftAnim,
+          transform: [{ translateY: liftAnim.interpolate({ inputRange: [0, 1], outputRange: [-4, 0] }) }],
+        }}>
+          <TriMark dir="down" size={12} color={C.gold} />
+        </Animated.View>
+        {/* readable base label: full bay width, never below 10pt */}
+        <View pointerEvents="none" style={{
+          position: 'absolute', bottom: 2, width: Math.min(64, Math.max(40, bayW - 4)), height: 19,
+          borderRadius: 999, alignItems: 'center', justifyContent: 'center',
+          backgroundColor: complete ? C.gold : peg.length === 0 ? 'rgba(20,216,196,0.16)' : 'rgba(255,255,255,0.07)',
+          borderWidth: 1,
+          borderColor: complete ? '#FFF3B0' : peg.length === 0 ? 'rgba(20,216,196,0.55)' : 'rgba(255,255,255,0.16)',
         }}>
           <Text numberOfLines={1} style={{
-            fontFamily: FONT, fontSize: nutW < 36 ? 8.5 : 10, letterSpacing: nutW < 40 ? 0 : 0.6,
-            color: complete ? C.ink : C.muted,
+            fontFamily: FONT, fontSize: 10, letterSpacing: 0.5,
+            color: complete ? C.ink : peg.length === 0 ? '#7DEAF7' : C.muted,
           }}>
             {complete ? 'DONE' : peg.length === 0 ? 'SPARE' : `${peg.length}/${NUT_CAP}`}
           </Text>
@@ -795,16 +826,16 @@ export function BoltSortGame() {
       const srcPos = flight.fromLen - flight.count + i;
       const dstPos = flight.toLen + i;
       const start = flight.startOverride
-        ? { x: flight.startOverride.x, y: flight.startOverride.y - (flight.count - 1 - i) * nutH * 0.82 }
+        ? { x: flight.startOverride.x, y: flight.startOverride.y - (flight.count - 1 - i) * nutH * 0.86 }
         : (() => {
             const c = pegCenter(flight.from, srcPos);
-            return { x: c.x, y: c.y - (15 + (flight.liftBase + i) * 2) };
+            return { x: c.x, y: c.y - (12 + (flight.liftBase + i) * 1.5) };
           })();
       const dest = pegCenter(flight.to, dstPos);
       const clearY = Math.min(
         pegCenter(flight.from, NUT_CAP - 1).y, pegCenter(flight.to, NUT_CAP - 1).y,
       ) - nutH * 1.15;
-      const arcH = clamp((start.y + dest.y) / 2 - clearY, 42, 170);
+      const arcH = clamp((start.y + dest.y) / 2 - clearY, 34, 130);
       const dirSign = dest.x >= start.x ? 1 : -1;
       const srcBaseY = pegCenter(flight.from, 0).y + nutH * 0.55;
       const dstBaseY = pegCenter(flight.to, 0).y + nutH * 0.55;
@@ -822,12 +853,12 @@ export function BoltSortGame() {
         const x = start.x + (dest.x - start.x) * e;
         const y = start.y + (dest.y - start.y) * e - arcH * air;
         const squash = ti > 0.9 ? Math.sin(((ti - 0.9) / 0.1) * Math.PI) : 0;
-        const liftScale = (flight.startOverride ? 1.09 : 1.07) + (1 - (flight.startOverride ? 1.09 : 1.07)) * e;
+        const liftScale = (flight.startOverride ? 1.05 : 1.04) + (1 - (flight.startOverride ? 1.05 : 1.04)) * e;
         input.push(t);
         xs.push(x - nutW / 2); ys.push(y - nutH / 2);
-        rots.push(`${dirSign * 13 * Math.sin(Math.PI * ti)}deg`);
-        sxs.push((liftScale + air * 0.07) * (1 + squash * 0.09));
-        sys.push((liftScale + air * 0.07) * (1 - squash * 0.13));
+        rots.push(`${dirSign * 9 * Math.sin(Math.PI * ti)}deg`);
+        sxs.push((liftScale + air * 0.04) * (1 + squash * 0.06));
+        sys.push((liftScale + air * 0.04) * (1 - squash * 0.09));
         shXs.push(x - nutW * 0.36);
         shYs.push(srcBaseY + (dstBaseY - srcBaseY) * e);
         shOp.push(0.3 - air * 0.16);
@@ -853,7 +884,7 @@ export function BoltSortGame() {
               { rotate: flightAnim.interpolate({ inputRange: input, outputRange: rots }) },
               { scaleX: interp(sxs) }, { scaleY: interp(sys) },
             ],
-            shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 9,
+            shadowColor: '#000', shadowOpacity: 0.42, shadowRadius: 7,
             shadowOffset: { width: 0, height: 9 }, elevation: 10,
           }}>
             <NutPiece color={flight.color} w={nutW} h={nutH} />
@@ -881,10 +912,10 @@ export function BoltSortGame() {
               Animated.multiply(dragSpread, -(count - 1 - i) * nutH),
             ),
           },
-          { rotate: dragTilt.interpolate({ inputRange: [-16, 16], outputRange: ['-16deg', '16deg'] }) },
+          { rotate: dragTilt.interpolate({ inputRange: [-11, 11], outputRange: ['-11deg', '11deg'] }) },
           { scale: dragScale },
         ],
-        shadowColor: '#000', shadowOpacity: 0.55, shadowRadius: 10,
+        shadowColor: '#000', shadowOpacity: 0.45, shadowRadius: 8,
         shadowOffset: { width: 0, height: 12 }, elevation: 12,
       }}>
         <NutPiece color={g.color} w={nutW} h={nutH} />
@@ -893,31 +924,51 @@ export function BoltSortGame() {
   };
 
   return (
-    <View style={wrap}>
+    <View style={wrapCenter}>
       <LevelBar gameId="boltsort" />
-      <Row>
-        <Pill label="MOVES" value={moves} />
-        <Pill label="SORTED" value={`${sortedCount}/${colors}`} />
-        <Pill label="COLOURS" value={colors} />
-      </Row>
+      <View style={flexSpacer} />
+      {/* One calm plain panel (release teal/gold): Restart, Moves/
+          Sorted and the message sit in flow at the panel top — the
+          same Btn/Pill labels as before, so ad placements are
+          unchanged — and each row stands on one simple shelf line. */}
       <LinearGradient
-        colors={['#0E5A6B', '#083C49', '#052A33']}
-        start={{ x: 0, y: 0 }} end={{ x: 0.85, y: 1 }}
+        colors={['#0B4A57', '#07333D', '#05262E']}
+        start={{ x: 0, y: 0 }} end={{ x: 0.25, y: 1 }}
         style={{
-          width: avail.w, borderWidth: 1.5, borderColor: 'rgba(255,224,130,0.4)',
-          borderTopColor: 'rgba(255,243,176,0.65)', borderBottomColor: 'rgba(0,0,0,0.5)',
-          borderRadius: 26, padding: 8, overflow: 'hidden',
+          width: panelW, paddingHorizontal: sidePad, paddingTop: 10,
+          paddingBottom: bottomPad, borderRadius: 26, overflow: 'hidden',
+          borderWidth: 1.5, borderColor: 'rgba(255,224,130,0.4)',
+          borderTopColor: 'rgba(255,243,176,0.6)', borderBottomColor: 'rgba(0,0,0,0.5)',
           shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 12,
           shadowOffset: { width: 0, height: 6 }, elevation: 8,
         }}
       >
+        <Sheen opacity={0.07} />
+        <View style={{
+          flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+          height: 42, gap: 8,
+        }}>
+          <Btn small label="Restart" onPress={restart} />
+          <Pill label="MOVES" value={moves} />
+          <Pill label="SORTED" value={`${sortedCount}/${colors}`} />
+        </View>
+        <View style={{ height: msgH, marginTop: 4, alignItems: 'center', justifyContent: 'center' }}>
+          {won ? <Banner text={`Sorted in ${moves} moves!`} />
+            : msg ? <Text numberOfLines={2} style={[msgText, { fontSize: 14 }]}>{msg}</Text> : null}
+        </View>
         <View
           ref={boardRef} collapsable={false}
           onLayout={() => boardRef.current?.measureInWindow((x, y) => { boardPageRef.current = { x, y }; })}
+          style={{ height: boardH }}
         >
-          <BoardTexture radius={18} />
-          <Sheen opacity={0.1} />
-          <View style={{ gap: 8 }}>
+          {[topExtra + bayH + 3, topExtra + bayH * 2 + shelfGap + 3].map((top, i) => (
+            <View key={'shelf' + i} pointerEvents="none" style={{
+              position: 'absolute', left: -4, right: -4, top, height: 5, borderRadius: 999,
+              backgroundColor: 'rgba(255,224,130,0.20)',
+              borderTopWidth: 1, borderTopColor: 'rgba(255,243,176,0.35)',
+            }} />
+          ))}
+          <View style={{ paddingTop: topExtra, gap: shelfGap }}>
             {rows.map((row, r) => (
               <View key={r} style={{ flexDirection: 'row', justifyContent: 'center', gap: rowGap }}>
                 {row.map((peg, j) => renderPeg(peg, r * perRow + j))}
@@ -926,15 +977,11 @@ export function BoltSortGame() {
           </View>
           {renderFlight()}
           {renderDrag()}
-          <GlassShine radius={18} />
         </View>
       </LinearGradient>
-      <View style={msgSlot}>
-        {won ? <Banner text={`Sorted in ${moves} moves!`} /> : msg ? <Text style={msgText}>{msg}</Text> : null}
-      </View>
+      <View style={flexSpacer} />
       <Row>
         <Btn small label="Undo" onPress={undo} disabled={!history.length} />
-        <Btn small label="Restart" onPress={restart} />
         {won ? (
           <>
             <Btn small label="New" onPress={() => newPuzzle(tier)} />
@@ -1690,10 +1737,10 @@ export function PetQueensGame() {
    *  placement, only 'success', so this also stops a clash sparkling. */
   const petFx = (i: number, kind: 'sparkle' | 'smoke') => {
     const r = Math.floor(i / n); const c = i % n;
-    const approx = Math.min(avail.w, avail.h) - 8;
+    const approx = Math.floor((Math.min(avail.width - 24, avail.h) - 16) / n) * n;
     const o = boardOriginRef.current;
-    const left = o.x ? o.x : (avail.width - approx) / 2;
-    const top = o.y ? o.y : avail.height * 0.44 - approx / 2;
+    const left = o.x ? o.x + 2 : (avail.width - approx) / 2;
+    const top = o.y ? o.y + 2 : avail.height * 0.44 - approx / 2;
     const palette = REGION_COLORS[puzzle.regions[i] % REGION_COLORS.length];
     burst(kind, {
       x: clamp((left + ((c + 0.5) / n) * approx) / avail.width, 0.05, 0.95),
@@ -1732,10 +1779,19 @@ export function PetQueensGame() {
     // to eat the token for no hint.
     const rowsWithPet = new Set<number>();
     cells.forEach((v, i) => { if (v === 2) rowsWithPet.add(Math.floor(i / n)); });
+    // Rank by clashes with pets already placed first (a hint that
+    // lands ringed red reads as wrong, even when the pet itself is
+    // right and the clash is the player's other pet), then rows
+    // still empty.
+    const clashCount = (i: number) => {
+      const trial = [...cells]; trial[i] = 2;
+      return queensConflicts(n, puzzle.regions, trial).has(i) ? 1 : 0;
+    };
     const candidates = puzzle.solution
       .map((c, r) => r * n + c)
       .filter((i) => cells[i] !== 2)
-      .sort((a, b) => Number(rowsWithPet.has(Math.floor(a / n))) - Number(rowsWithPet.has(Math.floor(b / n))));
+      .sort((a, b) => (clashCount(a) - clashCount(b))
+        || (Number(rowsWithPet.has(Math.floor(a / n))) - Number(rowsWithPet.has(Math.floor(b / n)))));
     if (!candidates.length) { setMsg('All the right pets are already placed!'); return; }
     // Busy for the whole hint (free ones too): a fast double-tap used
     // to place two hints for one count, and taps during the async
@@ -1755,7 +1811,7 @@ export function PetQueensGame() {
         await AsyncStorage.setItem(HINT_TOKENS_KEY, String(tokens - 1)).catch(() => {});
         setHintTokens(tokens - 1);
       }
-      const cell = pick(candidates.slice(0, Math.max(1, Math.ceil(candidates.length / 2))));
+      const cell = pick(candidates.slice(0, Math.min(3, candidates.length)));
       const next = [...cells];
       next[cell] = 2;
       setCells(next);
@@ -1779,29 +1835,32 @@ export function PetQueensGame() {
     setMsg('Board cleared. Fresh eyes!');
   };
 
-  // The board frame has a 2px border inside its width, so cells must
-  // fit board - 4 or the last column wraps under the board (clipped).
-  // Size the frame to the exact cell grid so no dark strip remains.
-  const boardAvail = Math.floor(Math.min(avail.w, avail.h)) - 16;
-  const cell = Math.floor((boardAvail - 4) / n);
-  const board = cell * n + 4;
+  // Exact grid geometry: grid = cell*n, frame adds its 2px border on
+  // each side, outer panel adds 4px padding + 2px border on each
+  // side. The old sizes left the content box 4px narrower than the
+  // frame, so the board sat off-centre with the last column riding
+  // over the gold border (the column bug class).
+  const boardAvail = Math.floor(Math.min(avail.width - 24, avail.h));
+  const cell = Math.floor((boardAvail - 16) / n);
+  const board = cell * n; // grid only; frame/panel added in render
   const thick = '#4A2E3F';
   const thin = 'rgba(74,46,63,0.20)';
 
   return (
-    <View style={wrap}>
+    <View style={wrapCenter}>
       <LevelBar gameId="petqueens" />
       <Row>
         <Pill label="PETS" value={`${petCount}/${n}`} />
         <Pill label="HINTS" value={hintsLeft} />
         <Pill label="CHECKS" value={mistakes} />
       </Row>
+      <View style={flexSpacer} />
       <LinearGradient
         colors={['#FFE9A8', '#D99A06', '#0A4A57', '#06323A']}
         locations={[0, 0.35, 0.75, 1]}
         start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }}
         style={{
-          width: board + 8, height: board + 8, padding: 4, borderRadius: 23,
+          width: board + 16, height: board + 16, padding: 4, borderRadius: 23,
           borderWidth: 2, borderColor: 'rgba(255,243,176,0.85)', borderBottomColor: 'rgba(0,0,0,0.6)',
           shadowColor: '#000', shadowOpacity: 0.5, shadowRadius: 14,
           shadowOffset: { width: 0, height: 7 }, elevation: 9,
@@ -1811,7 +1870,7 @@ export function PetQueensGame() {
           ref={boardFrameRef}
           onLayout={() => boardFrameRef.current?.measureInWindow((x, y) => { boardOriginRef.current = { x, y }; })}
           style={{
-            width: board, height: board, flexDirection: 'row', flexWrap: 'wrap',
+            width: board + 4, height: board + 4, flexDirection: 'row', flexWrap: 'wrap',
             borderRadius: 17, overflow: 'hidden', borderWidth: 2, borderColor: '#4A2E3F',
             backgroundColor: '#4A2E3F',
           }}
@@ -1924,6 +1983,7 @@ export function PetQueensGame() {
           </View>
         ))}
       </LinearGradient>
+      <View style={flexSpacer} />
       <View style={msgSlot}>
         {won ? <Banner text="Purrfect — all queens placed!" /> : <Text style={msgText}>{msg}</Text>}
       </View>
@@ -1977,10 +2037,11 @@ type ArenaSnake = {
   pts: Pt[]; angle: number; targetAngle: number;
   length: number; alive: boolean; respawnAt: number;
   thinkAt: number; wander: number; boostUntil: number; bornAt: number;
+  protectedUntil: number; // respawn ghost window: no kills either way
 };
 
 const ARENA_R = 700;          // circular arena radius (world units)
-const VIEW_W = 560;           // world units across the viewport
+const VIEW_W = 620;           // world units across the viewport (see rivals/orbs sooner; snake reads less bulky)
 const SEG = 10;               // spacing between body points
 /** Orb gems: [core, light] pairs for gradient + halo rendering. */
 const ORB_COLORS: [string, string][] = [
@@ -2039,7 +2100,7 @@ function makeSnake(id: number, def: { name: string; color: string; stripe: strin
     id, name: def.name, color: def.color, stripe: def.stripe,
     light: def.light, dark: def.dark, belly: def.belly, pts,
     angle, targetAngle: angle, length, alive: true, respawnAt: 0,
-    thinkAt: Math.random() * 0.2, wander: angle, boostUntil: 0, bornAt: -10,
+    thinkAt: Math.random() * 0.2, wander: angle, boostUntil: 0, bornAt: -10, protectedUntil: 0,
   };
 }
 
@@ -2060,7 +2121,7 @@ function makeWorld(tier: number): ArenaWorld {
   const orbs: Orb[] = Array.from({ length: 110 + tier * 4 }, () => {
     const p = randomArenaPoint(40);
     const [color, light] = pick(ORB_COLORS);
-    return { id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light };
+    return { id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.8, color, light };
   });
   return { time: 0, snakes, orbs, kills: 0, dropTimer: 0, milestone: 0 };
 }
@@ -2139,7 +2200,7 @@ export function ArenaSnakeGame() {
   const knobRef = useRef<Pt | null>(null);
   const renderBufRef = useRef<Record<number, Pt[]>>({});
   // Level goal: reach this length to clear the level. Locked at reset.
-  const [goal, setGoal] = useState(() => 50 + tier * 3);
+  const [goal, setGoal] = useState(() => 44 + tier * 3);
   const goalRef = useRef(goal);
   const goalClearedRef = useRef(false);
   const awardRef = useRef(award);
@@ -2157,7 +2218,7 @@ export function ArenaSnakeGame() {
     worldTierRef.current = t;
     deathAwarded.current = false;
     goalClearedRef.current = false;
-    goalRef.current = 50 + t * 3;
+    goalRef.current = 44 + t * 3;
     setGoal(goalRef.current);
     btnBoostRef.current = false; joyBoostRef.current = false;
     boostRef.current = false; setBoosting(false);
@@ -2285,11 +2346,28 @@ export function ArenaSnakeGame() {
     for (const s of w.snakes) {
       if (!s.alive) {
         if (s.id !== 0 && w.time >= s.respawnAt) {
-          const a = Math.random() * Math.PI * 2;
-          const head = { x: Math.cos(a) * (ARENA_R - 190), y: Math.sin(a) * (ARENA_R - 190) };
-          const fresh = makeSnake(s.id, s, head, a + Math.PI / 2, arenaAiRespawnLength(t));
+          // Safe spawn: try ring candidates and take the one farthest
+          // from every living body (sampled), then ghost for 1.6s —
+          // respawning on top of a rival used to kill instantly.
+          let bestA = Math.random() * Math.PI * 2; let bestD = -1;
+          for (let k = 0; k < 12; k++) {
+            const a = (k / 12) * Math.PI * 2 + Math.random() * 0.4;
+            const hx = Math.cos(a) * (ARENA_R - 190); const hy = Math.sin(a) * (ARENA_R - 190);
+            let minD = Infinity;
+            for (const o of w.snakes) {
+              if (!o.alive || o === s) continue;
+              for (let i = 0; i < o.pts.length; i += 4) {
+                const d = dist2({ x: hx, y: hy }, o.pts[i]);
+                if (d < minD) minD = d;
+              }
+            }
+            if (minD > bestD) { bestD = minD; bestA = a; }
+          }
+          const head = { x: Math.cos(bestA) * (ARENA_R - 190), y: Math.sin(bestA) * (ARENA_R - 190) };
+          const fresh = makeSnake(s.id, s, head, bestA + Math.PI / 2, arenaAiRespawnLength(t));
           Object.assign(s, fresh);
-          s.bornAt = w.time; // visual scale-in; collision radius unchanged
+          s.bornAt = w.time; // visual scale-in
+          s.protectedUntil = w.time + 1.6;
         }
         continue;
       }
@@ -2344,7 +2422,7 @@ export function ArenaSnakeGame() {
           if (o.value < 1.2) { // ordinary orbs respawn; death/boost orbs are one-offs
             const p = randomArenaPoint(40);
             const [color, light] = pick(ORB_COLORS);
-            w.orbs.push({ id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.65, color, light, born: w.time });
+            w.orbs.push({ id: ++orbSeq, ...p, r: 4.5 + Math.random() * 3, value: 0.8, color, light, born: w.time });
           }
           if (s.id === 0) {
             const mile = Math.floor(s.length / 30);
@@ -2387,6 +2465,7 @@ export function ArenaSnakeGame() {
       }
       for (const o of w.snakes) {
         if (o === s || !o.alive || !s.alive) continue;
+        if (w.time < s.protectedUntil || w.time < o.protectedUntil) continue;
         const rr = snakeRadius(s) + snakeRadius(o) - 5;
         // Bbox reject before the per-segment scan (keeps 10 long rivals cheap).
         const reach = o.pts.length * SEG + rr;
@@ -2456,7 +2535,7 @@ export function ArenaSnakeGame() {
       // render exactly one step behind sim time, continuous across frames.
       alphaRef.current = statusRef.current !== 'playing' ? 1
         : steps === 0 ? 1 : ((steps - 1) + acc / STEP_MS) / steps;
-      // Camera smoothing: exponential lerp (tau ~65ms) toward the
+      // Camera smoothing: exponential lerp (tau ~50ms) toward the
       // interpolated head, frame-rate independent. The world no longer
       // inherits every head/frame-time jitter 1:1; the player sits a
       // few px off centre while moving and settles exactly on centre.
@@ -2473,7 +2552,7 @@ export function ArenaSnakeGame() {
           if (!cam || Math.hypot(tx - cam.x, ty - cam.y) > 200) {
             camRef.current = { x: tx, y: ty };
           } else if (statusRef.current === 'playing') {
-            const k = 1 - Math.exp(-Math.max(1, frameMs) / 65);
+            const k = 1 - Math.exp(-Math.max(1, frameMs) / 50);
             cam.x += (tx - cam.x) * k;
             cam.y += (ty - cam.y) * k;
           }
@@ -2527,11 +2606,25 @@ export function ArenaSnakeGame() {
       // A second finger on the board must not reset the joystick
       // origin mid-drag (it used to, jerking the heading).
       if (joyRef.current) return;
-      measureBoard();
       const o = boardOriginRef.current;
       const x = e.nativeEvent.pageX - o.x;
       const y = e.nativeEvent.pageY - o.y;
-      joyRef.current = { id: String(e.nativeEvent.identifier), sx: x, sy: y, cx: x, cy: y };
+      const joyId = String(e.nativeEvent.identifier);
+      joyRef.current = { id: joyId, sx: x, sy: y, cx: x, cy: y };
+      // The measured origin can be stale at grant (layout shifted,
+      // e.g. the How banner). Steering uses gesture dx/dy so it is
+      // exact regardless; re-measure and shift the knob origin by
+      // the correction so the drawn joystick sits under the thumb.
+      boardViewRef.current?.measureInWindow((mx, my) => {
+        const dxo = boardOriginRef.current.x - mx;
+        const dyo = boardOriginRef.current.y - my;
+        boardOriginRef.current = { x: mx, y: my };
+        const joy = joyRef.current;
+        if (joy && joy.id === joyId && (dxo || dyo)) {
+          joy.sx += dxo; joy.sy += dyo; joy.cx += dxo; joy.cy += dyo;
+          if (knobRef.current) { knobRef.current.x += dxo; knobRef.current.y += dyo; }
+        }
+      });
       knobRef.current = { x, y }; // knob starts centred, then glides out
       // A plain tap steers toward the tap (head is screen-centre).
       const c = boardRef.current / 2;
@@ -2594,9 +2687,14 @@ export function ArenaSnakeGame() {
     },
   }), [measureBoard, syncBoost]);
 
+  const advancingRef = useRef(false);
   const nextLevel = async () => {
-    const lvl = await advance(); // exactly one level (deduped vs win XP)
-    reset(true, tierForLevel(lvl));
+    if (advancingRef.current) return; // double-tap must not advance twice
+    advancingRef.current = true;
+    try {
+      const lvl = await advance(); // exactly one level (deduped vs win XP)
+      reset(true, tierForLevel(lvl));
+    } finally { advancingRef.current = false; }
   };
   const keepPlaying = () => setStatusBoth('playing'); // goal cleared; endless now
 
@@ -2735,12 +2833,14 @@ export function ArenaSnakeGame() {
             transform: [{ translateX: toX(-ARENA_R * f) }, { translateY: toY(-ARENA_R * f) }],
           }} />
         ))}
-        {/* danger glow just inside the wall */}
+        {/* danger glow just inside the wall; brightens as the player
+            closes on the rim so the kill line is readable in time */}
         <View pointerEvents="none" style={{
           position: 'absolute', left: 0, top: 0,
           width: (ARENA_R - 10) * 2 * scale, height: (ARENA_R - 10) * 2 * scale,
           borderRadius: (ARENA_R - 10) * scale,
-          borderWidth: 9, borderColor: 'rgba(255,107,87,0.20)',
+          borderWidth: 9,
+          borderColor: `rgba(255,107,87,${0.2 + 0.55 * clamp((Math.hypot(player.pts[0].x, player.pts[0].y) - (ARENA_R - 170)) / 170, 0, 1)})`,
           transform: [{ translateX: toX(-ARENA_R + 10) }, { translateY: toY(-ARENA_R + 10) }],
         }} />
         {pools.map((p, i) => (
@@ -2822,8 +2922,11 @@ export function ArenaSnakeGame() {
           const spawnScale = s.id === 0 ? 1 : Math.max(0.05, easeOutBack((w.time - s.bornAt) / 0.3));
           const baseR = snakeRadius(s) * scale * spawnScale;
           const segs: React.ReactNode[] = [];
+          const stride = pts.length > 64 ? 2 : 1; // long bodies: half the views, same read
+          const ghost = w.time < s.protectedUntil;
+          const blink = ghost ? (Math.floor(w.time * 6) % 2 === 0 ? 0.45 : 0.8) : 1;
           // soft ground shadow under the body
-          for (let i = pts.length - 1; i >= 1; i -= 3) {
+          for (let i = pts.length - 1; i >= 1; i -= 3 * stride) {
             const p = pts[i];
             if (!inView(p.x, p.y)) continue;
             const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
@@ -2836,7 +2939,7 @@ export function ArenaSnakeGame() {
               }} />,
             );
           }
-          for (let i = pts.length - 1; i >= 1; i--) {
+          for (let i = pts.length - 1; i >= 1; i -= stride) {
             const p = pts[i];
             if (!inView(p.x, p.y)) continue;
             const taper = 0.45 + 0.55 * (1 - i / Math.max(1, pts.length));
@@ -2850,7 +2953,7 @@ export function ArenaSnakeGame() {
                 position: 'absolute', left: 0, top: 0,
                 transform: [{ translateX: toX(p.x) - d / 2 }, { translateY: toY(p.y) - d / 2 }],
                 width: d, height: d, borderRadius: 999, backgroundColor: fill,
-                borderWidth: 1, borderColor: s.dark,
+                borderWidth: 1, borderColor: s.dark, opacity: blink,
               }} />,
             );
           }

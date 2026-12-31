@@ -79,7 +79,7 @@ export const cleanLabel = (label: string) =>
 export function Btn({ label, onPress, gold, small, disabled }: { label: string; onPress: () => void; gold?: boolean; small?: boolean; disabled?: boolean }) {
   const s = useRef(new Animated.Value(1)).current;
   return (
-    <Pressable disabled={disabled} onPress={() => {
+    <Pressable accessibilityRole="button" accessibilityLabel={cleanLabel(label)} accessibilityState={{disabled:!!disabled}} hitSlop={{top:6,bottom:6,left:4,right:4}} disabled={disabled} onPress={() => {
       buzz(); onPress();
       const placement = interstitialPlacementForLabel(label);
       if (!placement) return;
@@ -147,11 +147,11 @@ const styles = StyleSheet.create({
   btn: {
     backgroundColor: C.panel2, borderWidth: 2, borderColor: 'rgba(210,245,248,0.65)',
     borderTopColor: 'rgba(255,255,255,0.75)', borderBottomWidth: 4, borderBottomColor: '#084A56',
-    borderRadius: 18, paddingVertical: 11, paddingHorizontal: 18, alignItems: 'center',
+    borderRadius: 18, paddingVertical: 11, paddingHorizontal: 18, alignItems: 'center', justifyContent: 'center', minHeight: 44,
     overflow: 'hidden', ...shadow,
   },
   btnGold: { backgroundColor: C.gold, borderColor: '#FFF3C4', borderBottomColor: '#9A6A06' },
-  btnSmall: { paddingVertical: 7, paddingHorizontal: 12, borderRadius: 14, borderBottomWidth: 3 },
+  btnSmall: { minHeight: 36, paddingVertical: 7, paddingHorizontal: 12, borderRadius: 14, borderBottomWidth: 3 },
   btnText: { fontFamily: FONT, color: C.cream, fontSize: 16, textShadowColor: 'rgba(4,40,48,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
   pill: {
     backgroundColor: '#0A4A57', borderWidth: 1.5, borderColor: C.line,
